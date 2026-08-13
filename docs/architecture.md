@@ -1,0 +1,1117 @@
+# WorkbookLM — Architecture Detail Document
+
+> **Version:** 1.0
+> **Author:** Nguyen Quang Thao
+> **Date:** August 2026
+> **Parent Document:** WorkbookLM Project Proposal v1.0
+> **Status:** Living Document
+
+---
+
+## 1. Document Purpose
+
+This document defines the internal architecture of WorkbookLM at the level needed to implement, review, and interview-defend every component. It covers module structure, data models, API contracts, component interactions, infrastructure topology, and cross-cutting concerns. Where the proposal says *what* the system does, this document says *how*.
+
+---
+
+## 2. System Context
+
+WorkbookLM operates as a self-contained application with four external integration points:
+
+```
+                  ┌───────────┐
+                  │  End User │
+                  │ (Browser) │
+                  └─────┬─────┘
+                        │ HTTPS
+                ┌───────▼────────┐
+                │   WorkbookLM   │
+                │   Application  │
+                └──┬────┬────┬───┘
+                   │    │    │
+         ┌─────────┘    │    └─────────┐
+         ▼              ▼              ▼
+   ┌───────────┐  ┌──────────┐  ┌────────────┐
+   │  Ollama   │  │ LLM API  │  │  Cohere /  │
+   │  (local)  │  │ (cloud)  │  │ bge-rerank │
+   └───────────┘  └──────────┘  └────────────┘
+   Embeddings     Generation     Reranking
+```
+
+There is no external auth provider in the portfolio scope. User identity is simplified (single-user or session-based). The system is designed so that an auth layer (OAuth2, JWT) can be added at the API boundary without touching `src/rag/`.
+
+---
+
+## 3. Module Structure
+
+```
+workbooklm/
+├── docker-compose.yml              # PostgreSQL, Redis, Qdrant, MinIO, Ollama
+├── alembic/                        # Database migrations
+│   ├── alembic.ini
+│   └── versions/
+│
+├── src/
+│   ├── config.py                   # Pydantic Settings — single source of truth
+│   │
+│   ├── models/                     # SQLAlchemy ORM models (shared across layers)
+│   │   ├── __init__.py
+│   │   ├── base.py                 # DeclarativeBase, common mixins (TimestampMixin)
+│   │   ├── notebook.py             # Notebook
+│   │   ├── source.py               # Source, SourceStatus enum
+│   │   ├── ingestion_job.py        # IngestionJob, JobStatus enum
+│   │   └── chat.py                 # ChatSession, ChatMessage
+│   │
+│   ├── services/                   # Thin infra wrappers (no business logic)
+│   │   ├── __init__.py
+│   │   ├── database.py             # async engine, sessionmaker, get_db dependency
+│   │   ├── storage.py              # ObjectStorage protocol + MinIO/S3/FS implementations
+│   │   └── queue.py                # ARQ job enqueue helpers
+│   │
+│   ├── rag/                        # ◆ Core engine — ZERO web-framework imports
+│   │   ├── __init__.py
+│   │   │
+│   │   ├── ingestion/
+│   │   │   ├── __init__.py
+│   │   │   ├── service.py          # IngestionService: orchestrates load → chunk → embed → upsert
+│   │   │   ├── loaders/
+│   │   │   │   ├── __init__.py
+│   │   │   │   ├── base.py         # LoaderProtocol
+│   │   │   │   ├── pdf_loader.py   # PyMuPDF-based, heading + table aware
+│   │   │   │   ├── web_loader.py   # Fetch + trafilatura boilerplate strip
+│   │   │   │   └── text_loader.py  # Plain text with encoding detection
+│   │   │   └── chunkers/
+│   │   │       ├── __init__.py
+│   │   │       ├── base.py         # ChunkerProtocol
+│   │   │       ├── structural.py   # Heading-aware (PDF)
+│   │   │       ├── recursive.py    # Recursive character/token splitter
+│   │   │       ├── table.py        # Table-as-chunk
+│   │   │       └── semantic.py     # Embedding-similarity boundary detection
+│   │   │
+│   │   ├── retrieval/
+│   │   │   ├── __init__.py
+│   │   │   ├── pipeline.py         # RetrievalPipeline: rewrite → search → fuse → rerank
+│   │   │   ├── query_rewriter.py   # HyDE, multi-query expansion
+│   │   │   ├── hybrid_search.py    # Qdrant dense + sparse search, RRF fusion
+│   │   │   ├── reranker.py         # RerankerProtocol + Cohere/bge implementations
+│   │   │   └── embeddings.py       # EmbeddingService: embed text → vector
+│   │   │
+│   │   ├── generation/
+│   │   │   ├── __init__.py
+│   │   │   ├── service.py          # GenerationService: prompt → LLM → structured output
+│   │   │   ├── verifier.py         # CitationVerifier: claim ↔ chunk grounding check
+│   │   │   ├── summarizer.py       # Map-reduce / hierarchical notebook summarization
+│   │   │   └── prompts/
+│   │   │       ├── qa_system.py    # System prompt for grounded Q&A
+│   │   │       ├── qa_citation.py  # Citation output format instructions
+│   │   │       ├── summary.py      # Summarization prompts (map + reduce)
+│   │   │       └── hyde.py         # HyDE hypothetical document prompt
+│   │   │
+│   │   └── schemas.py              # Pydantic models for rag/ I/O boundaries
+│   │                                 (Chunk, RetrievalResult, CitedAnswer, etc.)
+│   │
+│   ├── workers/
+│   │   ├── __init__.py
+│   │   ├── ingestion_worker.py     # ARQ worker: pick job → call IngestionService → update DB
+│   │   └── settings.py             # ARQ WorkerSettings (concurrency, retry, timeouts)
+│   │
+│   └── api/
+│       ├── __init__.py
+│       ├── app.py                  # FastAPI app factory, lifespan, CORS, middleware
+│       ├── dependencies.py         # Dependency injection: get_db, get_rag_services, etc.
+│       └── routes/
+│           ├── __init__.py
+│           ├── notebooks.py        # CRUD: create, list, get, delete notebook
+│           ├── sources.py          # Upload, list, get status, delete, retry source
+│           ├── chat.py             # POST /chat (SSE streaming), GET /chat/history
+│           ├── summary.py          # POST /summary (SSE streaming)
+│           └── health.py           # GET /health, GET /ready (dependency checks)
+│
+├── eval/
+│   ├── dataset/
+│   │   └── qa_pairs.jsonl          # Ground-truth Q&A pairs with source_chunk_ids
+│   ├── metrics/
+│   │   ├── retrieval.py            # precision@k, recall@k, MRR
+│   │   └── faithfulness.py         # Citation faithfulness (LLM-as-judge + NLI)
+│   ├── run_eval.py                 # CLI entrypoint: run full eval suite
+│   └── compare.py                  # Compare two eval result sets
+│
+├── scripts/
+│   ├── ingest_cli.py               # CLI ingestion (bypasses API, calls rag/ directly)
+│   ├── query_cli.py                # CLI query (bypasses API, calls rag/ directly)
+│   └── seed_eval.py                # Seed eval dataset from annotated documents
+│
+├── tests/
+│   ├── unit/
+│   │   ├── rag/                    # Unit tests for chunkers, loaders, rewriter, verifier
+│   │   └── api/                    # Route handler tests with mocked rag/ services
+│   ├── integration/
+│   │   ├── test_ingestion_e2e.py   # Full ingestion: upload → queue → worker → Qdrant
+│   │   └── test_retrieval_e2e.py   # Full retrieval: query → pipeline → cited answer
+│   └── conftest.py                 # Fixtures: test DB, test Qdrant, test Redis
+│
+└── README.md
+```
+
+### 3.1 Dependency Rule (Enforced)
+
+```
+src/rag/    →  imports: pydantic, langchain, qdrant_client, ollama, standard lib
+              NEVER imports from: src/api/, src/workers/, src/services/, fastapi, sqlalchemy
+
+src/models/ →  imports: sqlalchemy
+              shared across api/, workers/, services/ — but NOT imported by rag/
+
+src/api/    →  imports: src/rag/, src/models/, src/services/
+              NEVER imported by: src/rag/
+
+src/workers/→  imports: src/rag/, src/models/, src/services/
+              NEVER imported by: src/rag/, src/api/
+
+eval/       →  imports: src/rag/ directly (no API, no DB)
+scripts/    →  imports: src/rag/ directly (no API, no DB)
+```
+
+The `rag/` boundary is strict. It takes plain Python objects (Pydantic models from `rag/schemas.py`) and returns plain Python objects. It never touches the database, never reads from object storage, never enqueues jobs. The caller (API route, worker, CLI script, eval harness) handles all infrastructure before calling into `rag/`.
+
+---
+
+## 4. Data Models
+
+### 4.1 PostgreSQL Schema
+
+#### notebooks
+
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| id | UUID | PK, default uuid4 | |
+| name | VARCHAR(255) | NOT NULL | User-facing notebook title |
+| description | TEXT | NULLABLE | Optional description |
+| created_at | TIMESTAMP(tz) | NOT NULL, default now() | |
+| updated_at | TIMESTAMP(tz) | NOT NULL, auto-update | |
+
+#### sources
+
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| id | UUID | PK, default uuid4 | Also used as object storage key |
+| notebook_id | UUID | FK → notebooks.id, NOT NULL | CASCADE on notebook delete |
+| filename | VARCHAR(500) | NOT NULL | Original filename or URL |
+| source_type | ENUM('pdf','web','text') | NOT NULL | Determines loader + chunker selection |
+| content_hash | VARCHAR(64) | NOT NULL | SHA-256 of raw content for deduplication |
+| file_size_bytes | BIGINT | NOT NULL | Validated ≤ 50MB on upload |
+| storage_key | VARCHAR(500) | NOT NULL | Object storage path: `{notebook_id}/{source_id}/{filename}` |
+| status | ENUM | NOT NULL, default 'pending' | See SourceStatus below |
+| error_message | TEXT | NULLABLE | Populated on failure |
+| chunk_count | INTEGER | NULLABLE | Populated on completion |
+| metadata_json | JSONB | NULLABLE | Extra source-level metadata (page_count, title, url, fetch_timestamp) |
+| created_at | TIMESTAMP(tz) | NOT NULL, default now() | |
+| updated_at | TIMESTAMP(tz) | NOT NULL, auto-update | |
+
+**SourceStatus enum:** `pending` → `processing` → `completed` | `failed`
+
+**Unique constraint:** `(notebook_id, content_hash)` — prevents duplicate content within a notebook.
+
+#### ingestion_jobs
+
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| id | UUID | PK, default uuid4 | |
+| source_id | UUID | FK → sources.id, NOT NULL | One job per ingestion attempt |
+| status | ENUM | NOT NULL, default 'queued' | See JobStatus below |
+| retry_count | INTEGER | NOT NULL, default 0 | Incremented on each retry |
+| max_retries | INTEGER | NOT NULL, default 3 | |
+| error_message | TEXT | NULLABLE | Last error message |
+| queued_at | TIMESTAMP(tz) | NOT NULL, default now() | |
+| started_at | TIMESTAMP(tz) | NULLABLE | Set when worker picks up job |
+| completed_at | TIMESTAMP(tz) | NULLABLE | Set on success or final failure |
+
+**JobStatus enum:** `queued` → `running` → `completed` | `failed` | `dead` (exceeded max_retries)
+
+#### chat_sessions
+
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| id | UUID | PK, default uuid4 | |
+| notebook_id | UUID | FK → notebooks.id, NOT NULL | |
+| title | VARCHAR(255) | NULLABLE | Auto-generated from first message or user-set |
+| created_at | TIMESTAMP(tz) | NOT NULL, default now() | |
+
+#### chat_messages
+
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| id | UUID | PK, default uuid4 | |
+| session_id | UUID | FK → chat_sessions.id, NOT NULL | |
+| role | ENUM('user','assistant') | NOT NULL | |
+| content | TEXT | NOT NULL | Raw message text |
+| citations_json | JSONB | NULLABLE | Array of {claim, source_chunk_id, source_id, confidence} |
+| retrieved_chunks_json | JSONB | NULLABLE | Snapshot of chunks used for this response |
+| model_name | VARCHAR(100) | NULLABLE | Which LLM generated this response |
+| created_at | TIMESTAMP(tz) | NOT NULL, default now() | |
+
+### 4.2 Qdrant Collection Schema
+
+One collection per notebook, named `notebook_{notebook_id}` (hyphens replaced with underscores).
+
+**Vector configuration:**
+
+```python
+vectors_config={
+    "dense": models.VectorParams(
+        size=768,                  # Depends on embedding model (e.g., nomic-embed-text)
+        distance=models.Distance.COSINE,
+    ),
+},
+sparse_vectors_config={
+    "sparse": models.SparseVectorParams(
+        modifier=models.Modifier.IDF,  # BM25-style IDF weighting
+    ),
+},
+```
+
+**Point payload schema:**
+
+```json
+{
+  "source_id": "uuid",
+  "source_type": "pdf | web | text",
+  "chunk_index": 0,
+  "chunk_text": "The actual chunk content...",
+  "section_path": "Chapter 3 > 3.2 Architecture > Overview",
+  "page_number": 12,
+  "url": "https://example.com/article",
+  "filename": "architecture_guide.pdf",
+  "char_start": 4520,
+  "char_end": 5180,
+  "token_count": 487
+}
+```
+
+**Point ID:** Deterministic UUID generated from `source_id + chunk_index` using UUID5 namespace. This ensures idempotent upserts — re-ingesting the same source replaces chunks in place.
+
+### 4.3 Object Storage Layout
+
+```
+bucket: workbooklm-uploads
+│
+├── {notebook_id}/
+│   ├── {source_id}/
+│   │   └── {original_filename}        # Raw uploaded file, untouched
+│   ├── {source_id}/
+│   │   └── {original_filename}
+│   └── ...
+```
+
+Files are stored with the original filename for debuggability. The `source_id` directory prevents name collisions. The bucket structure mirrors the relational hierarchy for easy cleanup on notebook deletion.
+
+---
+
+## 5. Component Detail
+
+### 5.1 Ingestion Pipeline (`src/rag/ingestion/`)
+
+#### LoaderProtocol
+
+```python
+class LoaderProtocol(Protocol):
+    def load(self, file_path: Path, metadata: SourceMetadata) -> LoadedDocument:
+        """
+        Parse a file into structured content.
+
+        Args:
+            file_path: Path to the raw file on disk (downloaded from object storage).
+            metadata: Source-level metadata (source_id, source_type, filename, url).
+
+        Returns:
+            LoadedDocument containing raw text blocks with structural annotations
+            (headings, tables, paragraphs) and source-level metadata.
+        """
+        ...
+```
+
+**Implementations:**
+
+| Loader | Library | Key Behavior |
+|---|---|---|
+| PdfLoader | PyMuPDF (fitz) | Extracts text block-by-block preserving reading order. Detects headings via font size heuristics. Extracts tables as structured objects. Tracks page numbers per block. Falls back to OCR (Tesseract via pytesseract) for scanned pages with low text density. |
+| WebLoader | httpx + trafilatura | Fetches URL content. Trafilatura strips nav, footer, ads, cookie banners. Preserves heading hierarchy from HTML semantics (`<h1>`–`<h6>`). Extracts `<title>`, meta description, canonical URL. |
+| TextLoader | chardet + built-in | Detects encoding via chardet. Normalizes line endings. Splits on double newlines as paragraph boundaries. |
+
+#### ChunkerProtocol
+
+```python
+class ChunkerProtocol(Protocol):
+    def chunk(self, document: LoadedDocument, config: ChunkConfig) -> list[Chunk]:
+        """
+        Split a loaded document into chunks with metadata.
+
+        Each chunk carries full provenance: source_id, chunk_index,
+        section_path, page_number, char_start, char_end.
+        """
+        ...
+```
+
+**Chunker selection logic (in IngestionService):**
+
+```python
+def _select_chunker(self, source_type: str, document: LoadedDocument) -> ChunkerProtocol:
+    if source_type == "pdf" and document.has_tables:
+        return CompositeChunker([StructuralChunker(), TableChunker()])
+    elif source_type == "pdf":
+        return StructuralChunker()
+    elif source_type == "web":
+        return RecursiveChunker()  # Content already cleaned by WebLoader
+    else:
+        return RecursiveChunker()
+```
+
+#### ChunkConfig
+
+```python
+class ChunkConfig(BaseModel):
+    chunk_size: int = 512           # Target size in tokens
+    chunk_overlap: int = 64         # Overlap in tokens
+    min_chunk_size: int = 50        # Discard chunks below this threshold
+    tokenizer: str = "cl100k_base" # tiktoken tokenizer for consistent counting
+```
+
+#### IngestionService Orchestration
+
+```python
+class IngestionService:
+    def __init__(
+        self,
+        embedding_service: EmbeddingService,
+        vector_store: QdrantVectorStore,
+    ): ...
+
+    async def ingest(
+        self,
+        file_path: Path,
+        source_metadata: SourceMetadata,
+        chunk_config: ChunkConfig | None = None,
+    ) -> IngestionResult:
+        """
+        Full ingestion pipeline: load → chunk → embed → upsert.
+
+        This method is framework-agnostic. It receives a file path and metadata,
+        returns an IngestionResult. The caller (worker or CLI) handles DB updates
+        and file retrieval from object storage.
+
+        Returns:
+            IngestionResult with chunk_count, duration_ms, and any warnings.
+
+        Raises:
+            LoaderError: If the file cannot be parsed.
+            EmbeddingError: If embedding generation fails.
+            VectorStoreError: If Qdrant upsert fails.
+        """
+        ...
+```
+
+### 5.2 Retrieval Pipeline (`src/rag/retrieval/`)
+
+#### RetrievalPipeline (LangGraph)
+
+The retrieval pipeline is implemented as a LangGraph StateGraph with conditional edges. This makes each step independently testable and the flow visible in LangGraph Studio for debugging.
+
+```
+                ┌────────────────┐
+                │  User Query    │
+                │  + notebook_id │
+                └───────┬────────┘
+                        │
+                ┌───────▼────────┐
+                │  Query Rewrite │
+                │                │
+                │  Strategy:     │
+                │  ├─ HyDE       │
+                │  └─ Multi-query│
+                └───────┬────────┘
+                        │ rewritten queries[]
+                ┌───────▼────────┐
+                │  Hybrid Search │
+                │                │
+                │  For each query:
+                │  ├─ Dense search│
+                │  ├─ Sparse/BM25│
+                │  └─ RRF fusion │
+                └───────┬────────┘
+                        │ candidate chunks[] (deduplicated)
+                ┌───────▼────────┐
+                │  Rerank        │
+                │                │
+                │  Cross-encoder │
+                │  score & sort  │
+                │  Top-k filter  │
+                └───────┬────────┘
+                        │ ranked chunks[] (top-k)
+                ┌───────▼────────┐
+                │  Metadata      │
+                │  Filter        │
+                │  (optional)    │
+                └───────┬────────┘
+                        │
+                        ▼
+                  RetrievalResult
+```
+
+#### Pipeline State
+
+```python
+class RetrievalState(TypedDict):
+    original_query: str
+    notebook_id: str
+    rewritten_queries: list[str]
+    search_results: list[ScoredChunk]     # After hybrid search + RRF
+    reranked_results: list[ScoredChunk]   # After cross-encoder
+    final_results: list[ScoredChunk]      # After metadata filter + top-k cut
+    metadata_filters: dict | None         # Optional: source_type, source_id, etc.
+    config: RetrievalConfig
+```
+
+#### RetrievalConfig
+
+```python
+class RetrievalConfig(BaseModel):
+    rewrite_strategy: Literal["hyde", "multi_query", "none"] = "hyde"
+    multi_query_count: int = 3            # Number of queries for multi_query strategy
+    dense_top_k: int = 20                 # Candidates from dense search per query
+    sparse_top_k: int = 20               # Candidates from sparse search per query
+    rrf_k: int = 60                       # RRF constant (standard default)
+    rerank_top_k: int = 5                 # Final chunks after reranking
+    rerank_model: str = "cohere"          # "cohere" or "bge"
+    score_threshold: float = 0.0          # Minimum rerank score to include
+```
+
+#### Hybrid Search + RRF Fusion
+
+```python
+async def hybrid_search(
+    self,
+    query: str,
+    collection_name: str,
+    dense_top_k: int = 20,
+    sparse_top_k: int = 20,
+) -> list[ScoredChunk]:
+    """
+    Execute dense and sparse search in parallel, fuse with RRF.
+
+    Dense: embed query via Ollama → cosine similarity search in Qdrant.
+    Sparse: Qdrant's built-in sparse vector search (BM25/IDF).
+
+    RRF fusion formula: score(d) = Σ 1 / (k + rank_i(d))
+    where k = 60 (standard), rank_i is the rank in search method i.
+    """
+    ...
+```
+
+#### RerankerProtocol
+
+```python
+class RerankerProtocol(Protocol):
+    async def rerank(
+        self,
+        query: str,
+        chunks: list[ScoredChunk],
+        top_k: int = 5,
+    ) -> list[ScoredChunk]:
+        """
+        Re-score chunks using a cross-encoder model.
+        Returns chunks sorted by cross-encoder score, truncated to top_k.
+        """
+        ...
+```
+
+| Implementation | Model | Latency | Cost |
+|---|---|---|---|
+| CohereReranker | rerank-english-v3.0 | ~200-400ms | ~$1/1k searches |
+| BGEReranker | BAAI/bge-reranker-v2-m3 | ~100-300ms (local GPU) | $0 |
+
+### 5.3 Generation + Verification (`src/rag/generation/`)
+
+#### GenerationService
+
+```python
+class GenerationService:
+    def __init__(self, llm: BaseChatModel, verifier: CitationVerifier): ...
+
+    async def generate_answer(
+        self,
+        query: str,
+        retrieved_chunks: list[ScoredChunk],
+        chat_history: list[ChatTurn] | None = None,
+        stream: bool = True,
+    ) -> AsyncGenerator[AnswerStreamEvent, None] | CitedAnswer:
+        """
+        Generate a grounded answer with inline citations.
+
+        The LLM is instructed to output structured citations:
+        each factual claim maps to one or more source_chunk_ids.
+
+        If stream=True, yields AnswerStreamEvent objects (token, citation, done).
+        If stream=False, returns a complete CitedAnswer.
+
+        Post-generation, the CitationVerifier checks each claim.
+        """
+        ...
+```
+
+#### CitedAnswer Schema
+
+```python
+class Citation(BaseModel):
+    claim: str                     # The specific factual claim
+    source_chunk_ids: list[str]    # Chunk IDs supporting this claim
+    source_ids: list[str]          # Parent source IDs (for UI source panel linking)
+    confidence: float              # Verification confidence (0.0 - 1.0)
+    verified: bool                 # Did the verifier confirm support?
+
+class CitedAnswer(BaseModel):
+    answer_text: str               # Full answer with citation markers [1], [2], ...
+    citations: list[Citation]      # Ordered citation objects
+    chunks_used: list[ScoredChunk] # The retrieved chunks (for transparency/debugging)
+    model_name: str                # Which LLM generated this
+    generation_time_ms: int        # Wall clock time
+```
+
+#### CitationVerifier
+
+```python
+class CitationVerifier:
+    """
+    Post-generation grounding check.
+
+    For each (claim, cited_chunk) pair, verify the chunk actually
+    supports the claim. Uses a lightweight NLI approach:
+    embed both claim and chunk, compute cosine similarity.
+    If below threshold, flag as unverified.
+
+    Optionally uses LLM-as-judge for higher accuracy (slower, costs more).
+    """
+
+    def __init__(
+        self,
+        embedding_service: EmbeddingService,
+        similarity_threshold: float = 0.75,
+        use_llm_judge: bool = False,
+        llm: BaseChatModel | None = None,
+    ): ...
+
+    async def verify(self, answer: CitedAnswer) -> CitedAnswer:
+        """
+        Returns a new CitedAnswer with verification results populated.
+        Unverified claims have verified=False and confidence < threshold.
+        """
+        ...
+```
+
+**Verification strategies (configurable):**
+
+| Strategy | Speed | Accuracy | Cost | When to Use |
+|---|---|---|---|---|
+| Embedding similarity | Fast (~50ms) | Moderate | $0 | Default for development and real-time responses |
+| NLI model (cross-encoder) | Medium (~200ms) | High | $0 (local) | When reranker model is already loaded |
+| LLM-as-judge | Slow (~1-2s) | Highest | $$ | Eval pipeline only, not real-time |
+
+### 5.4 Async Worker (`src/workers/`)
+
+```python
+# ingestion_worker.py
+
+async def process_ingestion_job(ctx: dict, source_id: str, notebook_id: str) -> None:
+    """
+    ARQ task function. Called by the worker when a job is dequeued.
+
+    Steps:
+    1. Update source status → "processing" in PostgreSQL
+    2. Download original file from object storage to temp directory
+    3. Call IngestionService.ingest(file_path, metadata)
+    4. On success: update source status → "completed", set chunk_count
+    5. On failure: update source status → "failed", store error_message
+       ARQ handles retry with exponential backoff automatically.
+    6. Clean up temp file
+
+    The worker process runs separately from the API process.
+    It imports from src/rag/ and src/services/ but never from src/api/.
+    """
+    ...
+```
+
+**ARQ Worker Settings:**
+
+```python
+class WorkerSettings:
+    functions = [process_ingestion_job]
+    redis_settings = RedisSettings(host="localhost", port=6379)
+
+    max_jobs = 3                    # Concurrent ingestion jobs
+    job_timeout = 600               # 10 minutes per job (large PDFs)
+    retry_jobs = True
+    max_tries = 4                   # 1 initial + 3 retries
+    retry_delay = 30                # Base delay in seconds (ARQ applies backoff)
+    health_check_interval = 30
+```
+
+---
+
+## 6. API Design
+
+### 6.1 Route Summary
+
+All routes are prefixed with `/api/v1`.
+
+| Method | Path | Description | Response |
+|---|---|---|---|
+| POST | `/notebooks` | Create a notebook | 201 + Notebook |
+| GET | `/notebooks` | List all notebooks | 200 + Notebook[] |
+| GET | `/notebooks/{id}` | Get notebook detail (with source summary) | 200 + NotebookDetail |
+| DELETE | `/notebooks/{id}` | Delete notebook + all sources + Qdrant collection | 204 |
+| POST | `/notebooks/{id}/sources` | Upload a document or submit a URL | 202 + Source (status: pending) |
+| GET | `/notebooks/{id}/sources` | List sources with status | 200 + Source[] |
+| GET | `/sources/{id}` | Get source detail + status | 200 + SourceDetail |
+| DELETE | `/sources/{id}` | Delete source + chunks from Qdrant | 204 |
+| POST | `/sources/{id}/retry` | Retry a failed ingestion | 202 + Source (status: pending) |
+| POST | `/notebooks/{id}/chat` | Send a question (SSE stream) | 200 + SSE stream |
+| GET | `/notebooks/{id}/chat/sessions` | List chat sessions | 200 + ChatSession[] |
+| GET | `/chat/sessions/{id}/messages` | Get messages in a session | 200 + ChatMessage[] |
+| POST | `/notebooks/{id}/summary` | Generate notebook summary (SSE stream) | 200 + SSE stream |
+| POST | `/notebooks/{id}/deep-search` | Search the web for sources | 200 + SearchResult[] |
+| POST | `/notebooks/{id}/deep-search/ingest` | Ingest selected search results | 202 + Source[] |
+| GET | `/health` | Liveness check | 200 |
+| GET | `/ready` | Readiness check (DB, Qdrant, Redis) | 200 or 503 |
+
+### 6.2 Key Request/Response Contracts
+
+#### POST /notebooks/{id}/sources (File Upload)
+
+```
+Content-Type: multipart/form-data
+
+file: <binary>
+source_type: "pdf" | "text"    (auto-detected if omitted)
+```
+
+**Response (202):**
+
+```json
+{
+  "id": "uuid",
+  "notebook_id": "uuid",
+  "filename": "architecture_guide.pdf",
+  "source_type": "pdf",
+  "status": "pending",
+  "file_size_bytes": 2483200,
+  "created_at": "2026-08-13T10:30:00Z"
+}
+```
+
+#### POST /notebooks/{id}/sources (URL Submission)
+
+```json
+{
+  "url": "https://example.com/article",
+  "source_type": "web"
+}
+```
+
+#### POST /notebooks/{id}/chat
+
+```json
+{
+  "message": "What are the key architectural decisions?",
+  "session_id": "uuid | null",
+  "retrieval_config": {
+    "rewrite_strategy": "hyde",
+    "rerank_top_k": 5
+  }
+}
+```
+
+**Response (SSE stream):**
+
+```
+event: token
+data: {"text": "The"}
+
+event: token
+data: {"text": " key"}
+
+event: token
+data: {"text": " architectural"}
+
+...
+
+event: citation
+data: {"index": 1, "claim": "The system uses event-driven architecture", "source_chunk_ids": ["chunk_uuid"], "source_id": "source_uuid", "confidence": 0.92, "verified": true}
+
+event: done
+data: {"session_id": "uuid", "message_id": "uuid", "generation_time_ms": 3200, "model_name": "gpt-4o-mini", "chunks_used_count": 5}
+```
+
+#### POST /notebooks/{id}/deep-search
+
+```json
+{
+  "query": "transformer architecture attention mechanism research papers",
+  "max_results": 10
+}
+```
+
+**Response (200):**
+
+```json
+{
+  "results": [
+    {
+      "title": "Attention Is All You Need",
+      "url": "https://arxiv.org/abs/1706.03762",
+      "snippet": "We propose a new simple network architecture...",
+      "domain": "arxiv.org",
+      "relevance_score": 0.95
+    }
+  ]
+}
+```
+
+#### POST /notebooks/{id}/deep-search/ingest
+
+```json
+{
+  "urls": [
+    "https://arxiv.org/abs/1706.03762",
+    "https://example.com/transformer-guide"
+  ]
+}
+```
+
+**Response (202):**
+
+```json
+{
+  "sources": [
+    {"id": "uuid", "url": "https://arxiv.org/abs/1706.03762", "status": "pending"},
+    {"id": "uuid", "url": "https://example.com/transformer-guide", "status": "pending"}
+  ]
+}
+```
+
+### 6.3 Route Handler Pattern
+
+Every route handler follows the same thin pattern — no business logic in the handler itself:
+
+```python
+@router.post("/{notebook_id}/chat")
+async def chat(
+    notebook_id: UUID,
+    request: ChatRequest,
+    db: AsyncSession = Depends(get_db),
+    retrieval_pipeline: RetrievalPipeline = Depends(get_retrieval_pipeline),
+    generation_service: GenerationService = Depends(get_generation_service),
+) -> EventSourceResponse:
+    # 1. Validate notebook exists (DB lookup)
+    notebook = await get_or_404(db, Notebook, notebook_id)
+
+    # 2. Load chat history if session_id provided
+    history = await load_chat_history(db, request.session_id) if request.session_id else []
+
+    # 3. Call rag/ retrieval pipeline
+    retrieval_result = await retrieval_pipeline.retrieve(
+        query=request.message,
+        collection_name=f"notebook_{notebook_id}",
+        config=request.retrieval_config or RetrievalConfig(),
+    )
+
+    # 4. Call rag/ generation service (streaming)
+    async def event_generator():
+        async for event in generation_service.generate_answer(
+            query=request.message,
+            retrieved_chunks=retrieval_result.chunks,
+            chat_history=history,
+            stream=True,
+        ):
+            yield event.to_sse()
+
+        # 5. Persist chat message after generation completes
+        await save_chat_message(db, ...)
+
+    return EventSourceResponse(event_generator())
+```
+
+---
+
+## 7. Infrastructure & Deployment
+
+### 7.1 Docker Compose (Development)
+
+```yaml
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: workbooklm
+      POSTGRES_USER: workbooklm
+      POSTGRES_PASSWORD: localdev
+    ports: ["5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+
+  qdrant:
+    image: qdrant/qdrant:v1.12.0
+    ports: ["6333:6333", "6334:6334"]
+    volumes: ["qdrant_data:/qdrant/storage"]
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports: ["9000:9000", "9001:9001"]
+    volumes: ["minio_data:/data"]
+
+  ollama:
+    image: ollama/ollama:latest
+    ports: ["11434:11434"]
+    volumes: ["ollama_data:/root/.ollama"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  api:
+    build: .
+    command: uvicorn src.api.app:create_app --host 0.0.0.0 --port 8000 --factory
+    ports: ["8000:8000"]
+    env_file: .env
+    depends_on: [postgres, redis, qdrant, minio, ollama]
+
+  worker:
+    build: .
+    command: arq src.workers.settings.WorkerSettings
+    env_file: .env
+    depends_on: [postgres, redis, qdrant, minio, ollama]
+
+volumes:
+  pgdata:
+  qdrant_data:
+  minio_data:
+  ollama_data:
+```
+
+### 7.2 Configuration (`src/config.py`)
+
+```python
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_prefix="WLM_")
+
+    # Database
+    database_url: str = "postgresql+asyncpg://workbooklm:localdev@localhost:5432/workbooklm"
+
+    # Redis
+    redis_url: str = "redis://localhost:6379"
+
+    # Qdrant
+    qdrant_host: str = "localhost"
+    qdrant_port: int = 6333
+
+    # Object Storage
+    storage_backend: Literal["minio", "s3", "filesystem"] = "minio"
+    storage_endpoint: str = "localhost:9000"
+    storage_access_key: str = "minioadmin"
+    storage_secret_key: str = "minioadmin"
+    storage_bucket: str = "workbooklm-uploads"
+
+    # Ollama
+    ollama_base_url: str = "http://localhost:11434"
+    embedding_model: str = "nomic-embed-text"
+
+    # LLM
+    llm_provider: Literal["openai", "anthropic", "ollama"] = "openai"
+    llm_model: str = "gpt-4o-mini"
+    llm_api_key: str | None = None
+
+    # Reranker
+    reranker_provider: Literal["cohere", "bge"] = "cohere"
+    cohere_api_key: str | None = None
+
+    # Ingestion
+    max_file_size_mb: int = 50
+    max_sources_per_notebook: int = 20
+    default_chunk_size: int = 512
+    default_chunk_overlap: int = 64
+
+    # Worker
+    worker_max_retries: int = 3
+    worker_job_timeout: int = 600
+```
+
+All configuration flows through this single `Settings` class. No magic strings scattered across modules. Environment variables use the `WLM_` prefix to avoid collisions.
+
+---
+
+## 8. Cross-Cutting Concerns
+
+### 8.1 Error Handling Strategy
+
+Errors are categorized into three tiers:
+
+| Tier | Example | Handling |
+|---|---|---|
+| **User error** (4xx) | File too large, invalid notebook_id, unsupported format | Return structured error response with actionable message |
+| **Transient infra** (retryable) | Ollama timeout, Qdrant connection reset, LLM rate limit | Retry with exponential backoff (worker: automatic via ARQ; API: manual retry) |
+| **Fatal** (5xx) | Corrupted PDF, unrecoverable parse error | Log full traceback, mark source as "failed" with error_message, surface to user |
+
+**rag/ layer exceptions** (never raise HTTP exceptions):
+
+```python
+class RAGError(Exception): ...
+class LoaderError(RAGError): ...         # File parsing failures
+class ChunkerError(RAGError): ...        # Chunking failures
+class EmbeddingError(RAGError): ...      # Embedding generation failures
+class VectorStoreError(RAGError): ...    # Qdrant operation failures
+class GenerationError(RAGError): ...     # LLM generation failures
+class VerificationError(RAGError): ...   # Citation verification failures
+```
+
+The API layer catches `RAGError` subtypes and maps them to appropriate HTTP responses. The worker layer catches them and updates PostgreSQL job/source records.
+
+### 8.2 Logging & Observability
+
+| Concern | Tool | Notes |
+|---|---|---|
+| Structured logging | `structlog` | JSON output in production, pretty-print in dev. Every log line includes `notebook_id`, `source_id`, `job_id` where applicable. |
+| Ingestion metrics | Custom timing decorators | Log `load_ms`, `chunk_ms`, `embed_ms`, `upsert_ms` per source for bottleneck identification. |
+| Retrieval metrics | Custom timing decorators | Log `rewrite_ms`, `search_ms`, `rerank_ms`, `generate_ms` per query. |
+| Health checks | `/health` + `/ready` | Liveness (API is up) vs. readiness (DB, Qdrant, Redis all reachable). |
+
+### 8.3 Testing Strategy
+
+```
+tests/
+├── unit/                              # Fast, no external dependencies
+│   ├── rag/
+│   │   ├── test_chunkers.py           # Deterministic: input text → expected chunks
+│   │   ├── test_loaders.py            # Mock file I/O, verify structural extraction
+│   │   ├── test_query_rewriter.py     # Mock LLM, verify prompt construction
+│   │   ├── test_verifier.py           # Mock embeddings, verify threshold logic
+│   │   └── test_rrf_fusion.py         # Pure function: ranked lists → fused scores
+│   └── api/
+│       └── test_routes.py             # Mock rag/ services, verify HTTP contracts
+│
+├── integration/                       # Requires Docker services running
+│   ├── test_ingestion_e2e.py          # Upload → queue → worker → chunks in Qdrant
+│   ├── test_retrieval_e2e.py          # Seed Qdrant → query → verify ranked results
+│   └── test_deep_search_e2e.py        # Web search → select → ingest → verify
+│
+└── conftest.py
+    # Fixtures:
+    # - test_db: isolated PostgreSQL schema per test (or transaction rollback)
+    # - test_qdrant: ephemeral collection per test
+    # - test_redis: flush between tests
+    # - mock_llm: deterministic LLM responses for reproducible tests
+    # - mock_embeddings: fixed vectors for deterministic similarity
+```
+
+### 8.4 Security Considerations (Portfolio Scope)
+
+| Concern | Current Scope | Production Path |
+|---|---|---|
+| Authentication | None (single-user) | Add OAuth2/JWT middleware at API boundary; no rag/ changes needed |
+| Authorization | Notebook isolation via ID | Add user_id FK to notebooks table, enforce ownership in route handlers |
+| File upload validation | Type check + size limit (50MB) | Add virus scanning (ClamAV), stricter MIME validation |
+| SQL injection | Prevented by SQLAlchemy ORM | No raw SQL queries anywhere |
+| CORS | Permissive in dev | Lock to specific frontend origin in production |
+| Rate limiting | None | Add slowapi or Redis-based rate limiter at API level |
+| Secrets | `.env` file (gitignored) | Vault / cloud secrets manager |
+
+---
+
+## 9. Data Flow Summary
+
+### 9.1 Upload & Ingest (Write Path)
+
+```
+User uploads PDF via React UI
+  │
+  ├─ React: POST /api/v1/notebooks/{id}/sources (multipart)
+  │
+  ├─ FastAPI route handler:
+  │   ├─ Validate file type + size
+  │   ├─ Compute SHA-256 content_hash
+  │   ├─ Check (notebook_id, content_hash) uniqueness in PostgreSQL
+  │   ├─ Store file → MinIO: {notebook_id}/{source_id}/{filename}
+  │   ├─ INSERT source record (status: "pending")
+  │   ├─ INSERT ingestion_job record (status: "queued")
+  │   ├─ Enqueue job → ARQ/Redis
+  │   └─ Return 202 { source_id, status: "pending" }
+  │
+  ├─ React: starts polling GET /api/v1/sources/{id} every 2s
+  │
+  ├─ ARQ Worker picks up job:
+  │   ├─ UPDATE source status → "processing"
+  │   ├─ Download file from MinIO to /tmp
+  │   ├─ Call IngestionService.ingest(file_path, metadata):
+  │   │   ├─ PdfLoader.load() → LoadedDocument
+  │   │   ├─ StructuralChunker.chunk() → Chunk[]
+  │   │   ├─ EmbeddingService.embed_batch() → vectors
+  │   │   └─ QdrantVectorStore.upsert() → done
+  │   ├─ UPDATE source status → "completed", chunk_count = N
+  │   └─ Clean up temp file
+  │
+  └─ React: poll sees status "completed", updates source panel
+```
+
+### 9.2 Question & Answer (Read Path)
+
+```
+User types question in React chat UI
+  │
+  ├─ React: POST /api/v1/notebooks/{id}/chat (Accept: text/event-stream)
+  │
+  ├─ FastAPI route handler:
+  │   ├─ Validate notebook exists
+  │   ├─ Load chat history from PostgreSQL (if session_id provided)
+  │   ├─ Call RetrievalPipeline.retrieve():
+  │   │   ├─ QueryRewriter.rewrite() → [hypothetical_doc] or [query1, query2, query3]
+  │   │   ├─ HybridSearch.search() per query → candidate chunks (dense + sparse + RRF)
+  │   │   ├─ Reranker.rerank() → top-k ranked chunks
+  │   │   └─ Return RetrievalResult
+  │   ├─ Call GenerationService.generate_answer(stream=True):
+  │   │   ├─ Build prompt: system + retrieved chunks + chat history + user query
+  │   │   ├─ Stream LLM tokens → yield SSE "token" events
+  │   │   ├─ Parse citations from structured output
+  │   │   ├─ CitationVerifier.verify() → flag unverified claims
+  │   │   └─ Yield SSE "citation" events + final "done" event
+  │   └─ Persist ChatMessage to PostgreSQL (after stream completes)
+  │
+  └─ React: renders tokens as they arrive, renders citation chips after "citation" events
+```
+
+---
+
+## 10. Decision Log
+
+Key architectural decisions and their rationale, for interview reference.
+
+| # | Decision | Alternatives Considered | Why This Choice |
+|---|---|---|---|
+| D1 | ARQ over Celery for job queue | Celery, Dramatiq, Huey | ARQ is async-native (matches FastAPI), uses Redis directly (already in stack), minimal config. Celery is more battle-tested but brings broker complexity we don't need at portfolio scale. |
+| D2 | PostgreSQL over SQLite for relational state | SQLite, MongoDB | PostgreSQL supports concurrent writes from API + worker processes, has JSONB for flexible metadata, and Alembic migrations work seamlessly. SQLite would block under concurrent access. |
+| D3 | MinIO over filesystem for object storage | Local filesystem, direct S3 | MinIO is S3-compatible (production path is a config change, not a code change), runs in Docker, and provides a web console for debugging. Filesystem works but doesn't simulate production behavior. |
+| D4 | Deterministic chunk point IDs (UUID5) | Random UUIDs, hash-based IDs | UUID5(namespace, source_id + chunk_index) ensures re-ingesting the same source overwrites existing points instead of creating duplicates. Critical for idempotent ingestion. |
+| D5 | LangGraph for retrieval pipeline | Plain async functions, LangChain LCEL | LangGraph gives named nodes and edges (visible in LangGraph Studio), conditional routing (skip rerank if <5 candidates), and state snapshots for debugging. LCEL is less transparent for multi-step flows. |
+| D6 | Embedding similarity as default verification | LLM-as-judge only, skip verification | Fast enough for real-time (~50ms), zero cost, catches obvious hallucinations. LLM-as-judge is reserved for eval pipeline where accuracy matters more than latency. |
+| D7 | Per-notebook Qdrant collections | Single collection with payload filters | Stronger data isolation, simpler deletion (drop collection), no filter overhead on every search. Trade-off: more collections to manage, but at portfolio scale (≤20 notebooks) this is irrelevant. |
+| D8 | SSE over WebSockets for streaming | WebSocket, long polling | SSE is simpler for unidirectional server→client streaming (which is all we need for LLM tokens). Native browser support via EventSource. WebSockets would be needed if we added collaborative features. |
+
+---
+
+*This document is maintained alongside the codebase. When implementation diverges from this spec, update the spec — it's the source of truth for architecture discussions and interview prep.*
