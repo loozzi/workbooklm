@@ -1,9 +1,11 @@
 # Project Proposal: WorkbookLM — NotebookLM-Style RAG System
 
-> **Version:** 1.0  
+> **Version:** 1.1  
 > **Author:** Nguyen Quang Thao 
 > **Date:** August 2026  
 > **Status:** In Development
+
+> **Changelog v1.1** — Added the planned knowledge-graph layer (Neo4j / GraphRAG) as a future direction: new Section 9, Phase 8 milestone, stack and cost lines, and associated risks. Everything graph-related is explicitly **planned**, not part of the current build.
 
 ---
 
@@ -191,14 +193,14 @@ A backend-focused engineer with hands-on experience across the modern AI applica
   │ (Vector) │  │ (Embeddings)│  │ (Any provider) │
   └──────────┘  └─────────────┘  └────────────────┘
 
-  ┌──────────────────────┐
-  │   Object Storage     │
-  │   (MinIO / S3 / FS)  │
-  │                      │
-  │  Original uploads    │
-  │  stored by source_id │
-  │  before processing   │
-  └──────────────────────┘
+  ┌──────────────────────┐   ┌ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ┐
+  │   Object Storage     │     Neo4j (Phase 8)
+  │   (MinIO / S3 / FS)  │   │  Knowledge Graph      │
+  │                      │      Entities · Relations
+  │  Original uploads    │   │  Communities          │
+  │  stored by source_id │      Multi-hop traversal
+  │  before processing   │   │  ── PLANNED ──        │
+  └──────────────────────┘   └ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ┘
 ```
 
 **Why these three layers matter:**
@@ -235,6 +237,9 @@ This is not cosmetic — it ensures the retrieval engine is testable, evaluable,
 | Job Queue | `src/workers/ingestion_worker.py` | ARQ-based async worker: picks ingestion jobs, runs the rag/ pipeline, updates status in PostgreSQL |
 | Eval Framework | `eval/` | Precision/recall@k, citation faithfulness, regression testing |
 | API Routes | `src/api/routes/` | Thin FastAPI handlers — notebook CRUD, chat, source management, job status polling |
+| Graph Extractor *(Phase 8)* | `src/rag/graph/extractor.py` | LLM-based entity + relationship extraction from chunks, with evidence chunk IDs attached to every fact |
+| Graph Store *(Phase 8)* | `src/rag/graph/store.py` | Neo4j driver wrapper — idempotent MERGE of entities/relations, Cypher query surface |
+| Graph Retriever *(Phase 8)* | `src/rag/graph/retriever.py` | Local (entity-anchored) and global (community-summary) graph retrieval, fused with vector results |
 
 ---
 
@@ -247,6 +252,7 @@ This is not cosmetic — it ensures the retrieval engine is testable, evaluable,
 | **Embeddings** | Ollama (local) | Cost-free local inference, model-swappable, no API rate limits during development |
 | **LLM** | LangChain abstraction (provider-agnostic) | Swap between OpenAI, Anthropic, Ollama, or any provider without code changes |
 | **Vector Store** | Qdrant | Native hybrid search (dense + sparse/BM25), payload filtering, production-grade performance, self-hostable |
+| **Graph DB** *(Phase 8 — planned)* | Neo4j 5.x Community | Knowledge-graph layer for multi-hop and thematic questions that flat chunk retrieval answers poorly. Chosen for Cypher (declarative variable-length traversal), the Graph Data Science library (Leiden community detection for global GraphRAG summaries), a mature async Python driver, and first-party `neo4j-graphrag` + LangChain integrations. Self-hostable via Docker; AuraDB is the managed path |
 | **Relational DB** | PostgreSQL + SQLAlchemy (async) | Durable state for notebooks, sources, ingestion jobs, chat history. Async driver (asyncpg) matches FastAPI's async model. Alembic for migrations |
 | **Object Storage** | MinIO (dev) / S3 (prod) | Stores original uploaded files keyed by `source_id`. Decouples upload acceptance from processing — originals survive worker crashes and enable retry. Local filesystem fallback for minimal dev setup |
 | **Job Queue** | ARQ (async Redis queue) | Lightweight Python-native async task queue. Ingestion jobs run in a background worker process, not on the API thread. Built-in retry with configurable backoff, job timeout, and dead-letter tracking. Chosen over Celery for simplicity — no broker config beyond Redis, which is already needed for caching |
@@ -269,10 +275,12 @@ This is not cosmetic — it ensures the retrieval engine is testable, evaluable,
 | PostgreSQL | **$0** | Self-hosted via Docker (official image) |
 | Redis (job queue) | **$0** | Self-hosted via Docker; also used for caching |
 | MinIO (object storage) | **$0** | Self-hosted via Docker; S3-compatible API, drop-in replacement for prod S3 |
+| Neo4j Community *(Phase 8)* | **$0** | Self-hosted via Docker. GDS Community edition covers Leiden community detection at this scale |
+| Graph extraction LLM calls *(Phase 8)* | **~$2–10/month** | One extraction pass per chunk at ingestion time. Falls back to a local Ollama model for $0, at lower extraction precision |
 | LLM API (OpenAI/Anthropic) | **~$5–20/month** | Development & eval usage; can fall back to Ollama for $0 |
 | Cohere Rerank API | **~$1–5/month** | 1,000 free searches/month on trial; or use local bge-reranker for $0 |
 | Domain + hosting (demo) | **~$5–15/month** | Optional — for live portfolio demo (e.g., Railway, Fly.io, or a small VPS) |
-| **Total (dev phase)** | **$5–40/month** | Mostly LLM API costs; all infrastructure is self-hostable via Docker Compose |
+| **Total (dev phase)** | **$5–40/month** (**$7–50** once Phase 8 lands) | Mostly LLM API costs; all infrastructure is self-hostable via Docker Compose |
 
 ### 6.2 Production-Scale Cost Estimate (Hypothetical)
 
@@ -288,7 +296,9 @@ If this were deployed for real users, approximate monthly costs at ~100 active u
 | S3 / Object Storage | $1–5/month | Original file storage; cost is negligible at portfolio scale |
 | Redis (managed) | $10–25/month | Upstash or ElastiCache for job queue + caching |
 | Compute (API + worker) | $30–80/month | API server + separate worker process; 2-4 vCPU, 4-8GB RAM total |
-| **Total (production)** | **$141–520/month** | Scales with query volume, not user count |
+| Neo4j *(Phase 8)* | $0–70/month | Self-hosted on the existing worker VM ($0 marginal) or AuraDB Professional (~$65/month for a 1GB instance) |
+| Graph extraction LLM *(Phase 8)* | $20–60/month | One-time cost per ingested document, not per query — scales with ingestion volume |
+| **Total (production)** | **$141–520/month** (**$161–650** with Phase 8) | Scales with query volume, not user count |
 
 ### 6.3 Cost Optimization Strategies
 
@@ -296,6 +306,7 @@ If this were deployed for real users, approximate monthly costs at ~100 active u
 - **Local-first fallback:** Use Ollama for embeddings and bge-reranker locally to eliminate two API cost lines entirely.
 - **Tiered reranking:** Only invoke the cross-encoder reranker when the initial retrieval confidence is below a threshold.
 - **Batch ingestion:** Batch embedding calls during document ingestion to reduce per-request overhead.
+- **Opt-in graph build (Phase 8):** Entity extraction is the most expensive ingestion step. Make it a per-notebook toggle so graph cost is only paid on notebooks that benefit from multi-hop querying.
 
 ---
 
@@ -457,7 +468,111 @@ python eval/compare.py --baseline eval/results/baseline.json --candidate eval/re
 
 ---
 
-## 9. Non-Functional Requirements
+## 9. Future Direction: Knowledge Graph Layer (Neo4j)
+
+> **Status: Planned — Phase 8.** Nothing in this section is implemented. It is documented now because it constrains decisions being made today (chunk ID stability, metadata richness, the `rag/` module boundary), and because the migration path should be a design choice rather than a retrofit.
+
+### 9.1 The Limitation Being Addressed
+
+Vector retrieval — even hybrid, even reranked — answers *"what does my corpus say about X?"* well and *"how do X and Y connect?"* poorly. Two question classes fail systematically:
+
+| Question Class | Example | Why Flat Retrieval Fails |
+|---|---|---|
+| **Multi-hop** | "Which authors cited by this paper also worked on the optimizer used in my second source?" | The answer exists across 3 chunks in 2 documents that share no lexical or semantic overlap with the question. Top-k similarity never assembles the chain. |
+| **Global / thematic** | "What are the main themes across all 15 sources, and where do they disagree?" | The answer is a property of the whole corpus, not of any k chunks. Map-reduce summarization approximates it but has no notion of which concepts actually recur. |
+| **Entity-centric** | "Everything my notebook says about Qdrant." | Semantic search returns the k most similar passages, not the exhaustive set of mentions. Recall is unbounded and unknowable. |
+
+A knowledge graph attacks all three directly: multi-hop becomes variable-length traversal, global becomes community detection over the entity graph, and entity-centric becomes a one-hop neighborhood query with complete recall.
+
+### 9.2 Why Neo4j
+
+| Requirement | What Neo4j Provides |
+|---|---|
+| Multi-hop traversal without join explosion | Native index-free adjacency; `MATCH (a)-[:RELATED_TO*1..3]-(b)` is a first-class query, not a recursive CTE |
+| Global GraphRAG summaries | Graph Data Science library ships Leiden and Louvain community detection — the algorithmic core of Microsoft's GraphRAG global search |
+| Grounding must survive | Relationship properties store `evidence_chunk_ids`, so every graph-derived fact still points back to a verbatim chunk and stays compatible with the existing citation verifier |
+| Python-native, async | Official `neo4j` async driver; `neo4j-graphrag` and LangChain's `Neo4jGraph` / `LLMGraphTransformer` remove most boilerplate |
+| Self-hostable, portable to managed | Community edition in Docker Compose for dev; AuraDB for production with no query changes |
+| Inspectable | Neo4j Browser makes the extracted graph directly viewable — invaluable for debugging extraction quality and for demoing the system |
+
+**Alternatives considered:** ArangoDB (multi-model, but weaker graph-algorithm story), Memgraph (faster, smaller ecosystem, less documentation to lean on), and a `pgrouting`/recursive-CTE approach on the existing PostgreSQL (zero new infrastructure, but multi-hop queries become unreadable and community detection would have to be hand-rolled in Python).
+
+### 9.3 Proposed Graph Model
+
+```
+(:Notebook {id})
+     │ :HAS_SOURCE
+     ▼
+(:Source {id, filename, source_type, url})
+     │ :HAS_CHUNK
+     ▼
+(:Chunk {id, chunk_index, text, section_path, page_number})
+     │ :NEXT (chunk_index + 1, same source)
+     │
+     │ :MENTIONS {count, confidence}
+     ▼
+(:Entity:Concept|Person|Organization|Technology|Location|Event
+        {id, name, normalized_name, description, aliases[]})
+     │ :RELATED_TO {type, description, confidence, evidence_chunk_ids[]}
+     ▼
+(:Entity ...)
+     │ :IN_COMMUNITY
+     ▼
+(:Community {id, level, title, summary, entity_count})
+```
+
+Two invariants make this safe:
+
+1. **The graph never becomes a second source of truth.** `Chunk` nodes mirror Qdrant points by ID; entities and relations are derived data. Dropping the whole graph degrades the system to today's behavior and loses nothing durable.
+2. **Every derived edge carries evidence.** `RELATED_TO.evidence_chunk_ids` links back to the chunks the LLM extracted it from, so a graph-sourced claim goes through the same citation verification as a vector-sourced one.
+
+### 9.4 Retrieval Modes
+
+| Mode | Trigger | Mechanism |
+|---|---|---|
+| **Vector-only** (today) | Default; factual lookup questions | Existing hybrid search → RRF → rerank |
+| **Local graph** | Question names specific entities | Resolve entities → 1–2 hop neighborhood → collect evidence chunks → merge with vector candidates via RRF → rerank |
+| **Global graph** | Question is thematic ("main themes", "how do sources disagree") | Map over community summaries at the chosen hierarchy level → reduce into an answer |
+| **Hybrid** (target default) | Everything else | Vector retrieval first, then graph expansion from entities found in the top-k chunks — catches the neighbor chunk that similarity missed |
+
+Graph retrieval is **additive**: it contributes candidates into the existing fusion + rerank + verify pipeline rather than replacing it. If Neo4j is unreachable, retrieval falls back to vector-only and logs a warning — the graph is never on the critical path for a basic answer.
+
+### 9.5 Ingestion Impact
+
+Graph construction runs as a **second, independent ARQ job** enqueued after a source reaches `completed`, not as an extra step inside the existing ingestion pipeline. This keeps three properties: a source becomes searchable at today's latency, extraction failures never mark a successfully-vectorized source as failed, and the graph can be rebuilt for existing notebooks without re-uploading anything.
+
+```
+[existing]  upload → store → chunk → embed → Qdrant → source: completed
+                                                            │
+[Phase 8]                                                   ▼
+            enqueue graph job → extract entities/relations per chunk
+                              → resolve & merge duplicates
+                              → MERGE into Neo4j (idempotent by entity id)
+                              → recompute communities (Leiden, GDS)
+                              → summarize communities via LLM
+                              → source.graph_status: completed
+```
+
+### 9.6 Evaluation Plan
+
+The graph layer is only justified if it measurably improves answers, so Phase 8 ships with its own eval slice rather than a claim:
+
+- **New dataset:** `eval/dataset/multihop_qa.jsonl` — questions whose ground-truth answer requires evidence from ≥2 documents.
+- **A/B comparison:** vector-only vs. hybrid graph-augmented retrieval on both the existing and multi-hop datasets, using the same precision/recall@k, MRR, and citation-faithfulness metrics.
+- **Cost accounting:** extraction cost per document and added query latency reported alongside quality deltas.
+- **Kill criterion:** if graph augmentation does not improve multi-hop recall@10 by ≥0.15 while holding single-hop precision@5 within 0.03 of baseline, the layer stays off by default and is documented as a negative result — which is itself a defensible portfolio artifact.
+
+### 9.7 Compatibility Requirements on Today's Code
+
+To keep Phase 8 additive rather than a rewrite, the current build must hold three lines:
+
+1. **Chunk IDs are stable and deterministic** (UUID5 over `source_id + chunk_index`) — already the case, and it becomes the join key between Qdrant and Neo4j.
+2. **`src/rag/` stays free of infrastructure concerns** — the graph store is injected into the retrieval pipeline the same way the vector store is, behind a protocol.
+3. **Retrieval config is a data object, not branching logic** — adding `retrieval_mode: vector | local | global | hybrid` to `RetrievalConfig` should not require touching route handlers.
+
+---
+
+## 10. Non-Functional Requirements
 
 | Requirement | Target | Rationale |
 |---|---|---|
@@ -475,7 +590,7 @@ python eval/compare.py --baseline eval/results/baseline.json --candidate eval/re
 
 ---
 
-## 10. Project Milestones & Timeline
+## 11. Project Milestones & Timeline
 
 | Phase | Scope | Duration | Status |
 |---|---|---|---|
@@ -486,12 +601,15 @@ python eval/compare.py --baseline eval/results/baseline.json --candidate eval/re
 | **Phase 5: Eval Framework** | qa_pairs dataset, precision/recall/MRR/faithfulness metrics, comparison tooling | 1 week | ⬜ Planned |
 | **Phase 6: Audio Overview** | Conversational script generation, TTS integration, audio player UI | 1–2 weeks | ⬜ Stretch |
 | **Phase 7: Polish + Deploy** | Error handling, edge cases, demo deployment, README, portfolio writeup | 1 week | ⬜ Planned |
+| **Phase 8: Knowledge Graph (Neo4j)** | Neo4j in Docker Compose, graph schema + constraints, entity/relationship extraction job, entity resolution, Neo4j `MERGE` upsert, local + global graph retrieval, community detection & summaries, graph explorer UI, multi-hop eval dataset and A/B results | 3–4 weeks | ⬜ Future |
 
-**Estimated total: 9–14 weeks** (part-time, alongside other work)
+**Estimated total: 9–14 weeks** for Phases 1–7 (part-time, alongside other work), plus 3–4 weeks for Phase 8.
+
+Phase 8 is deliberately gated behind Phase 5: without a working eval framework there is no way to prove the graph layer earns its cost, and an unmeasured GraphRAG implementation is exactly the kind of unfalsifiable claim this project is built to avoid.
 
 ---
 
-## 11. Risks & Mitigations
+## 12. Risks & Mitigations
 
 | Risk | Impact | Likelihood | Mitigation |
 |---|---|---|---|
@@ -501,10 +619,14 @@ python eval/compare.py --baseline eval/results/baseline.json --candidate eval/re
 | Citation verification is too strict (drops valid claims) | High | Medium | Tune verification threshold on eval set; use semantic similarity, not exact match |
 | Qdrant hybrid search BM25 quality is poor on short chunks | Medium | Medium | Experiment with chunk size and BM25 parameters; compare against standalone BM25 index |
 | Scope creep into features that don't demonstrate RAG depth | Low | High | Strict phase gating; audio overview is explicitly a stretch goal |
+| *(Phase 8)* Entity extraction cost/latency dominates ingestion | Medium | High | Extraction is a separate opt-in job, not inline; batch chunks per LLM call; local Ollama model as the default extractor with a cloud model reserved for benchmark runs |
+| *(Phase 8)* Entity resolution produces near-duplicate nodes ("Qdrant" vs "Qdrant DB") | Medium | High | Normalize + embed entity names, merge above a similarity threshold, keep an `aliases[]` array; tune the threshold on the eval set rather than by eye |
+| *(Phase 8)* Graph adds complexity without measurable answer quality gain | High | Medium | Explicit kill criterion in §9.6 — if the A/B shows no multi-hop gain, ship it off-by-default and document the negative result |
+| *(Phase 8)* Two stores drift out of sync (chunks in Qdrant, none in Neo4j) | Medium | Medium | Shared deterministic chunk IDs; graph writes are idempotent `MERGE`s; a reconciliation script compares point IDs against `:Chunk` node IDs per notebook |
 
 ---
 
-## 12. Success Criteria
+## 13. Success Criteria
 
 This project succeeds if:
 
@@ -518,15 +640,20 @@ This project succeeds if:
 
 5. **The codebase is portfolio-ready.** Clean code, clear module boundaries, README with architecture diagrams, and a live demo (optional).
 
+6. **The architecture absorbs a major extension without a rewrite.** Phase 8 (the Neo4j knowledge-graph layer) plugs into the existing retrieval pipeline as an additional candidate source behind a protocol — if that turns out to require restructuring `rag/`, the module boundaries were wrong.
+
 ---
 
-## 13. References & Inspiration
+## 14. References & Inspiration
 
 - Google NotebookLM — product inspiration for the notebook + grounded Q&A UX
 - LangGraph documentation — orchestration framework for multi-step retrieval pipelines
 - Qdrant hybrid search — native dense + sparse search with RRF fusion
 - RAGAS framework — evaluation metrics for RAG systems (precision, recall, faithfulness)
 - "Precise Zero-Shot Dense Retrieval without Relevance Labels" (HyDE paper) — hypothetical document embeddings for query rewriting
+- "From Local to Global: A Graph RAG Approach to Query-Focused Summarization" (Microsoft GraphRAG) — entity graph construction, Leiden communities, and the local/global retrieval split adopted in §9.4
+- Neo4j GraphRAG documentation and the `neo4j-graphrag` Python package — retrievers, schema modeling, and vector-index-plus-traversal patterns
+- Neo4j Graph Data Science library — Leiden/Louvain community detection used for global graph summaries
 
 ---
 

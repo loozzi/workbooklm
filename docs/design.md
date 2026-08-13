@@ -1,10 +1,12 @@
 # WorkbookLM — Detail Design & UML Document
 
-> **Version:** 1.0
+> **Version:** 1.1
 > **Author:** Nguyen Quang Thao
 > **Date:** August 2026
-> **Parent Documents:** Project Proposal v1.0, Architecture Detail v1.0
+> **Parent Documents:** Project Proposal v1.1, Architecture Detail v1.1
 > **Status:** Living Document
+
+> **Changelog v1.1** — Added the behavioral design for the planned Neo4j knowledge-graph layer: UC-9 (Explore Knowledge Graph) and UC-10 (Multi-Hop Q&A), the graph build state machine (§4.4), sequence diagrams for graph construction and graph-augmented retrieval (§5.6–5.7), the entity extraction/resolution activity diagram (§6.4), the property-graph data model (§8.1), and updated component, deployment, and traceability views. Everything graph-related is marked **Phase 8 — planned**; diagram elements for it are drawn with dashed edges.
 
 ---
 
@@ -45,6 +47,11 @@ graph TB
             UC5[UC-5: Audio Overview]
         end
 
+        subgraph KG["Knowledge Graph (Phase 8 · Planned)"]
+            UC9[UC-9: Explore Knowledge Graph]
+            UC10["UC-10: Multi-Hop / Thematic Q&A"]
+        end
+
         subgraph Internal
             UC6[UC-6: CLI Retrieval]
             UC7[UC-7: Eval Pipeline Execution]
@@ -53,6 +60,7 @@ graph TB
         subgraph Background Processing
             BP1[Process Ingestion Job]
             BP2[Retry Failed Ingestion]
+            BP3["Build Knowledge Graph (P8)"]
         end
     end
 
@@ -65,18 +73,32 @@ graph TB
     User --> UC4
     User --> UC5
     User --> UC8
+    User -.-> UC9
+    User -.-> UC10
 
     UC1a -.->|includes| BP1
     UC1b -.->|includes| BP1
     UC2a -.->|includes| BP1
     BP1 -.->|extends| BP2
+    BP1 -.->|extends| BP3
+
+    UC9 -.->|requires| BP3
+    UC10 -.->|requires| BP3
+    UC10 -.->|extends| UC3
 
     Worker --> BP1
     Worker --> BP2
+    Worker -.-> BP3
 
     Scheduler --> UC6
     Scheduler --> UC7
+
+    style UC9 stroke-dasharray: 5 5
+    style UC10 stroke-dasharray: 5 5
+    style BP3 stroke-dasharray: 5 5
 ```
+
+Dashed elements are **Phase 8 (planned)**. Note that UC-10 *extends* UC-3 rather than replacing it: multi-hop Q&A is the same conversation surface with a different retrieval mode underneath, not a separate feature.
 
 ### 2.2 Use Case Relationships
 
@@ -106,6 +128,21 @@ graph LR
     UC5 -->|includes| TTS[TTS Conversion]
 
     BP1[Process Ingestion] -->|extends| BP2[Retry on Failure]
+
+    BP1 -.->|extends| BP3[Build Graph — P8]
+    BP3 -.->|includes| EXTRACT[Extract Entities\n& Relations]
+    BP3 -.->|includes| RESOLVE[Resolve & Merge\nDuplicate Entities]
+    BP3 -.->|includes| UPSERT_G[MERGE into Neo4j]
+    BP3 -.->|includes| COMM[Detect Communities\n& Summarize]
+
+    UC10[Multi-Hop Q&A — P8] -.->|extends| UC3
+    UC10 -.->|includes| TRAVERSE[Graph Traversal]
+    UC10 -.->|includes| RERANK
+    UC10 -.->|includes| GEN
+    UC10 -.->|includes| VERIFY
+
+    UC9[Explore Graph — P8] -.->|includes| TRAVERSE
+    UC9 -.->|includes| EVIDENCE[Resolve Edge\nto Evidence Chunks]
 ```
 
 ---
@@ -422,6 +459,92 @@ graph LR
 
 ---
 
+### 3.9 UC-9: Explore Knowledge Graph *(Phase 8 — planned)*
+
+| Field | Value |
+|---|---|
+| **ID** | UC-9 |
+| **Name** | Explore Knowledge Graph |
+| **Actor** | End User |
+| **Priority** | Medium (Phase 8) |
+| **Preconditions** | Notebook has `graph_enabled = true` and ≥ 1 source with `graph_status = completed` |
+| **Postconditions** | None — this use case is read-only |
+| **Trigger** | User opens the "Graph" tab in the notebook workspace |
+
+**Main Flow:**
+
+| Step | Actor | System |
+|---|---|---|
+| 1 | User opens the Graph tab | |
+| 2 | | GET /notebooks/{id}/graph |
+| 3 | | Cypher: fetch entities + relations scoped to `notebook_id`, ordered by mention count, capped at `max_nodes` (default 200) |
+| 4 | | Return nodes, edges, and community assignments; set `truncated: true` if the cap was hit |
+| 5 | | Frontend renders a force-directed graph, coloring nodes by community and sizing by mention count |
+| 6 | User clicks an entity node | |
+| 7 | | GET /notebooks/{id}/graph/entities/{entity_id} |
+| 8 | | Return the entity's description, aliases, direct neighbors, and every chunk that mentions it |
+| 9 | | Frontend opens a side panel listing evidence passages with source + page references |
+| 10 | User clicks a relationship edge | |
+| 11 | | Frontend resolves `evidence_chunk_ids` on the edge and displays the exact passages the relation was extracted from |
+| 12 | User clicks an evidence passage | |
+| 13 | | Frontend deep-links into the source viewer at that page/section — the same navigation target as a chat citation chip |
+
+**Alternative Flows:**
+
+| ID | Condition | Flow |
+|---|---|---|
+| 9a | Graph not built for this notebook | Show an empty state with a "Build knowledge graph" button and an estimate of extraction cost/time; clicking it calls POST /notebooks/{id}/graph/build |
+| 9b | Graph build in progress | Show per-source progress from GET /notebooks/{id}/graph/status; poll every 3s |
+| 9c | Graph exceeds `max_nodes` | Return the top-N entities by mention count with `truncated: true`; frontend offers filters by entity type and by community |
+| 9d | User filters by entity type | Re-query with a type filter; traversal is scoped but evidence resolution is unchanged |
+
+**Exception Flows:**
+
+| ID | Condition | Flow |
+|---|---|---|
+| E1 | Neo4j unreachable | Return 503 for graph routes only. Chat, search, and summary continue working normally — the frontend hides the Graph tab rather than showing a broken app. |
+
+---
+
+### 3.10 UC-10: Multi-Hop / Thematic Q&A *(Phase 8 — planned)*
+
+| Field | Value |
+|---|---|
+| **ID** | UC-10 |
+| **Name** | Multi-Hop / Thematic Q&A |
+| **Actor** | End User |
+| **Priority** | High (Phase 8) |
+| **Preconditions** | Same as UC-3, plus a completed graph for the notebook |
+| **Postconditions** | Answer stored in chat_messages with citations; graph context recorded for transparency |
+| **Trigger** | Same chat input as UC-3 — no separate UI |
+
+**Main Flow (deltas from UC-3 only):**
+
+| Step | Actor | System |
+|---|---|---|
+| 1–6 | | Identical to UC-3 (validate, session, persist user message) |
+| 7 | | **Route:** classify the question — entity-centric / multi-hop → `local`; thematic ("main themes", "how do sources compare") → `global`; otherwise → `hybrid` |
+| 8 | | **Vector path:** rewrite + hybrid search, exactly as UC-3 |
+| 9 | | **Graph path (concurrent):** resolve anchor entities from the query and from top vector chunks |
+| 10 | | Cypher: k-hop neighborhood scoped by `notebook_id`; collect evidence chunks from `:MENTIONS` and `RELATED_TO.evidence_chunk_ids` |
+| 11 | | For `global` mode: read community summaries at `community_level` instead of traversing, then map-reduce over them |
+| 12 | | **Fuse:** RRF across vector and graph candidate lists, weighted by `graph_weight` |
+| 13 | | Emit SSE `graph_context` event (anchor entities, hops, subgraph chunk IDs) so the UI can show the reasoning path |
+| 14–18 | | Identical to UC-3: rerank → generate → verify citations → persist |
+
+**Alternative Flows:**
+
+| ID | Condition | Flow |
+|---|---|---|
+| 10a | Graph disabled or not built | Silently fall back to UC-3 behavior (vector-only). No error surfaced — the user gets a normal answer |
+| 10b | Neo4j unreachable mid-query | Log warning, drop graph candidates, continue with vector results. Answer quality degrades; availability does not |
+| 10c | No anchor entities resolved from the query | Skip graph traversal; behave as UC-3 |
+| 10d | Graph traversal exceeds latency budget (default 800ms) | Cancel the traversal task, proceed with whatever vector candidates exist |
+
+**Note on grounding:** graph retrieval contributes *chunks*, never raw triples, into the prompt. Steps 14–18 are therefore byte-for-byte the UC-3 flow, and citation verification applies to graph-sourced claims with no special handling. A relation the LLM extracted but cannot be traced to a chunk never reaches the prompt.
+
+---
+
 ## 4. State Machine Diagrams
 
 ### 4.1 Source Status Lifecycle
@@ -522,6 +645,57 @@ stateDiagram-v2
         to LLM on each turn.
     end note
 ```
+
+### 4.4 Source Graph Status Lifecycle *(Phase 8 — planned)*
+
+`graph_status` is a **second, orthogonal state machine** on the same source row. It only starts moving once `status` has already reached `completed`, and it can fail without affecting `status`. This is the whole safety argument for the graph layer expressed as a state diagram.
+
+```mermaid
+stateDiagram-v2
+    [*] --> not_started : Source created
+
+    not_started --> not_started : Source completes ingestion\nbut notebook.graph_enabled = false
+
+    not_started --> pending : Source status = completed\nAND graph_enabled = true\n(graph job enqueued)
+
+    pending --> processing : Graph worker picks up job
+
+    processing --> completed : Entities + relations\nmerged into Neo4j
+    processing --> failed : Extraction or Neo4j\nwrite fails
+
+    failed --> pending : Retry (auto via ARQ,\nor user-triggered)
+
+    completed --> pending : User rebuilds graph\n(e.g. new entity types)
+
+    completed --> [*] : Source or graph deleted
+    failed --> [*] : Source or graph deleted
+
+    note right of not_started
+        Default for every source.
+        Vector search fully works.
+        Graph tab hidden.
+    end note
+
+    note right of processing
+        LLM extraction running.
+        Source is ALREADY searchable —
+        the user is not blocked.
+    end note
+
+    note right of failed
+        source.status stays "completed".
+        Search unaffected.
+        Graph tab shows partial coverage.
+    end note
+
+    note right of completed
+        entity_count populated.
+        Source contributes to
+        graph retrieval + communities.
+    end note
+```
+
+**Invariant:** no transition in this diagram can move `sources.status` out of `completed`. A notebook with three graph-completed sources and two graph-failed sources is a valid, useful state — the graph simply covers less of the corpus, and vector retrieval still covers all of it.
 
 ---
 
@@ -798,6 +972,136 @@ sequenceDiagram
     FE->>User: Display complete summary with citation chips
 ```
 
+### 5.6 Knowledge Graph Construction *(Phase 8 — planned)*
+
+```mermaid
+sequenceDiagram
+    participant IW as Ingestion Worker
+    participant DB as PostgreSQL
+    participant Q as Redis/ARQ (graph queue)
+    participant GW as Graph Worker
+    participant QD as Qdrant
+    participant EX as GraphExtractor
+    participant LLM as LLM API
+    participant ER as EntityResolver
+    participant OL as Ollama
+    participant N4J as Neo4j
+
+    Note over IW: Source has just reached status = completed
+
+    IW->>DB: SELECT notebooks.graph_enabled
+    alt graph_enabled = false
+        DB-->>IW: false
+        Note over IW: Stop. This is Phase 1-7 behavior.
+    else graph_enabled = true
+        DB-->>IW: true
+        IW->>DB: INSERT graph_job (status: queued)
+        IW->>Q: Enqueue build_graph(source_id, notebook_id)
+    end
+
+    Q->>GW: Dequeue build_graph job
+    GW->>DB: UPDATE sources.graph_status → processing
+
+    GW->>QD: Scroll all points WHERE source_id = {id}
+    QD-->>GW: Chunk texts + metadata
+
+    loop For each batch of 5 chunks
+        GW->>EX: extract(chunk_batch)
+        EX->>LLM: Extraction prompt (structured output)
+        LLM-->>EX: entities[] + relations[]
+        EX->>EX: Drop relations without evidence_chunk_ids
+        EX-->>GW: ExtractionResult
+    end
+
+    GW->>ER: resolve(entities, notebook_id)
+    ER->>N4J: MATCH existing entities by normalized_name
+    N4J-->>ER: Candidate matches
+    ER->>OL: Embed unmatched entity names
+    OL-->>ER: Name vectors
+    ER->>ER: Merge where similarity ≥ 0.92, append aliases
+    ER-->>GW: ResolvedEntity[]
+
+    GW->>N4J: MERGE (:Notebook)-[:HAS_SOURCE]->(:Source)-[:HAS_CHUNK]->(:Chunk)
+    GW->>N4J: MERGE (:Entity) nodes + type labels
+    GW->>N4J: MERGE (:Chunk)-[:MENTIONS]->(:Entity)
+    GW->>N4J: MERGE (:Entity)-[:RELATED_TO {evidence_chunk_ids}]->(:Entity)
+    N4J-->>GW: OK
+
+    GW->>DB: Any other graph_jobs pending for this notebook?
+    alt This was the last one
+        DB-->>GW: none pending
+        GW->>N4J: CALL gds.leiden.write (entity projection)
+        N4J-->>GW: Community assignments
+        loop For each community
+            GW->>LLM: Summarize community entities + relations
+            LLM-->>GW: title + summary
+            GW->>N4J: MERGE (:Community) + [:IN_COMMUNITY] / [:PARENT_OF]
+        end
+    else Others still running
+        DB-->>GW: N pending
+        Note over GW: Defer community rebuild to the last job
+    end
+
+    GW->>DB: UPDATE sources.graph_status → completed, entity_count = N
+    GW->>DB: UPDATE graph_job → completed
+```
+
+### 5.7 Graph-Augmented Q&A *(Phase 8 — planned)*
+
+Only the retrieval segment differs from §5.3. Generation, citation parsing, and verification are unchanged and abbreviated here.
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant API as FastAPI
+    participant RP as Retrieval Pipeline
+    participant HS as Hybrid Search
+    participant QD as Qdrant
+    participant GR as GraphRetriever
+    participant N4J as Neo4j
+    participant RR as Reranker
+    participant GS as Generation + Verification
+
+    User->>API: "How does the reranker relate to the vector store in these papers?"
+    API->>RP: retrieve(query, config.retrieval_mode = "hybrid")
+
+    RP->>RP: Route: multi-hop phrasing → local/hybrid mode
+
+    par Vector path (unchanged)
+        RP->>HS: search(rewritten_queries)
+        HS->>QD: Dense + sparse + RRF
+        QD-->>HS: Vector candidates
+        HS-->>RP: ScoredChunk[]
+    and Graph path (new)
+        RP->>GR: retrieve(query, notebook_id, graph_config)
+        GR->>N4J: Resolve anchor entities\n(query terms + top vector chunk mentions)
+        N4J-->>GR: [Reranker, Qdrant, HNSW]
+        GR->>N4J: MATCH (a:Entity)-[:RELATED_TO*1..2]-(b:Entity)\nWHERE a.notebook_id = $nb
+        N4J-->>GR: Subgraph + evidence_chunk_ids
+        GR->>N4J: MATCH (c:Chunk) WHERE c.id IN $evidence_ids
+        N4J-->>GR: Evidence chunks
+        GR-->>RP: ScoredChunk[] (same type as vector path)
+    end
+
+    alt Neo4j unreachable or times out (>800ms)
+        N4J--xGR: Error / timeout
+        GR-->>RP: [] + logged warning
+        Note over RP: Query proceeds on vector candidates alone
+    end
+
+    RP->>RP: RRF fusion (vector + graph, graph_weight)
+    RP->>RR: rerank(query, fused_candidates, top_k=5)
+    RR-->>RP: Top-5 chunks
+    RP-->>API: RetrievalResult
+
+    API-->>User: SSE event: graph_context\n{anchor_entities, hops_traversed, subgraph_chunk_ids}
+
+    API->>GS: generate_answer(query, chunks, ...)
+    Note over GS: Identical to §5.3 — generation and<br/>citation verification are unaware<br/>that a graph exists
+    GS-->>API: Verified CitedAnswer
+    API-->>User: SSE token / citation / done events
+```
+
 ---
 
 ## 6. Activity Diagrams
@@ -870,7 +1174,7 @@ flowchart TD
     EMBED_Q --> DENSE[Qdrant dense search\ncosine top-k]
     EMBED_Q --> SPARSE_Q[Qdrant sparse search\nBM25 top-k]
 
-    DENSE --> RRF[RRF Fusion\nscore = Σ 1/(k + rank)]
+    DENSE --> RRF["RRF Fusion\nscore = Σ 1/(k + rank)"]
     SPARSE_Q --> RRF
 
     RRF --> COLLECT[Collect candidates]
@@ -921,6 +1225,70 @@ flowchart TD
     FILTER_CHECK -->|Yes| HANDLE[Keep unverified claims\nwith visual flag\nfor transparency]
     HANDLE --> RETURN
 ```
+
+### 6.4 Entity Extraction & Resolution *(Phase 8 — planned)*
+
+```mermaid
+flowchart TD
+    START([Graph worker dequeues job]) --> ENABLED{notebook.graph_enabled?}
+    ENABLED -->|No| SKIP([Exit — nothing to do])
+    ENABLED -->|Yes| STATUS[graph_status → processing]
+
+    STATUS --> SCROLL[Scroll chunks for source\nfrom Qdrant]
+    SCROLL --> BATCH[Batch chunks\ndefault 5 per LLM call]
+
+    BATCH --> EXTRACT[LLM structured extraction\nentities + relations]
+    EXTRACT --> EVIDENCE{Relation has\nevidence_chunk_ids?}
+    EVIDENCE -->|No| DROP[Drop relation\nungrounded facts never stored]
+    EVIDENCE -->|Yes| KEEP[Keep relation]
+
+    DROP --> MORE_BATCH
+    KEEP --> MORE_BATCH{More batches?}
+    MORE_BATCH -->|Yes| BATCH
+    MORE_BATCH -->|No| NORMALIZE[Normalize entity names\nlowercase, strip punctuation,\nexpand known abbreviations]
+
+    NORMALIZE --> EXACT{Exact match on\nnotebook_id + type +\nnormalized_name?}
+    EXACT -->|Yes| REUSE[Reuse existing node\nappend alias if new surface form]
+    EXACT -->|No| EMBED_NAME[Embed entity name + description]
+
+    EMBED_NAME --> SIM[Compare against existing\nentities of the same type]
+    SIM --> THRESH{similarity ≥ 0.92?}
+    THRESH -->|Yes| MERGE_E[Merge into canonical entity\nappend alias]
+    THRESH -->|Borderline 0.85-0.92\nAND llm_adjudication on| JUDGE[LLM: same entity?]
+    THRESH -->|No| NEW_E[Create new canonical entity\nid = uuid5 notebook:type:name]
+
+    JUDGE -->|Same| MERGE_E
+    JUDGE -->|Different| NEW_E
+
+    REUSE --> WRITE
+    MERGE_E --> WRITE
+    NEW_E --> WRITE[MERGE into Neo4j\nnodes, MENTIONS, RELATED_TO]
+
+    WRITE --> LAST{Last pending graph job\nfor this notebook?}
+    LAST -->|No| DONE_SRC[graph_status → completed\nset entity_count]
+    LAST -->|Yes| LEIDEN[GDS Leiden community detection\nover entity projection]
+
+    LEIDEN --> SUMM[LLM summarizes each community\ntitle + summary]
+    SUMM --> HIER[Write Community nodes\n+ IN_COMMUNITY / PARENT_OF]
+    HIER --> DONE_SRC
+
+    DONE_SRC --> DONE([Job complete])
+
+    EXTRACT -->|Error| FAIL[graph_status → failed\nstore error_message]
+    WRITE -->|Neo4j error| FAIL
+    FAIL --> NOTE[sources.status stays completed\nvector search unaffected]
+    NOTE --> RETRY{retry_count\n< max_retries?}
+    RETRY -->|Yes| BACKOFF[ARQ retries with backoff]
+    RETRY -->|No| DEAD[Mark graph job dead\nsource excluded from graph]
+    BACKOFF --> START
+    DEAD --> DONE
+```
+
+Two design choices are visible in this diagram and worth stating explicitly:
+
+**Ungrounded relations are dropped, not stored with low confidence.** A relation the extractor cannot tie to specific chunk IDs has no path back to verbatim text, so it could never survive citation verification anyway. Storing it would only pollute traversal results.
+
+**Community detection is deferred to the last job of a notebook.** Leiden over a partial graph produces communities that are invalidated by the next source anyway, and community summarization is an LLM cost per community — running it per source would multiply that cost by the source count for no benefit.
 
 ---
 
@@ -1225,6 +1593,167 @@ classDiagram
     }
 ```
 
+### 7.4 Graph Layer *(Phase 8 — planned)*
+
+```mermaid
+classDiagram
+    class Entity {
+        +str id
+        +str name
+        +str normalized_name
+        +str entity_type
+        +str description
+        +list~str~ aliases
+        +str notebook_id
+    }
+
+    class Relation {
+        +str source_entity_id
+        +str target_entity_id
+        +str relation_type
+        +str description
+        +float confidence
+        +list~str~ evidence_chunk_ids
+    }
+
+    class ExtractionResult {
+        +list~Entity~ entities
+        +list~Relation~ relations
+        +int chunks_processed
+        +int tokens_used
+    }
+
+    class ResolvedEntity {
+        +Entity canonical
+        +list~str~ merged_from_ids
+        +bool is_new
+    }
+
+    class Community {
+        +str id
+        +int level
+        +str title
+        +str summary
+        +int entity_count
+        +list~str~ entity_ids
+    }
+
+    class Subgraph {
+        +list~Entity~ nodes
+        +list~Relation~ edges
+        +list~Community~ communities
+        +bool truncated
+    }
+
+    class GraphRetrievalConfig {
+        +str mode
+        +int hops
+        +int max_entities
+        +int max_chunks
+        +int community_level
+        +float graph_weight
+    }
+
+    class GraphExtractor {
+        -BaseChatModel llm
+        -list~str~ entity_types
+        -int batch_size
+        +extract(chunks) ExtractionResult
+        -_drop_ungrounded(relations) list~Relation~
+    }
+
+    class EntityResolver {
+        -EmbeddingService embedding_service
+        -GraphStoreProtocol graph_store
+        -float merge_threshold
+        +resolve(entities, notebook_id) list~ResolvedEntity~
+        -_normalize(name) str
+    }
+
+    class GraphStoreProtocol {
+        <<interface>>
+        +upsert_chunks(notebook_id, source_id, chunks) void
+        +upsert_entities(notebook_id, entities) void
+        +upsert_relations(notebook_id, relations) void
+        +neighborhood(notebook_id, entity_ids, hops, limit) Subgraph
+        +communities(notebook_id, level) list~Community~
+        +delete_source(notebook_id, source_id) void
+    }
+
+    class Neo4jGraphStore {
+        -AsyncDriver driver
+        -str database
+        +upsert_chunks(...) void
+        +upsert_entities(...) void
+        +upsert_relations(...) void
+        +neighborhood(...) Subgraph
+        +communities(...) list~Community~
+        +delete_source(...) void
+        -_ensure_constraints() void
+    }
+
+    class CommunityBuilder {
+        -GraphStoreProtocol graph_store
+        -BaseChatModel llm
+        +rebuild(notebook_id, levels) list~Community~
+        -_run_leiden(notebook_id) dict
+        -_summarize(community) Community
+    }
+
+    class GraphRetriever {
+        -GraphStoreProtocol graph_store
+        -EntityResolver resolver
+        +retrieve(query, notebook_id, config) list~ScoredChunk~
+        -_local(query, notebook_id, config) list~ScoredChunk~
+        -_global(query, notebook_id, config) list~ScoredChunk~
+        -_hybrid(query, notebook_id, config) list~ScoredChunk~
+    }
+
+    GraphStoreProtocol <|.. Neo4jGraphStore
+    GraphExtractor --> ExtractionResult
+    ExtractionResult --> "0..*" Entity
+    ExtractionResult --> "0..*" Relation
+    EntityResolver --> ResolvedEntity
+    ResolvedEntity --> "1" Entity
+    EntityResolver --> GraphStoreProtocol
+    CommunityBuilder --> GraphStoreProtocol
+    CommunityBuilder --> "0..*" Community
+    GraphRetriever --> GraphStoreProtocol
+    GraphRetriever --> EntityResolver
+    GraphRetriever --> GraphRetrievalConfig
+    GraphRetriever ..> Subgraph
+    Subgraph --> "0..*" Entity
+    Subgraph --> "0..*" Relation
+```
+
+**Integration point with the existing design (§7.2):** `RetrievalPipeline` gains one optional dependency — `GraphRetriever | None` — and `RetrievalConfig` gains `retrieval_mode` plus a nested `GraphRetrievalConfig`. `GraphRetriever.retrieve()` returns `list[ScoredChunk]`, the same type `HybridSearch` produces, which is why nothing downstream of fusion changes.
+
+```mermaid
+classDiagram
+    class RetrievalPipeline {
+        -QueryRewriter rewriter
+        -HybridSearch search
+        -RerankerProtocol reranker
+        -GraphRetriever graph_retriever
+        +retrieve(query, collection, config) RetrievalResult
+    }
+
+    class RetrievalConfig {
+        +str rewrite_strategy
+        +int rerank_top_k
+        +str retrieval_mode
+        +GraphRetrievalConfig graph
+    }
+
+    class GraphRetriever {
+        +retrieve(query, notebook_id, config) list~ScoredChunk~
+    }
+
+    RetrievalPipeline --> "0..1" GraphRetriever : optional, Phase 8
+    RetrievalPipeline --> RetrievalConfig
+    RetrievalConfig --> "0..1" GraphRetrievalConfig
+```
+
 ---
 
 ## 8. Entity Relationship Diagram
@@ -1234,12 +1763,14 @@ erDiagram
     NOTEBOOK ||--o{ SOURCE : contains
     NOTEBOOK ||--o{ CHAT_SESSION : has
     SOURCE ||--o{ INGESTION_JOB : triggers
+    SOURCE ||--o{ GRAPH_JOB : "triggers (P8)"
     CHAT_SESSION ||--o{ CHAT_MESSAGE : contains
 
     NOTEBOOK {
         uuid id PK
         varchar name
         text description
+        bool graph_enabled "P8, default false"
         timestamp created_at
         timestamp updated_at
     }
@@ -1256,8 +1787,24 @@ erDiagram
         text error_message
         int chunk_count
         jsonb metadata_json
+        enum graph_status "P8: not_started | pending | processing | completed | failed"
+        int entity_count "P8"
         timestamp created_at
         timestamp updated_at
+    }
+
+    GRAPH_JOB {
+        uuid id PK
+        uuid source_id FK
+        enum status "queued | running | completed | failed | dead"
+        int retry_count
+        int max_retries
+        int entities_extracted
+        int relations_extracted
+        text error_message
+        timestamp queued_at
+        timestamp started_at
+        timestamp completed_at
     }
 
     INGESTION_JOB {
@@ -1291,6 +1838,49 @@ erDiagram
     }
 ```
 
+`GRAPH_JOB` intentionally mirrors `INGESTION_JOB` field for field. The two job types have identical lifecycles, so they share retry semantics, status enums, and observability code — only the task function differs.
+
+### 8.1 Neo4j Property Graph Model *(Phase 8 — planned)*
+
+The relational model above stores *application state*. The property graph below stores *derived knowledge*. Nothing here is authoritative: `:Notebook`, `:Source`, and `:Chunk` mirror IDs that already exist in PostgreSQL and Qdrant, and `:Entity` / `:Community` are LLM-derived and rebuildable.
+
+```mermaid
+graph TB
+    NB["(:Notebook)<br/>id, name"]
+    SRC["(:Source)<br/>id, filename, source_type, url"]
+    CHK["(:Chunk)<br/>id ← Qdrant point ID<br/>chunk_index, text,<br/>section_path, page_number"]
+    CHK2["(:Chunk)<br/>next in reading order"]
+    ENT["(:Entity:Technology)<br/>id, name, normalized_name,<br/>description, aliases[]"]
+    ENT2["(:Entity:Concept)<br/>id, name, ..."]
+    COM["(:Community)<br/>id, level, title,<br/>summary, entity_count"]
+    COM2["(:Community)<br/>level - 1, coarser"]
+
+    NB -->|":HAS_SOURCE"| SRC
+    SRC -->|":HAS_CHUNK"| CHK
+    CHK -->|":NEXT"| CHK2
+    CHK -->|":MENTIONS<br/>count, confidence"| ENT
+    CHK2 -->|":MENTIONS"| ENT2
+    ENT -->|":RELATED_TO<br/>type, description,<br/>confidence,<br/>evidence_chunk_ids[]"| ENT2
+    ENT -->|":IN_COMMUNITY"| COM
+    ENT2 -->|":IN_COMMUNITY"| COM
+    COM2 -->|":PARENT_OF"| COM
+```
+
+**The two edges that carry the whole grounding argument:**
+
+`(:Chunk)-[:MENTIONS]->(:Entity)` is how an entity-centric query gets back to text. `(:Entity)-[:RELATED_TO {evidence_chunk_ids}]->(:Entity)` is how a *traversed* relation gets back to text — without that property, a multi-hop answer would be asserting a connection the system cannot show the user. Every traversal result is converted to chunks before it leaves `GraphRetriever`.
+
+**ID correspondence across the three stores:**
+
+| Concept | PostgreSQL | Qdrant | Neo4j |
+|---|---|---|---|
+| Notebook | `notebooks.id` | collection name `notebook_{id}` | `(:Notebook {id})` |
+| Source | `sources.id` | `payload.source_id` | `(:Source {id})` |
+| Chunk | — | point ID = `uuid5(source_id + chunk_index)` | `(:Chunk {id})` — **same UUID** |
+| Entity | — | — | `(:Entity {id})` = `uuid5(notebook:type:normalized_name)` |
+
+The shared chunk UUID is the join key that makes the whole design work: graph traversal yields chunk IDs, those IDs resolve directly against Qdrant payloads and against citation records, and no translation table is needed anywhere.
+
 ---
 
 ## 9. Component Diagram
@@ -1314,6 +1904,7 @@ graph TB
     subgraph Worker Layer
         ARQ_W[ARQ Worker Process]
         IW[Ingestion Worker]
+        GW[Graph Worker — P8]
     end
 
     subgraph RAG Engine
@@ -1342,6 +1933,14 @@ graph TB
             SUM[Summarizer]
             PROMPTS[Prompt Templates]
         end
+
+        subgraph GRAPH_P8["Graph (Phase 8 · Planned)"]
+            GEX[Graph Extractor]
+            GRES[Entity Resolver]
+            GSTORE[Neo4j Graph Store]
+            GCOM[Community Builder]
+            GRET[Graph Retriever]
+        end
     end
 
     subgraph Infrastructure
@@ -1352,6 +1951,7 @@ graph TB
         OLLAMA[Ollama]
         LLM_API[LLM API<br/>OpenAI / Anthropic]
         COHERE[Cohere Rerank]
+        NEO[(Neo4j — P8)]
     end
 
     REACT -->|REST + SSE| FASTAPI
@@ -1378,7 +1978,26 @@ graph TB
     RR -->|rerank| COHERE
     IW -->|files| MINIO
     SR & IW & CR -->|state| PG
+
+    REDIS -.->|graph queue| GW
+    GW -.-> GEX & GRES & GCOM
+    GEX -.->|extract| LLM_API
+    GCOM -.->|summarize| LLM_API
+    GRES -.->|embed names| ES
+    GEX & GRES & GCOM & GRET -.-> GSTORE
+    GSTORE -.->|Cypher / Bolt| NEO
+    GW -.->|chunks| QD
+    GW -.->|graph_status| PG
+    RP -.->|optional candidates| GRET
+    DSR2[Graph Routes — P8] -.-> GRET
+    FASTAPI -.-> DSR2
+
+    style GW stroke-dasharray: 5 5
+    style NEO stroke-dasharray: 5 5
+    style DSR2 stroke-dasharray: 5 5
 ```
+
+Dashed edges are Phase 8. The one that matters architecturally is `RP -.-> GRET`: the graph enters the system as an *optional candidate source hanging off the existing retrieval pipeline*, not as a parallel pipeline. Everything downstream of RRF fusion — reranking, generation, verification, persistence — is untouched.
 
 ---
 
@@ -1393,8 +2012,9 @@ graph TB
             QD_C[Qdrant v1.12<br/>:6333 / :6334]
             MINIO_C[MinIO<br/>:9000 / :9001]
             OLLAMA_C[Ollama<br/>:11434<br/>GPU passthrough]
+            NEO_C[Neo4j 5 Community — P8<br/>:7474 browser / :7687 bolt<br/>APOC + GDS plugins]
             API_C[API Container<br/>uvicorn :8000]
-            WORKER_C[Worker Container<br/>arq process]
+            WORKER_C[Worker Container<br/>arq: ingestion + graph queues]
         end
 
         VITE[Vite Dev Server<br/>:5173]
@@ -1410,7 +2030,14 @@ graph TB
     API_C --> OLLAMA_C & OPENAI
     WORKER_C --> PG_C & REDIS_C & QD_C & MINIO_C & OLLAMA_C
     API_C -->|rerank| COHERE_API
+
+    API_C -.->|read: traversal| NEO_C
+    WORKER_C -.->|write: MERGE + GDS| NEO_C
+
+    style NEO_C stroke-dasharray: 5 5
 ```
+
+**Deployment notes for Phase 8:** Neo4j needs ~2GB heap for a portfolio-scale graph, which is the largest single memory addition to the compose stack. The graph worker runs in the *same* container as the ingestion worker but consumes a separate ARQ queue with lower concurrency, so extraction never starves the ingestion path the user is actively waiting on. In production, Neo4j is the one service that can be swapped for a managed instance (AuraDB) by changing `neo4j_uri` alone.
 
 ---
 
@@ -1418,12 +2045,12 @@ graph TB
 
 ```mermaid
 flowchart TD
-    START([User opens WorkbookLM]) --> CREATE[Create new notebook\n"AI Research Notes"]
+    START([User opens WorkbookLM]) --> CREATE["Create new notebook\n'AI Research Notes'"]
     CREATE --> UPLOAD_CHOICE{How to add sources?}
 
     UPLOAD_CHOICE -->|Upload files| UPLOAD[Upload 2 PDFs\n+ 1 TXT file]
     UPLOAD_CHOICE -->|Paste URLs| URL[Submit 2 web article URLs]
-    UPLOAD_CHOICE -->|Deep search| SEARCH[Search: "attention\nmechanism papers"]
+    UPLOAD_CHOICE -->|Deep search| SEARCH["Search: 'attention\nmechanism papers'"]
 
     UPLOAD --> PENDING1[Sources appear with\nPending badges]
     URL --> PENDING2[Sources appear with\nPending badges]
@@ -1439,6 +2066,7 @@ flowchart TD
     INTERACT_CHOICE -->|Ask questions| QA[Type: 'What are the key\ndifferences between\nself-attention and\ncross-attention?']
     INTERACT_CHOICE -->|Get summary| SUMMARY[Click 'Generate Summary']
     INTERACT_CHOICE -->|Listen| AUDIO[Click 'Audio Overview']
+    INTERACT_CHOICE -.->|Explore connections — P8| GRAPH[Open Graph tab]
 
     QA --> ANSWER[Streaming answer appears\nwith citation chips\nlinked to source pages]
     ANSWER --> FOLLOWUP{Follow up?}
@@ -1451,7 +2079,20 @@ flowchart TD
     AUDIO --> AUDIO_RESULT[Audio player appears\nwith conversational\noverview]
     AUDIO_RESULT --> DONE
 
+    GRAPH -.-> GRAPH_BUILT{Graph built?}
+    GRAPH_BUILT -.->|No| BUILD[Click 'Build knowledge graph'\nbackground extraction runs]
+    BUILD -.-> GRAPH_VIEW
+    GRAPH_BUILT -.->|Yes| GRAPH_VIEW[Force-directed graph\ncolored by community]
+    GRAPH_VIEW -.-> CLICK_EDGE[Click a relationship edge]
+    CLICK_EDGE -.-> EVIDENCE_VIEW[See the exact passages\nthe relation was\nextracted from]
+    EVIDENCE_VIEW -.-> MULTIHOP[Ask a multi-hop question\nanswered via traversal]
+    MULTIHOP -.-> DONE
+
     DONE([Continue working\nor create new notebook])
+
+    style GRAPH stroke-dasharray: 5 5
+    style GRAPH_VIEW stroke-dasharray: 5 5
+    style MULTIHOP stroke-dasharray: 5 5
 ```
 
 ---
@@ -1481,7 +2122,14 @@ flowchart TD
 
     CLASSIFY -->|LLM generation\nfailure mid-stream| STREAM_ERR[Emit SSE error event]
     STREAM_ERR --> PARTIAL[Frontend shows\npartial response\n+ error notice\nMessage NOT persisted]
+
+    CLASSIFY -.->|Graph layer — P8| GRAPH_ERR{Read or write?}
+    GRAPH_ERR -.->|Read: traversal| SWALLOW[Log warning\nDrop graph candidates\nAnswer from vector results\nNO user-facing error]
+    GRAPH_ERR -.->|Write: extraction\nor Neo4j MERGE| GRAPH_JOB[Retry with backoff\nthen graph_status = failed\nsources.status stays completed]
+    GRAPH_JOB -.-> GRAPH_UI[Graph tab shows\npartial coverage\n+ rebuild option\nSearch unaffected]
 ```
+
+**The graph layer's error philosophy differs deliberately from the rest of the system:** every other component surfaces failures to the user, because a failed ingestion means missing knowledge. A failed graph traversal means *slightly worse ranking* on an answer the user still receives, so it is logged and swallowed. Surfacing it would train the user to distrust answers that are, in fact, fine.
 
 ---
 
@@ -1533,7 +2181,20 @@ flowchart TB
     P5 -->|re-rank| LLM
     P5 -->|results| USER
     USER -->|selected URLs| P1
+
+    P2 -.->|completed source| P6[6.0 Graph\nConstruction — P8]
+    QD -.->|chunk text| P6
+    P6 -.->|extract + summarize| LLM
+    P6 -.->|nodes + edges| NEO[(Neo4j)]
+    P6 -.->|graph_status| DB
+
+    NEO -.->|subgraph +\nevidence chunk IDs| P3
+    USER -.->|graph exploration| P7[7.0 Graph\nExploration — P8]
+    NEO -.->|entities, relations,\ncommunities| P7
+    P7 -.->|graph + evidence| USER
 ```
+
+Process 6.0 hangs off 2.0 (ingestion) rather than sitting between it and 3.0 — the graph is built *after* content is already searchable. Process 3.0 gains one optional input from Neo4j and is otherwise unchanged: it still emits a cited answer assembled from chunks, whether those chunks came from vector search, graph traversal, or both.
 
 ---
 
@@ -1556,13 +2217,16 @@ graph TB
         WEL --> J1[Job 1: Ingest PDF\ncalls rag/ ingestion]
         WEL --> J2[Job 2: Ingest Web\ncalls rag/ ingestion]
         WEL --> J3[Job 3: Ingest Text\ncalls rag/ ingestion]
-        NOTE[max_jobs = 3\nconcurrent ingestions]
+        WEL -.-> G1[Graph job 1 — P8\nLLM extraction, slow]
+        WEL -.-> G2[Graph job 2 — P8]
+        NOTE[ingestion max_jobs = 3\ngraph max_jobs = 2 — P8]
     end
 
     subgraph Shared Resources
         PG[(PostgreSQL\nconnection pool\nper process)]
         REDIS[(Redis\nconnection pool)]
         QD[(Qdrant\nconnection pool)]
+        NEO[(Neo4j\nconnection pool — P8)]
     end
 
     API_PROCESS --> PG & REDIS & QD
@@ -1577,23 +2241,28 @@ The API process and worker process are separate OS processes sharing no memory. 
 
 Within each process, concurrency is async (asyncio). The API handles many concurrent HTTP requests on a single event loop. The worker runs up to `max_jobs` (default: 3) concurrent ingestion tasks. All external I/O (DB queries, Qdrant calls, Ollama requests, LLM API calls) uses async clients so the event loop is never blocked.
 
+**Phase 8 addition — queue separation.** Graph jobs run on a *separate ARQ queue* consumed by the same worker process, with its own lower concurrency limit (default 2) and a longer timeout (1800s vs. 600s). The separation exists because the two workloads have opposite characteristics: ingestion is embedding-bound, bounded, and blocks a user who is watching a spinner; graph extraction is LLM-bound, unbounded in cost, and blocks nobody. A shared queue would let a batch of graph jobs delay the ingestion the user is actually waiting on. On the read path, `GraphRetriever` runs *concurrently* with `HybridSearch` under `asyncio.gather` with a traversal timeout, so graph latency is bounded by the vector path rather than added to it.
+
 ---
 
 ## 15. Traceability Matrix
 
 Maps use cases to components, API endpoints, and data stores.
 
-| Use Case | API Endpoint | RAG Module | DB Tables | Qdrant | Object Storage |
-|---|---|---|---|---|---|
-| UC-1: Notebook CRUD | /notebooks | — | notebooks | create/drop collection | — |
-| UC-1a: Upload Source | /sources (POST multipart) | IngestionService | sources, ingestion_jobs | upsert points | write original |
-| UC-1b: Submit URL | /sources (POST JSON) | IngestionService | sources, ingestion_jobs | upsert points | write fetched content |
-| UC-2: Deep Search | /deep-search | — | — | — | — |
-| UC-2a: Ingest Results | /deep-search/ingest | IngestionService | sources, ingestion_jobs | upsert points | write fetched content |
-| UC-3: Grounded Q&A | /chat (POST SSE) | RetrievalPipeline, GenerationService | chat_sessions, chat_messages | search points | — |
-| UC-4: Summary | /summary (POST SSE) | GenerationService, Summarizer | — | scroll points | — |
-| UC-5: Audio | /audio (POST) | GenerationService, TTS | — | scroll points | write audio file |
-| UC-8: Delete Source | /sources/{id} (DELETE) | — | sources, ingestion_jobs | delete points | delete file |
+| Use Case | API Endpoint | RAG Module | DB Tables | Qdrant | Object Storage | Neo4j *(P8)* |
+|---|---|---|---|---|---|---|
+| UC-1: Notebook CRUD | /notebooks | — | notebooks | create/drop collection | — | create/detach-delete `:Notebook` |
+| UC-1a: Upload Source | /sources (POST multipart) | IngestionService | sources, ingestion_jobs | upsert points | write original | — |
+| UC-1b: Submit URL | /sources (POST JSON) | IngestionService | sources, ingestion_jobs | upsert points | write fetched content | — |
+| UC-2: Deep Search | /deep-search | — | — | — | — | — |
+| UC-2a: Ingest Results | /deep-search/ingest | IngestionService | sources, ingestion_jobs | upsert points | write fetched content | — |
+| UC-3: Grounded Q&A | /chat (POST SSE) | RetrievalPipeline, GenerationService | chat_sessions, chat_messages | search points | — | — |
+| UC-4: Summary | /summary (POST SSE) | GenerationService, Summarizer | — | scroll points | — | — |
+| UC-5: Audio | /audio (POST) | GenerationService, TTS | — | scroll points | write audio file | — |
+| UC-8: Delete Source | /sources/{id} (DELETE) | — | sources, ingestion_jobs | delete points | delete file | delete source subgraph |
+| **BP-3: Build Graph** *(P8)* | /graph/build (POST), /graph/status (GET) | GraphExtractor, EntityResolver, CommunityBuilder | sources.graph_status, graph_jobs, notebooks.graph_enabled | scroll points (read chunk text) | — | MERGE nodes + edges, GDS Leiden |
+| **UC-9: Explore Graph** *(P8)* | /graph (GET), /graph/entities/{id} (GET) | GraphStore | — | — | — | neighborhood traversal |
+| **UC-10: Multi-Hop Q&A** *(P8)* | /chat (POST SSE, `retrieval_mode`) | RetrievalPipeline + GraphRetriever, GenerationService | chat_sessions, chat_messages | search points | — | k-hop traversal, community read |
 
 ---
 

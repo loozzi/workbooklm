@@ -1,10 +1,12 @@
 # WorkbookLM — Architecture Detail Document
 
-> **Version:** 1.0
+> **Version:** 1.1
 > **Author:** Nguyen Quang Thao
 > **Date:** August 2026
-> **Parent Document:** WorkbookLM Project Proposal v1.0
+> **Parent Document:** WorkbookLM Project Proposal v1.1
 > **Status:** Living Document
+
+> **Changelog v1.1** — Added the planned Neo4j knowledge-graph layer: graph schema (§4.4), graph components (§5.5), graph API routes and contracts (§6.1–6.2), infrastructure and config additions (§7), graph data flows (§9.3–9.4), the rollout plan (§10), and decisions D9–D13. All graph material is marked **Phase 8 — planned** and describes design intent, not implemented code.
 
 ---
 
@@ -40,13 +42,15 @@ WorkbookLM operates as a self-contained application with four external integrati
 
 There is no external auth provider in the portfolio scope. User identity is simplified (single-user or session-based). The system is designed so that an auth layer (OAuth2, JWT) can be added at the API boundary without touching `src/rag/`.
 
+**Phase 8 note:** the planned knowledge-graph layer adds Neo4j as a fifth *internal* dependency (self-hosted, alongside PostgreSQL and Qdrant), not a fifth external integration point. It introduces no new external service. See Section 10.
+
 ---
 
 ## 3. Module Structure
 
 ```
 workbooklm/
-├── docker-compose.yml              # PostgreSQL, Redis, Qdrant, MinIO, Ollama
+├── docker-compose.yml              # PostgreSQL, Redis, Qdrant, MinIO, Ollama (+ Neo4j in Phase 8)
 ├── alembic/                        # Database migrations
 │   ├── alembic.ini
 │   └── versions/
@@ -96,6 +100,18 @@ workbooklm/
 │   │   │   ├── reranker.py         # RerankerProtocol + Cohere/bge implementations
 │   │   │   └── embeddings.py       # EmbeddingService: embed text → vector
 │   │   │
+│   │   ├── graph/                  # ◇ PHASE 8 — planned, not yet implemented
+│   │   │   ├── __init__.py
+│   │   │   ├── schema.py           # Node labels, relationship types, Pydantic Entity/Relation models
+│   │   │   ├── extractor.py        # GraphExtractor: chunk → entities + relations (LLM structured output)
+│   │   │   ├── resolver.py         # EntityResolver: normalize + embed + merge near-duplicate entities
+│   │   │   ├── store.py            # GraphStoreProtocol + Neo4jGraphStore (async driver, MERGE upserts)
+│   │   │   ├── community.py        # CommunityBuilder: GDS Leiden + LLM community summaries
+│   │   │   ├── retriever.py        # GraphRetriever: local / global / hybrid retrieval modes
+│   │   │   └── prompts/
+│   │   │       ├── extraction.py   # Entity + relationship extraction prompt
+│   │   │       └── community.py    # Community summarization prompt
+│   │   │
 │   │   ├── generation/
 │   │   │   ├── __init__.py
 │   │   │   ├── service.py          # GenerationService: prompt → LLM → structured output
@@ -113,6 +129,7 @@ workbooklm/
 │   ├── workers/
 │   │   ├── __init__.py
 │   │   ├── ingestion_worker.py     # ARQ worker: pick job → call IngestionService → update DB
+│   │   ├── graph_worker.py         # ◇ PHASE 8 — build graph for a completed source
 │   │   └── settings.py             # ARQ WorkerSettings (concurrency, retry, timeouts)
 │   │
 │   └── api/
@@ -125,6 +142,7 @@ workbooklm/
 │           ├── sources.py          # Upload, list, get status, delete, retry source
 │           ├── chat.py             # POST /chat (SSE streaming), GET /chat/history
 │           ├── summary.py          # POST /summary (SSE streaming)
+│           ├── graph.py            # ◇ PHASE 8 — graph status, subgraph query, entity lookup
 │           └── health.py           # GET /health, GET /ready (dependency checks)
 │
 ├── eval/
@@ -157,6 +175,7 @@ workbooklm/
 
 ```
 src/rag/    →  imports: pydantic, langchain, qdrant_client, ollama, standard lib
+                        (+ neo4j driver in Phase 8 — a client library, same category as qdrant_client)
               NEVER imports from: src/api/, src/workers/, src/services/, fastapi, sqlalchemy
 
 src/models/ →  imports: sqlalchemy
@@ -173,6 +192,8 @@ scripts/    →  imports: src/rag/ directly (no API, no DB)
 ```
 
 The `rag/` boundary is strict. It takes plain Python objects (Pydantic models from `rag/schemas.py`) and returns plain Python objects. It never touches the database, never reads from object storage, never enqueues jobs. The caller (API route, worker, CLI script, eval harness) handles all infrastructure before calling into `rag/`.
+
+Neo4j sits on the same side of that line as Qdrant: it is a *knowledge store* owned by the RAG engine (chunks, entities, relations — all derived from ingested content), not *application state* like notebooks, jobs, or chat history, which stay in PostgreSQL and stay outside `rag/`. This is the rule that decides where any future data lands.
 
 ---
 
@@ -304,6 +325,60 @@ bucket: workbooklm-uploads
 ```
 
 Files are stored with the original filename for debuggability. The `source_id` directory prevents name collisions. The bucket structure mirrors the relational hierarchy for easy cleanup on notebook deletion.
+
+### 4.4 Neo4j Graph Schema *(Phase 8 — planned)*
+
+The graph is **derived data**. Every node either mirrors a record that already exists in PostgreSQL/Qdrant (by the same ID) or was extracted from chunk text by an LLM. Dropping the entire database and rebuilding from sources is always a valid recovery path — this is what makes the layer safe to add incrementally.
+
+#### Node labels
+
+| Label | Key Properties | Origin |
+|---|---|---|
+| `:Notebook` | `id`, `name` | Mirrors `notebooks.id` |
+| `:Source` | `id`, `filename`, `source_type`, `url` | Mirrors `sources.id` |
+| `:Chunk` | `id`, `chunk_index`, `text`, `section_path`, `page_number`, `source_id` | Mirrors the Qdrant point ID (same UUID5) |
+| `:Entity` | `id`, `name`, `normalized_name`, `description`, `aliases[]`, `notebook_id` | LLM-extracted |
+| `:Community` | `id`, `level`, `title`, `summary`, `entity_count`, `notebook_id` | Computed by GDS Leiden + LLM summarization |
+
+`:Entity` carries a secondary type label — `:Person`, `:Organization`, `:Concept`, `:Technology`, `:Location`, `:Event` — so type filtering is an index hit rather than a property scan. The type set is fixed and closed: an open-ended taxonomy makes entity resolution and evaluation intractable.
+
+#### Relationship types
+
+| Relationship | Properties | Meaning |
+|---|---|---|
+| `(:Notebook)-[:HAS_SOURCE]->(:Source)` | — | Ownership; the scoping edge for every query |
+| `(:Source)-[:HAS_CHUNK]->(:Chunk)` | — | Provenance |
+| `(:Chunk)-[:NEXT]->(:Chunk)` | — | Reading order within a source; enables context-window expansion around a hit |
+| `(:Chunk)-[:MENTIONS]->(:Entity)` | `count`, `confidence` | The evidence edge — how the graph gets back to verbatim text |
+| `(:Entity)-[:RELATED_TO]->(:Entity)` | `type`, `description`, `confidence`, `evidence_chunk_ids[]` | LLM-extracted semantic relation, always carrying its evidence |
+| `(:Entity)-[:IN_COMMUNITY]->(:Community)` | — | Leiden assignment at a given hierarchy level |
+| `(:Community)-[:PARENT_OF]->(:Community)` | — | Hierarchy across Leiden levels, for global search at varying granularity |
+
+#### Constraints & indexes
+
+```cypher
+CREATE CONSTRAINT chunk_id      IF NOT EXISTS FOR (c:Chunk)     REQUIRE c.id IS UNIQUE;
+CREATE CONSTRAINT source_id     IF NOT EXISTS FOR (s:Source)    REQUIRE s.id IS UNIQUE;
+CREATE CONSTRAINT notebook_id   IF NOT EXISTS FOR (n:Notebook)  REQUIRE n.id IS UNIQUE;
+CREATE CONSTRAINT entity_id     IF NOT EXISTS FOR (e:Entity)    REQUIRE e.id IS UNIQUE;
+CREATE CONSTRAINT community_id  IF NOT EXISTS FOR (c:Community) REQUIRE c.id IS UNIQUE;
+
+CREATE INDEX entity_notebook_name IF NOT EXISTS
+  FOR (e:Entity) ON (e.notebook_id, e.normalized_name);
+```
+
+**Entity ID scheme:** `uuid5(NAMESPACE_ENTITY, f"{notebook_id}:{entity_type}:{normalized_name}")`. Deterministic and notebook-scoped, so re-running extraction `MERGE`s onto the same node instead of duplicating it — the same idempotency argument as the Qdrant point IDs (D4).
+
+**Isolation:** every node carries `notebook_id` and every query is scoped by it. This differs from the per-notebook-collection approach used in Qdrant (D7) because Neo4j has no cheap equivalent of dropping a collection per notebook; a single database with an indexed scoping property is the idiomatic model, and notebook deletion becomes `MATCH (n:Notebook {id: $id})-[*]->(x) DETACH DELETE`.
+
+#### PostgreSQL additions for Phase 8
+
+The graph build is tracked in the relational store like any other job:
+
+- `sources.graph_status` — ENUM `not_started | pending | processing | completed | failed`, default `not_started`
+- `sources.entity_count` — INTEGER, nullable
+- `graph_jobs` table — same shape as `ingestion_jobs` (`id`, `source_id`, `status`, `retry_count`, `error_message`, timestamps)
+- `notebooks.graph_enabled` — BOOLEAN, default `false`; the per-notebook opt-in that keeps extraction cost bounded
 
 ---
 
@@ -654,6 +729,145 @@ class WorkerSettings:
     health_check_interval = 30
 ```
 
+### 5.5 Graph Layer *(`src/rag/graph/` — Phase 8, planned)*
+
+#### GraphExtractor
+
+```python
+class GraphExtractor:
+    """
+    Extract entities and relationships from chunk text via LLM structured output.
+
+    Chunks are batched (default: 5 per call) to amortize prompt overhead —
+    extraction is the dominant cost of the graph build, so batch size is the
+    main cost/quality dial.
+
+    Every extracted relation carries the chunk IDs it came from. A relation
+    the model cannot ground in a specific chunk is dropped, not stored.
+    """
+
+    def __init__(self, llm: BaseChatModel, entity_types: list[str], batch_size: int = 5): ...
+
+    async def extract(self, chunks: list[Chunk]) -> ExtractionResult:
+        """Returns entities[] and relations[], each tagged with evidence_chunk_ids."""
+        ...
+```
+
+#### EntityResolver
+
+```python
+class EntityResolver:
+    """
+    Collapse near-duplicate entities ("Qdrant", "Qdrant DB", "qdrant vector store")
+    into one canonical node with aliases.
+
+    Three-stage cascade, cheapest first:
+      1. Exact match on (notebook_id, entity_type, normalized_name)
+      2. Embedding similarity above `merge_threshold` within the same type
+      3. Optional LLM adjudication for the ambiguous band near the threshold
+
+    The threshold is tuned on the eval set, not chosen by eye — over-merging
+    silently destroys precision and is hard to spot by inspection.
+    """
+
+    def __init__(
+        self,
+        embedding_service: EmbeddingService,
+        graph_store: GraphStoreProtocol,
+        merge_threshold: float = 0.92,
+        use_llm_adjudication: bool = False,
+    ): ...
+
+    async def resolve(self, entities: list[Entity], notebook_id: str) -> list[ResolvedEntity]: ...
+```
+
+#### GraphStoreProtocol
+
+```python
+class GraphStoreProtocol(Protocol):
+    async def upsert_chunks(self, notebook_id: str, source_id: str, chunks: list[Chunk]) -> None: ...
+    async def upsert_entities(self, notebook_id: str, entities: list[ResolvedEntity]) -> None: ...
+    async def upsert_relations(self, notebook_id: str, relations: list[Relation]) -> None: ...
+    async def neighborhood(
+        self, notebook_id: str, entity_ids: list[str], hops: int = 2, limit: int = 50,
+    ) -> Subgraph: ...
+    async def communities(self, notebook_id: str, level: int = 1) -> list[Community]: ...
+    async def delete_source(self, notebook_id: str, source_id: str) -> None: ...
+```
+
+All writes are `MERGE`-based and therefore idempotent, matching the vector store's upsert semantics:
+
+```cypher
+UNWIND $entities AS e
+MERGE (n:Entity {id: e.id})
+  ON CREATE SET n.name = e.name, n.normalized_name = e.normalized_name,
+                n.notebook_id = $notebook_id, n.created_at = datetime()
+  ON MATCH  SET n.aliases = apoc.coll.toSet(coalesce(n.aliases, []) + e.aliases),
+                n.description = coalesce(e.description, n.description)
+WITH n, e
+CALL apoc.create.addLabels(n, [e.entity_type]) YIELD node
+RETURN count(node)
+```
+
+#### GraphRetriever
+
+```python
+class GraphRetriever:
+    """
+    Graph-side candidate generation. Returns ScoredChunk objects — the same
+    type the vector path produces — so results merge into the existing
+    RRF + rerank + verify pipeline without special-casing downstream.
+
+    Modes:
+      local  — resolve query entities → k-hop neighborhood → evidence chunks
+      global — map over community summaries at `community_level`, then reduce
+      hybrid — vector top-k first, expand from entities mentioned in those chunks
+    """
+
+    async def retrieve(
+        self, query: str, notebook_id: str, config: GraphRetrievalConfig,
+    ) -> list[ScoredChunk]: ...
+```
+
+```python
+class GraphRetrievalConfig(BaseModel):
+    mode: Literal["local", "global", "hybrid"] = "hybrid"
+    hops: int = 2                     # Traversal depth for local/hybrid
+    max_entities: int = 10            # Anchor entities per query
+    max_chunks: int = 20              # Evidence chunks pulled from the subgraph
+    community_level: int = 1          # Leiden hierarchy level for global mode
+    graph_weight: float = 0.5         # Weight of graph candidates in RRF fusion
+```
+
+`RetrievalConfig` (§5.2) gains one field — `retrieval_mode: Literal["vector", "graph", "hybrid"] = "vector"` — plus an optional nested `GraphRetrievalConfig`. Default stays `vector`, so Phase 8 changes no existing behavior until it is explicitly turned on.
+
+**Degradation:** if Neo4j is unreachable or the notebook has `graph_enabled = false`, `GraphRetriever` returns an empty candidate list and logs a warning. Retrieval continues on vector results alone. The graph is never on the critical path for producing an answer.
+
+#### Graph Worker
+
+```python
+# graph_worker.py
+
+async def process_graph_job(ctx: dict, source_id: str, notebook_id: str) -> None:
+    """
+    ARQ task, enqueued after a source reaches status "completed".
+
+    1. Update source.graph_status → "processing"
+    2. Scroll all chunks for this source from Qdrant
+    3. GraphExtractor.extract(chunks)            ← dominant cost
+    4. EntityResolver.resolve(entities)
+    5. GraphStore.upsert_chunks / upsert_entities / upsert_relations
+    6. If this is the notebook's last pending graph job:
+         CommunityBuilder.rebuild(notebook_id)   ← GDS Leiden + LLM summaries
+    7. Update source.graph_status → "completed", set entity_count
+
+    Runs on the same worker process but a separate queue with lower
+    concurrency — extraction is LLM-bound and must not starve ingestion,
+    which is what the user is actually waiting on.
+    """
+    ...
+```
+
 ---
 
 ## 6. API Design
@@ -681,6 +895,11 @@ All routes are prefixed with `/api/v1`.
 | POST | `/notebooks/{id}/deep-search/ingest` | Ingest selected search results | 202 + Source[] |
 | GET | `/health` | Liveness check | 200 |
 | GET | `/ready` | Readiness check (DB, Qdrant, Redis) | 200 or 503 |
+| POST | `/notebooks/{id}/graph/build` *(Phase 8)* | Enable graph + enqueue build for all completed sources | 202 + GraphBuildStatus |
+| GET | `/notebooks/{id}/graph/status` *(Phase 8)* | Per-source graph build progress | 200 + GraphBuildStatus |
+| GET | `/notebooks/{id}/graph` *(Phase 8)* | Fetch subgraph for visualization (optionally filtered by entity or type) | 200 + Subgraph |
+| GET | `/notebooks/{id}/graph/entities/{entity_id}` *(Phase 8)* | Entity detail: neighbors + all evidence chunks | 200 + EntityDetail |
+| DELETE | `/notebooks/{id}/graph` *(Phase 8)* | Drop the notebook's graph (vector search unaffected) | 204 |
 
 ### 6.2 Key Request/Response Contracts
 
@@ -797,6 +1016,59 @@ data: {"session_id": "uuid", "message_id": "uuid", "generation_time_ms": 3200, "
 }
 ```
 
+#### GET /notebooks/{id}/graph *(Phase 8)*
+
+Returns a visualization-ready subgraph. Node and edge shapes are deliberately flat so the frontend can hand them straight to a force-directed renderer.
+
+```json
+{
+  "nodes": [
+    {"id": "ent_uuid", "label": "Qdrant", "type": "Technology", "mention_count": 14, "community_id": "com_uuid"},
+    {"id": "ent_uuid2", "label": "HNSW", "type": "Concept", "mention_count": 6, "community_id": "com_uuid"}
+  ],
+  "edges": [
+    {
+      "source": "ent_uuid",
+      "target": "ent_uuid2",
+      "type": "USES_INDEX",
+      "description": "Qdrant uses HNSW for approximate nearest neighbor search",
+      "confidence": 0.91,
+      "evidence_chunk_ids": ["chunk_uuid_1", "chunk_uuid_2"]
+    }
+  ],
+  "communities": [
+    {"id": "com_uuid", "level": 1, "title": "Vector Search Infrastructure", "entity_count": 12}
+  ],
+  "truncated": false
+}
+```
+
+`evidence_chunk_ids` is present on every edge, which is what lets the UI make a graph edge clickable back to the exact passage it was extracted from — the graph inherits the same citation guarantee as the chat answers.
+
+#### POST /notebooks/{id}/chat with graph mode *(Phase 8)*
+
+Graph retrieval is expressed entirely through the existing chat contract — no new endpoint:
+
+```json
+{
+  "message": "How does the reranker relate to the vector store in these papers?",
+  "session_id": null,
+  "retrieval_config": {
+    "retrieval_mode": "hybrid",
+    "rewrite_strategy": "hyde",
+    "rerank_top_k": 5,
+    "graph": { "mode": "hybrid", "hops": 2, "graph_weight": 0.5 }
+  }
+}
+```
+
+The SSE stream gains one optional event so the UI can show which graph path produced an answer:
+
+```
+event: graph_context
+data: {"anchor_entities": ["Qdrant", "bge-reranker"], "hops_traversed": 2, "subgraph_chunk_ids": ["chunk_uuid_1", "chunk_uuid_7"]}
+```
+
 ### 6.3 Route Handler Pattern
 
 Every route handler follows the same thin pattern — no business logic in the handler itself:
@@ -874,6 +1146,17 @@ services:
     ports: ["9000:9000", "9001:9001"]
     volumes: ["minio_data:/data"]
 
+  # ── Phase 8 (planned) ──────────────────────────────────────
+  neo4j:
+    image: neo4j:5-community
+    environment:
+      NEO4J_AUTH: neo4j/localdev
+      NEO4J_PLUGINS: '["apoc","graph-data-science"]'
+      NEO4J_dbms_memory_heap_max__size: 2G
+    ports: ["7474:7474", "7687:7687"]   # Browser UI, Bolt
+    volumes: ["neo4j_data:/data"]
+  # ───────────────────────────────────────────────────────────
+
   ollama:
     image: ollama/ollama:latest
     ports: ["11434:11434"]
@@ -904,7 +1187,10 @@ volumes:
   qdrant_data:
   minio_data:
   ollama_data:
+  neo4j_data:      # Phase 8
 ```
+
+Note that `api` and `worker` gain `neo4j` in `depends_on` when Phase 8 lands, but neither becomes hard-dependent on it at runtime — `/ready` reports Neo4j separately and a graph outage degrades to vector-only retrieval rather than failing the service.
 
 ### 7.2 Configuration (`src/config.py`)
 
@@ -951,6 +1237,23 @@ class Settings(BaseSettings):
     # Worker
     worker_max_retries: int = 3
     worker_job_timeout: int = 600
+
+    # ── Graph / Neo4j (Phase 8 — planned) ──
+    graph_enabled: bool = False               # Global kill switch; off until Phase 8 ships
+    neo4j_uri: str = "bolt://localhost:7687"
+    neo4j_user: str = "neo4j"
+    neo4j_password: str = "localdev"
+    neo4j_database: str = "neo4j"
+
+    graph_extraction_llm: str = "ollama"      # "ollama" (cheap default) or the cloud llm_provider
+    graph_extraction_batch_size: int = 5      # Chunks per extraction LLM call
+    graph_entity_types: list[str] = [
+        "Person", "Organization", "Concept", "Technology", "Location", "Event",
+    ]
+    graph_entity_merge_threshold: float = 0.92
+    graph_default_hops: int = 2
+    graph_community_levels: int = 2           # Leiden hierarchy depth
+    graph_job_timeout: int = 1800             # 30 min — extraction is slower than ingestion
 ```
 
 All configuration flows through this single `Settings` class. No magic strings scattered across modules. Environment variables use the `WLM_` prefix to avoid collisions.
@@ -979,7 +1282,14 @@ class EmbeddingError(RAGError): ...      # Embedding generation failures
 class VectorStoreError(RAGError): ...    # Qdrant operation failures
 class GenerationError(RAGError): ...     # LLM generation failures
 class VerificationError(RAGError): ...   # Citation verification failures
+
+# Phase 8
+class GraphError(RAGError): ...          # Base for graph layer failures
+class ExtractionError(GraphError): ...   # Entity/relation extraction failures
+class GraphStoreError(GraphError): ...   # Neo4j connection or Cypher failures
 ```
+
+`GraphError` is treated differently from its siblings on the **read** path: `GraphStoreError` during retrieval is caught inside the pipeline, logged, and swallowed — the query proceeds on vector candidates alone. On the **write** path (graph worker) it behaves like any other job failure: retry with backoff, then mark `sources.graph_status = failed` while leaving `sources.status = completed` untouched, since search still works.
 
 The API layer catches `RAGError` subtypes and maps them to appropriate HTTP responses. The worker layer catches them and updates PostgreSQL job/source records.
 
@@ -991,6 +1301,8 @@ The API layer catches `RAGError` subtypes and maps them to appropriate HTTP resp
 | Ingestion metrics | Custom timing decorators | Log `load_ms`, `chunk_ms`, `embed_ms`, `upsert_ms` per source for bottleneck identification. |
 | Retrieval metrics | Custom timing decorators | Log `rewrite_ms`, `search_ms`, `rerank_ms`, `generate_ms` per query. |
 | Health checks | `/health` + `/ready` | Liveness (API is up) vs. readiness (DB, Qdrant, Redis all reachable). |
+| Graph metrics *(Phase 8)* | Custom timing decorators | Per source: `extract_ms`, `resolve_ms`, `graph_upsert_ms`, `community_ms`, `entities_extracted`, `relations_extracted`, `entities_merged`. Per query: `graph_traverse_ms`, `anchor_entities`, `subgraph_size`. Extraction token counts are logged explicitly — it is the one component whose cost scales with corpus size. |
+| Graph readiness *(Phase 8)* | `/ready` reports Neo4j as a **non-blocking** dependency | Neo4j down → `{"neo4j": "degraded"}` with an overall 200, because vector retrieval still works. Only PostgreSQL, Qdrant, and Redis can produce a 503. |
 
 ### 8.3 Testing Strategy
 
@@ -1002,14 +1314,18 @@ tests/
 │   │   ├── test_loaders.py            # Mock file I/O, verify structural extraction
 │   │   ├── test_query_rewriter.py     # Mock LLM, verify prompt construction
 │   │   ├── test_verifier.py           # Mock embeddings, verify threshold logic
-│   │   └── test_rrf_fusion.py         # Pure function: ranked lists → fused scores
+│   │   ├── test_rrf_fusion.py         # Pure function: ranked lists → fused scores
+│   │   ├── test_graph_extractor.py    # ◇ P8: mock LLM, assert evidence_chunk_ids always populated
+│   │   └── test_entity_resolver.py    # ◇ P8: mock embeddings, assert merge/no-merge at threshold
 │   └── api/
 │       └── test_routes.py             # Mock rag/ services, verify HTTP contracts
 │
 ├── integration/                       # Requires Docker services running
 │   ├── test_ingestion_e2e.py          # Upload → queue → worker → chunks in Qdrant
 │   ├── test_retrieval_e2e.py          # Seed Qdrant → query → verify ranked results
-│   └── test_deep_search_e2e.py        # Web search → select → ingest → verify
+│   ├── test_deep_search_e2e.py        # Web search → select → ingest → verify
+│   ├── test_graph_build_e2e.py        # ◇ P8: completed source → graph job → nodes+edges in Neo4j
+│   └── test_graph_retrieval_e2e.py    # ◇ P8: seeded graph → multi-hop query → expected evidence chunks
 │
 └── conftest.py
     # Fixtures:
@@ -1018,6 +1334,7 @@ tests/
     # - test_redis: flush between tests
     # - mock_llm: deterministic LLM responses for reproducible tests
     # - mock_embeddings: fixed vectors for deterministic similarity
+    # - test_neo4j: ◇ P8 — ephemeral database per test, dropped on teardown
 ```
 
 ### 8.4 Security Considerations (Portfolio Scope)
@@ -1028,6 +1345,8 @@ tests/
 | Authorization | Notebook isolation via ID | Add user_id FK to notebooks table, enforce ownership in route handlers |
 | File upload validation | Type check + size limit (50MB) | Add virus scanning (ClamAV), stricter MIME validation |
 | SQL injection | Prevented by SQLAlchemy ORM | No raw SQL queries anywhere |
+| Cypher injection *(Phase 8)* | All Cypher uses parameterized queries (`$notebook_id`, `$entities`); no string interpolation of user input, including entity names | Same rule; additionally never expose a raw-Cypher endpoint to clients |
+| Graph data isolation *(Phase 8)* | Every node carries `notebook_id`; every query is scoped by it | Add `user_id` scoping alongside `notebook_id` when auth lands |
 | CORS | Permissive in dev | Lock to specific frontend origin in production |
 | Rate limiting | None | Add slowapi or Redis-based rate limiter at API level |
 | Secrets | `.env` file (gitignored) | Vault / cloud secrets manager |
@@ -1095,9 +1414,87 @@ User types question in React chat UI
   └─ React: renders tokens as they arrive, renders citation chips after "citation" events
 ```
 
+### 9.3 Graph Build (Write Path) *(Phase 8 — planned)*
+
+```
+Source reaches status "completed" (end of §9.1)
+  │
+  ├─ Ingestion worker checks notebooks.graph_enabled
+  │   └─ false → stop here. Nothing below runs. This is today's behavior.
+  │
+  ├─ true → INSERT graph_job (status: queued), enqueue on the "graph" queue
+  │
+  ├─ Graph worker picks up job:
+  │   ├─ UPDATE sources.graph_status → "processing"
+  │   ├─ Scroll all chunks for source_id from Qdrant (text + metadata)
+  │   ├─ GraphExtractor.extract(chunks, batch_size=5):
+  │   │   ├─ LLM structured output → entities[] + relations[]
+  │   │   └─ Drop any relation without evidence_chunk_ids
+  │   ├─ EntityResolver.resolve(entities, notebook_id):
+  │   │   ├─ Exact match on normalized_name → reuse node
+  │   │   ├─ Embedding similarity ≥ 0.92 → merge, append alias
+  │   │   └─ Otherwise → new canonical entity
+  │   ├─ Neo4jGraphStore MERGE (idempotent):
+  │   │   ├─ :Notebook, :Source, :Chunk nodes (IDs mirror PostgreSQL/Qdrant)
+  │   │   ├─ :Entity nodes + :MENTIONS edges (chunk → entity)
+  │   │   └─ :RELATED_TO edges carrying evidence_chunk_ids
+  │   ├─ If no other graph jobs pending for this notebook:
+  │   │   ├─ GDS Leiden over the :Entity/:RELATED_TO projection
+  │   │   ├─ MERGE :Community nodes + :IN_COMMUNITY / :PARENT_OF edges
+  │   │   └─ LLM summarizes each community → Community.summary
+  │   └─ UPDATE sources.graph_status → "completed", entity_count = N
+  │
+  └─ React: graph panel becomes available for this notebook
+```
+
+The critical property: **everything above runs after the source is already searchable.** A graph job that fails, times out, or is never enqueued leaves the system in exactly its Phase 1–7 state.
+
+### 9.4 Graph-Augmented Q&A (Read Path) *(Phase 8 — planned)*
+
+```
+Same as §9.2 through "Load chat history", then:
+
+  ├─ RetrievalPipeline.retrieve() with retrieval_mode = "hybrid":
+  │   ├─ QueryRewriter.rewrite()                    ← unchanged
+  │   ├─ HybridSearch.search() → vector candidates  ← unchanged
+  │   ├─ GraphRetriever.retrieve():                 ← NEW, runs concurrently
+  │   │   ├─ Resolve anchor entities from query + top vector chunks
+  │   │   ├─ Cypher: k-hop neighborhood around anchors, scoped by notebook_id
+  │   │   ├─ Collect evidence chunks from :MENTIONS and RELATED_TO edges
+  │   │   └─ Return ScoredChunk[] (same type as the vector path)
+  │   │       └─ On Neo4jError: log warning, return [] — query continues
+  │   ├─ RRF fusion across vector + graph candidate lists (graph_weight)
+  │   ├─ Reranker.rerank() → top-k                  ← unchanged
+  │   └─ Return RetrievalResult
+  │
+  └─ Generation + CitationVerifier                  ← entirely unchanged
+```
+
+Graph candidates enter as ordinary `ScoredChunk` objects, so generation, citation extraction, and verification need no knowledge that a graph exists. That is the whole point of returning chunks rather than triples: the grounding guarantee is preserved for free, and a graph-sourced claim is verified against verbatim text exactly like a vector-sourced one.
+
 ---
 
-## 10. Decision Log
+## 10. Phase 8 Rollout Plan *(planned)*
+
+The order below is chosen so every step is independently shippable and reversible. See Proposal §9 for the motivation and the kill criterion.
+
+| Step | Work | Reversible By |
+|---|---|---|
+| 1 | Add Neo4j to Docker Compose; add config block; add `/ready` non-blocking probe | Removing the service |
+| 2 | Alembic migration: `sources.graph_status`, `sources.entity_count`, `notebooks.graph_enabled`, `graph_jobs` table | Down-migration; columns are additive and nullable/defaulted |
+| 3 | `rag/graph/schema.py` + `store.py` + constraint bootstrap; mirror `:Notebook`/`:Source`/`:Chunk` on ingestion | Dropping the database |
+| 4 | `extractor.py` + `resolver.py` + `graph_worker.py`, gated by `graph_enabled = false` default | Feature flag |
+| 5 | `community.py` (GDS Leiden + summaries) | Skipping global mode |
+| 6 | `retriever.py` + `retrieval_mode` in `RetrievalConfig`, default still `"vector"` | Config default |
+| 7 | `eval/dataset/multihop_qa.jsonl` + A/B run: vector vs. hybrid | — |
+| 8 | Graph explorer UI + clickable evidence edges | Frontend flag |
+| 9 | **Decision point:** flip the default to `hybrid` only if the A/B clears the bar in Proposal §9.6 | Config default |
+
+**Rollback story:** at every step, `graph_enabled = false` returns the system to Phase 7 behavior with no data loss, because the graph holds no information that does not already exist in PostgreSQL, Qdrant, or object storage.
+
+---
+
+## 11. Decision Log
 
 Key architectural decisions and their rationale, for interview reference.
 
@@ -1111,6 +1508,11 @@ Key architectural decisions and their rationale, for interview reference.
 | D6 | Embedding similarity as default verification | LLM-as-judge only, skip verification | Fast enough for real-time (~50ms), zero cost, catches obvious hallucinations. LLM-as-judge is reserved for eval pipeline where accuracy matters more than latency. |
 | D7 | Per-notebook Qdrant collections | Single collection with payload filters | Stronger data isolation, simpler deletion (drop collection), no filter overhead on every search. Trade-off: more collections to manage, but at portfolio scale (≤20 notebooks) this is irrelevant. |
 | D8 | SSE over WebSockets for streaming | WebSocket, long polling | SSE is simpler for unidirectional server→client streaming (which is all we need for LLM tokens). Native browser support via EventSource. WebSockets would be needed if we added collaborative features. |
+| D9 *(P8)* | Neo4j for the graph layer | ArangoDB, Memgraph, recursive CTEs on PostgreSQL, Qdrant payload filters | Neo4j gives native multi-hop traversal in Cypher plus the GDS library's Leiden implementation, which is the algorithmic core of global GraphRAG. Doing this on PostgreSQL means hand-rolling community detection and writing unreadable recursive CTEs; Memgraph is faster but has a thinner ecosystem to lean on for a solo build. |
+| D10 *(P8)* | Neo4j **alongside** Qdrant, not replacing it | Neo4j 5 native vector index for everything, Qdrant-only with payload graph emulation | Neo4j's vector index is capable but Qdrant's hybrid dense+sparse search with RRF is stronger, and it is already the tuned, evaluated path. Consolidating would trade a measured component for an unmeasured one to save one container. The two stores join on the deterministic chunk ID (D4). |
+| D11 *(P8)* | Graph build as a separate job on a separate queue | Extra step inside the existing ingestion pipeline | Extraction is LLM-bound and roughly an order of magnitude slower than embedding. Inline, it would delay the moment a source becomes searchable and would let an extraction failure mark a perfectly good source as failed. Separate jobs also make graph rebuild on existing notebooks a normal operation rather than a re-upload. |
+| D12 *(P8)* | Graph retrieval returns `ScoredChunk`, not triples | Feed extracted triples directly into the prompt | Returning chunks means generation, citation, and verification are untouched, and every graph-derived claim is still grounded in verbatim text. Injecting triples would create a second, unverifiable evidence channel — precisely the hand-waving this project exists to avoid. |
+| D13 *(P8)* | Single Neo4j database scoped by `notebook_id` | Per-notebook database (mirroring D7's per-notebook Qdrant collections) | Multi-database is an Enterprise feature in Neo4j, and Community has no cheap per-notebook drop. An indexed `notebook_id` property is the idiomatic model; deletion is a scoped `DETACH DELETE`. Consciously inconsistent with D7 because the constraint differs. |
 
 ---
 
