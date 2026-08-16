@@ -1,1 +1,158 @@
-# workbooklm
+# WorkbookLM
+
+A NotebookLM-style RAG system built for retrieval quality you can measure, and answers you can trace back to the exact passage they came from.
+
+Create a notebook, fill it with documents (PDFs, web pages, plain text, or sources found through web search), and ask questions in natural language. Every factual claim in an answer carries a citation to its source passage — and claims that cannot be traced to a source are flagged rather than passed through silently.
+
+> **Status: specification stage.** The design is complete and under active implementation (Phase 1 of 7). This repository currently contains the design documents; application code lands as phases complete. Nothing here is runnable yet — see [Roadmap](#roadmap).
+
+---
+
+## What makes this different from a RAG demo
+
+Four commitments drive most of the design. Each one costs something, and each one is defended in the docs.
+
+**Grounding is a data structure, not a prompt instruction.** "Cite your sources" in a system prompt is a request. Here, citation is a schema the model must fill, and an independent verification stage checks each claim against the chunk it points at before the answer is finalized. Any future evidence source must return *chunks*, never facts — which is why the planned knowledge-graph layer returns chunks rather than triples.
+
+**Retrieval quality is a number, not an opinion.** The eval framework is a first-class module with a stratified dataset, an LLM-as-judge protocol with calibration, bootstrap confidence intervals on paired deltas, and regression gates that block merges. Ground truth is anchored to character spans rather than chunk IDs, so labels survive a change of chunking strategy — the comparison the eval set exists to make.
+
+**The retrieval engine has no idea it's behind a web server.** `src/rag/` imports no web framework, touches no database, and reads no files from storage. The eval harness, a CLI script, and an API route all call the same code the same way, so an offline quality number describes production behavior rather than approximating it.
+
+**Ingest and query never compromise for each other.** Parsing a 50MB PDF and embedding 800 chunks must not stall a chat request, so ingestion runs asynchronously in a worker with durable job state, retries, and per-source status. A failed ingestion has an error message and a retry button instead of being silently empty.
+
+---
+
+## Architecture at a glance
+
+```mermaid
+graph TB
+    FE[Frontend<br/>React · Vite · Tailwind]
+
+    API[API Service<br/>FastAPI]
+    WORKER[Worker Service<br/>ARQ]
+
+    PG[(PostgreSQL<br/>application state)]
+    QDR[(Qdrant<br/>vectors + chunk text)]
+    REDIS[(Redis<br/>job queue)]
+    OBJ[(Object Storage<br/>original files)]
+    NEO[(Neo4j — Phase 8<br/>knowledge graph)]
+
+    FE -->|REST + SSE| API
+
+    API -->|read / write| PG
+    API -->|search| QDR
+    API -->|enqueue| REDIS
+    API -->|store original| OBJ
+
+    REDIS -->|dequeue| WORKER
+    WORKER -->|update status| PG
+    WORKER -->|read original| OBJ
+    WORKER -->|upsert vectors| QDR
+
+    API -.->|traverse| NEO
+    WORKER -.->|build| NEO
+
+    style NEO stroke-dasharray: 5 5
+```
+
+Exactly one store is the source of truth for each kind of data. Qdrant, Redis, and Neo4j can all be wiped and rebuilt from PostgreSQL plus object storage — which is what makes re-chunking with a new strategy, or adding a graph layer, an ordinary operation instead of a migration.
+
+**Query path:** rewrite (HyDE or multi-query) → hybrid dense + sparse search → RRF fusion → cross-encoder rerank → generation with structured citations → verification → SSE stream.
+
+**Ingest path:** validate + hash + store original + enqueue (202, under a second) → worker loads, chunks source-aware, enriches metadata, embeds, upserts to Qdrant → status transitions visible to the user throughout.
+
+---
+
+## Documentation
+
+The docs are the source of truth for the design. Read them in this order:
+
+| Document | Question it answers |
+|---|---|
+| [proposal.md](docs/proposal.md) | Why build this, what's in scope, what it costs, when |
+| [high-level-architecture.md](docs/high-level-architecture.md) | What are the parts and why this shape |
+| [software-architecture.md](docs/software-architecture.md) | How the code is organized, and the one rule that must not break |
+| [architecture.md](docs/architecture.md) | Exact schemas, API contracts, configuration, decision log |
+| [design.md](docs/design.md) | Runtime behavior — use cases, sequences, state machines |
+| [evaluation.md](docs/evaluation.md) | How quality is measured, and how much to trust the number |
+| [hitl.md](docs/hitl.md) | Where humans sit inside the automation, and why |
+
+New here? Start with [high-level-architecture.md](docs/high-level-architecture.md) — it's written for a first read and points to detail from every section.
+
+---
+
+## Stack
+
+| Layer | Choice | Rationale |
+|---|---|---|
+| API | FastAPI | Async-native, SSE, dependency injection, generated OpenAPI |
+| Orchestration | LangGraph | Named nodes and conditional edges for the multi-step retrieval flow |
+| Vector store | Qdrant | Native hybrid dense + sparse search with payload filtering |
+| Relational | PostgreSQL + SQLAlchemy (async) | Durable state: notebooks, sources, job lifecycle, chat history |
+| Job queue | ARQ (Redis) | Async-native, minimal config, built-in retry with backoff |
+| Object storage | MinIO (dev) / S3 (prod) | Originals survive worker crashes; prod is a config change |
+| Embeddings | Ollama (local) | Zero cost, model-swappable, no rate limits during development |
+| LLM | Provider-agnostic via LangChain | OpenAI, Anthropic, or Ollama by configuration |
+| Reranker | Cohere Rerank or local bge | Highest-impact retrieval improvement; cost vs. latency per deployment |
+| Graph *(Phase 8)* | Neo4j 5 Community | Multi-hop traversal in Cypher plus GDS Leiden for global GraphRAG |
+| Frontend | React · Vite · Tailwind · Redux Toolkit | Component-driven notebook, chat, and source panels |
+
+Rationale for each choice, and the alternatives rejected, is in the decision log at [architecture.md §11](docs/architecture.md).
+
+---
+
+## Repository layout
+
+Target structure — directories appear as their phase lands.
+
+```
+src/
+├── config.py       Pydantic Settings — the only place env vars are read
+├── models/         SQLAlchemy ORM: Notebook, Source, IngestionJob, Chat*
+├── services/       Thin infra wrappers: database · storage · queue
+├── rag/            ◆ THE ENGINE — zero web-framework imports
+│   ├── ingestion/    loaders (PDF · web · text) · chunkers
+│   ├── retrieval/    rewrite → hybrid search → fuse → rerank
+│   ├── generation/   LLM → structured citations → verification
+│   ├── graph/        ◇ Phase 8 — extract · resolve · store · retrieve
+│   └── schemas.py    Pydantic I/O boundary
+├── workers/        ARQ tasks — the only place rag/ meets infrastructure
+└── api/            Thin route handlers + DI wiring
+
+eval/               Measurement harness — imports rag/ directly, no server
+scripts/            CLI ingestion and query — imports rag/ directly
+tests/              unit (no dependencies) · integration (Docker required)
+docs/               Design documents
+```
+
+**The one rule:** `src/rag/` depends on nothing else in the project; everything else may depend on it. It takes plain Pydantic objects and returns plain Pydantic objects — the caller owns all infrastructure. Break this and the eval numbers stop describing the code the API runs.
+
+---
+
+## Roadmap
+
+| Phase | Scope | Status |
+|---|---|---|
+| 1 | Infrastructure, DB models, storage, worker scaffold, loaders, chunkers, Qdrant upsert | 🔧 In progress |
+| 2 | Retrieval: query rewrite, hybrid search, RRF fusion, cross-encoder rerank | ⬜ Planned |
+| 3 | Generation: citations, verification, SSE streaming | ⬜ Planned |
+| 4 | FastAPI routes, React notebook UI, chat, source panel | ⬜ Planned |
+| 5 | Eval framework: dataset, metrics, comparison tooling | ⬜ Planned |
+| 6 | Audio overview | ⬜ Stretch |
+| 7 | Polish, deployment, writeup | ⬜ Planned |
+| 8 | Knowledge graph (Neo4j): extraction, communities, graph retrieval, multi-hop eval | ⬜ Future |
+| 9 | Human-in-the-loop: feedback capture (9a, folds into Phase 5), promotion pipeline (9b), review queue (9c) | ⬜ Future |
+
+Phase 8 is deliberately gated behind Phase 5: without a working eval framework there is no way to prove the graph layer earns its cost, and it ships with a stated kill criterion — if graph augmentation doesn't move multi-hop recall, it stays off by default and the negative result gets documented.
+
+---
+
+## Running it
+
+Not yet runnable. When Phase 1 completes, the development stack is Docker Compose (PostgreSQL, Redis, Qdrant, MinIO, Ollama) plus an API container and a worker container; the compose file and the full `Settings` schema are specified in [architecture.md §7](docs/architecture.md). Setup instructions land here alongside the code.
+
+---
+
+## License
+
+[MIT](LICENSE) © 2026 Nguyen Quang Thao
