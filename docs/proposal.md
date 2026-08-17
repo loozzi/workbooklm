@@ -302,6 +302,8 @@ If this were deployed for real users, approximate monthly costs at ~100 active u
 
 ### 6.3 Cost Optimization Strategies
 
+Every number in §6.1 and §6.2 above is an estimate. The system measures the real one: each call to a text-generating model is written to an `llm_calls` ledger with its token counts, model, operation, and computed cost (`architecture.md` §8.3), and `GET /notebooks/{id}/usage` aggregates it. Each optimization below is therefore a hypothesis with a query that confirms or refutes it — which of the five actually pays is a question about this project's data, not about received wisdom.
+
 - **Caching:** Cache embedding results and frequent query rewrites to reduce redundant LLM calls.
 - **Local-first fallback:** Use Ollama for embeddings and bge-reranker locally to eliminate two API cost lines entirely.
 - **Tiered reranking:** Only invoke the cross-encoder reranker when the initial retrieval confidence is below a threshold.

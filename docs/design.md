@@ -1,10 +1,12 @@
 # WorkbookLM — Detail Design & UML Document
 
-> **Version:** 1.1
+> **Version:** 1.2
 > **Author:** Nguyen Quang Thao
 > **Date:** August 2026
-> **Parent Documents:** Project Proposal v1.1, Architecture Detail v1.1
+> **Parent Documents:** Project Proposal v1.1, Architecture Detail v1.2
 > **Status:** Living Document
+
+> **Changelog v1.2** — Added LLM cost accounting to the behavioral views: the `LLM_CALL` entity in the ERD (§8), the ledger write in the Q&A sequence (§5.3), and `LLMClient` / `UsageSink` in the service-layer class diagram (§7.2). Specification lives in `architecture.md` §8.3.
 
 > **Changelog v1.1** — Added the behavioral design for the planned Neo4j knowledge-graph layer: UC-9 (Explore Knowledge Graph) and UC-10 (Multi-Hop Q&A), the graph build state machine (§4.4), sequence diagrams for graph construction and graph-augmented retrieval (§5.6–5.7), the entity extraction/resolution activity diagram (§6.4), the property-graph data model (§8.1), and updated component, deployment, and traceability views. Everything graph-related is marked **Phase 8 — planned**; diagram elements for it are drawn with dashed edges.
 
@@ -884,9 +886,12 @@ sequenceDiagram
     API-->>FE: SSE event: done
 
     API->>DB: INSERT assistant message + citations_json
+    API->>DB: BATCH INSERT llm_calls (rewrite + generate) with message_id
 
     FE->>User: Render citation chips (clickable)
 ```
+
+**On the last database write:** the `LLMClient` wrapper behind `QueryRewriter` and `GenerationService` appends an `LLMUsage` record to a per-request sink as each provider call returns. The route drains that sink only after the stream closes, because token usage arrives on the provider's final chunk — there is nothing to write earlier. Both writes are best-effort: a failure inserting the ledger is logged and swallowed, since the user already has their answer (`architecture.md` §8.3).
 
 ### 5.4 Deep Search & Selective Ingestion (UC-2)
 
@@ -1483,10 +1488,29 @@ classDiagram
     }
 
     class GenerationService {
-        -BaseChatModel llm
+        -LLMClient llm
         -CitationVerifier verifier
         +generate_answer(query, chunks, history, stream) CitedAnswer
         +generate_summary(chunks, stream) CitedAnswer
+    }
+
+    class LLMClient {
+        -BaseChatModel model
+        -str provider
+        -str model_name
+        -UsageSink sink
+        +invoke(operation, messages, attempt) AIMessage
+        -_emit(operation, usage, t0, attempt, error) void
+    }
+
+    class UsageSink {
+        <<interface>>
+        +record(usage) void
+    }
+
+    class ListUsageSink {
+        +list~LLMUsage~ records
+        +record(usage) void
     }
 
     class CitationVerifier {
@@ -1517,7 +1541,14 @@ classDiagram
 
     GenerationService --> CitationVerifier
     CitationVerifier --> EmbeddingService
+
+    UsageSink <|.. ListUsageSink
+    LLMClient --> UsageSink
+    GenerationService --> LLMClient
+    RetrievalPipeline --> LLMClient
 ```
+
+`LLMClient` is the only class in the diagram that talks to a provider. `GenerationService` and `RetrievalPipeline` (via `QueryRewriter`) reach a model exclusively through it, which is what makes cost coverage complete without per-call-site bookkeeping. The arrow it does **not** have is the interesting one: nothing runs from `LLMClient` to the database. It writes to a `UsageSink` and stops there; persisting the records is the caller's job (`architecture.md` §8.3).
 
 ### 7.3 Infrastructure & API Layer
 
@@ -1765,6 +1796,9 @@ erDiagram
     SOURCE ||--o{ INGESTION_JOB : triggers
     SOURCE ||--o{ GRAPH_JOB : "triggers (P8)"
     CHAT_SESSION ||--o{ CHAT_MESSAGE : contains
+    NOTEBOOK ||--o{ LLM_CALL : "billed to"
+    CHAT_MESSAGE ||--o{ LLM_CALL : "produced by"
+    INGESTION_JOB ||--o{ LLM_CALL : "produced by"
 
     NOTEBOOK {
         uuid id PK
@@ -1836,7 +1870,29 @@ erDiagram
         varchar model_name
         timestamp created_at
     }
+
+    LLM_CALL {
+        uuid id PK
+        uuid notebook_id FK "nullable, SET NULL"
+        uuid message_id FK "nullable"
+        uuid job_id FK "nullable"
+        varchar operation "query_rewrite | hyde | generate | summarize | deep_search | graph_extract | judge"
+        varchar provider
+        varchar model
+        int input_tokens
+        int output_tokens
+        int cached_input_tokens
+        numeric cost_usd "nullable: model not priced"
+        varchar pricing_version
+        int latency_ms
+        enum status "ok | error"
+        varchar error_type
+        smallint attempt
+        timestamp created_at
+    }
 ```
+
+All three foreign keys on `LLM_CALL` are nullable, and that is the point: a call made by the eval harness has no notebook, a query-rewrite call has no message yet when it happens, and a worker call has no message at all. The row records the spend regardless; the links are context where context exists. `notebook_id` is `ON DELETE SET NULL` rather than cascade — deleting a notebook must not erase the money already spent on it.
 
 `GRAPH_JOB` intentionally mirrors `INGESTION_JOB` field for field. The two job types have identical lifecycles, so they share retry semantics, status enums, and observability code — only the task function differs.
 

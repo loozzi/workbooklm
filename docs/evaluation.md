@@ -242,7 +242,7 @@ eval/
 │   └── resolve.py              Evidence spans → chunk IDs (§3.1)
 ├── judge/
 │   ├── rubrics.py              Prompt templates
-│   └── client.py               Pinned model, temp 0, retry, cost accounting
+│   └── client.py               Pinned model, temp 0, retry; wraps rag/llm LLMClient
 ├── run_eval.py                 Entrypoint
 ├── compare.py                  Paired comparison + bootstrap CI
 └── results/                    Versioned result JSON
@@ -253,6 +253,8 @@ eval/
 `run_eval.py` imports from `src/rag/` and calls `RetrievalPipeline` and `GenerationService` directly. No HTTP, no database, no queue.
 
 This is the load-bearing test of the dependency rule in `software-architecture.md` §2: if the harness ever needs a running API or a live PostgreSQL, the engine boundary has leaked and the eval numbers no longer describe the same code the API runs.
+
+Cost is collected the same way the API collects it, and this is a small proof that the seam is real. `run_eval.py` constructs a `ListUsageSink` (`architecture.md` §8.3) and passes it into the pipeline and into the judge client; every LLM call — rewrite, generation, and judging alike — lands in it. Where the API drains that sink into the `llm_calls` table, the harness drains it into the run's result file. Same engine, same accounting code, different destination, no database.
 
 ### 7.3 Determinism
 
@@ -299,11 +301,22 @@ This produces the calibration curve for `similarity_threshold` from the model si
                 "citation_faithfulness": 0.91, "unsupported_claim_rate": 0.06},
     "by_answer_type": {"factoid": {}, "multi_hop": {}, "thematic": {}, "unanswerable": {}}
   },
-  "operational": {"p50_total_ms": 3200, "p95_total_ms": 7400,
-                  "total_tokens": 412000, "estimated_usd": 0.87},
+  "operational": {"p50_total_ms": 3200, "p95_total_ms": 7400},
+  "cost": {
+    "pricing_version": "2026-08-01",
+    "total_usd": "0.8734",
+    "unpriced_calls": 0,
+    "by_operation": {
+      "query_rewrite": {"calls": 120, "input_tokens":  24000, "output_tokens":  6000, "usd": "0.0072"},
+      "generate":      {"calls": 120, "input_tokens": 310000, "output_tokens": 48000, "usd": "0.4930"},
+      "judge":         {"calls": 520, "input_tokens": 186000, "output_tokens": 21000, "usd": "0.3732"}
+    }
+  },
   "per_question": [{"id": "eval_0042", "...": "..."}]
 }
 ```
+
+`cost` is measured, not estimated — it is the drained `UsageSink` for the run (§7.2), the same records the API would have written to `llm_calls`. Splitting it by operation is what makes it actionable: judging is frequently the largest line, and it is a property of the harness rather than of the system being measured, so a rising total means different things depending on which row moved. `per_question` carries its own `usd` field for the same reason aggregates are never enough.
 
 `per_question` is what makes the run debuggable. Aggregates say a change helped; per-question deltas say *which* questions it helped and let you read the three that got worse.
 
@@ -347,6 +360,8 @@ Per full run at n = 120, with generation and judging on a small cloud model:
 | Wall clock | ~8–15 min at concurrency 5 |
 
 Cheap enough to run on every meaningful change, which is the entire point — an eval suite that costs $20 and an hour gets run monthly and stops influencing decisions. Ingestion of the frozen corpus is done once per chunking config and cached, so most runs skip it.
+
+The table above is the budget the design was sized against. Every run also reports what it *actually* spent, broken down by operation, in the `cost` block of its result file (§8.2) — so the budget is checkable rather than aspirational, and a run that quietly triples in price because a prompt grew shows up as a number instead of as a surprise on the monthly bill. If measured cost drifts far above this envelope, that is a finding about the pipeline, not a reason to edit the table.
 
 ---
 
