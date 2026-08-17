@@ -4,8 +4,13 @@ from functools import lru_cache
 from typing import Literal
 from urllib.parse import quote_plus
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _blank_to_none(value: str | None) -> str | None:
+    """File .env để trống một key nghĩa là "không có", không phải chuỗi rỗng."""
+    return value or None
 
 
 class DatabaseSettings(BaseModel):
@@ -24,7 +29,10 @@ class DatabaseSettings(BaseModel):
         return f"{self.driver}://{credentials}@{self.host}:{self.port}/{self.name}"
 
 
-class RedisSettings(BaseModel):
+class QueueSettings(BaseModel):
+    """Redis, xét theo vai trò duy nhất của nó trong hệ: transport của ARQ job queue."""
+
+
     host: str = "localhost"
     port: int = 6379
     db: int = 0
@@ -43,6 +51,8 @@ class QdrantSettings(BaseModel):
     use_tls: bool = False
     api_key: str | None = None
     collection_prefix: str = "notebook_"
+
+    _api_key_blank = field_validator("api_key", mode="before")(_blank_to_none)
 
     @property
     def url(self) -> str:
@@ -67,6 +77,8 @@ class LLMSettings(BaseModel):
     temperature: float = 0.0
     max_tokens: int = 4096
 
+    _api_key_blank = field_validator("api_key", mode="before")(_blank_to_none)
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -85,7 +97,7 @@ class Settings(BaseSettings):
 
     database: DatabaseSettings = Field(default_factory=DatabaseSettings)
     qdrant: QdrantSettings = Field(default_factory=QdrantSettings)
-    redis: RedisSettings = Field(default_factory=RedisSettings)
+    queue: QueueSettings = Field(default_factory=QueueSettings)
     embedding: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
     llm: LLMSettings = Field(default_factory=LLMSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)

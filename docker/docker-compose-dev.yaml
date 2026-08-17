@@ -30,7 +30,7 @@ services:
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
     ports:
-      - "${WORKBOOKLM_REDIS__PORT:-6379}:6379"
+      - "${WORKBOOKLM_QUEUE__PORT:-6379}:6379"
     volumes:
       - redisdata:/data
     healthcheck:
