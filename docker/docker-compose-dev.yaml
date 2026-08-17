@@ -1,0 +1,62 @@
+# Các biến WORKBOOKLM_* dưới đây đọc từ src/.env — cùng một file mà ứng dụng dùng:
+#   docker compose --env-file src/.env -f docker/docker-compose-dev.yaml up -d
+# Không truyền --env-file thì các default ngay trong file này được dùng.
+
+name: workbooklm
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: workbooklm-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${WORKBOOKLM_DATABASE__USER:-workbooklm}
+      POSTGRES_PASSWORD: ${WORKBOOKLM_DATABASE__PASSWORD:-workbooklm}
+      POSTGRES_DB: ${WORKBOOKLM_DATABASE__NAME:-workbooklm}
+    ports:
+      - "${WORKBOOKLM_DATABASE__PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${WORKBOOKLM_DATABASE__USER:-workbooklm} -d ${WORKBOOKLM_DATABASE__NAME:-workbooklm}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    container_name: workbooklm-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${WORKBOOKLM_REDIS__PORT:-6379}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  qdrant:
+    image: qdrant/qdrant:v1.12.4
+    container_name: workbooklm-qdrant
+    restart: unless-stopped
+    ports:
+      - "${WORKBOOKLM_QDRANT__PORT:-6333}:6333"        # REST + dashboard at /dashboard
+      - "${WORKBOOKLM_QDRANT__GRPC_PORT:-6334}:6334"   # gRPC
+    volumes:
+      - qdrantdata:/qdrant/storage
+    healthcheck:
+      # The qdrant image ships no curl/wget, so probe the port with bash's /dev/tcp.
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  pgdata:
+  redisdata:
+  qdrantdata:
