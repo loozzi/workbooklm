@@ -1438,11 +1438,13 @@ git commit -m "feat(api): add the error code envelope"
 
 ---
 
-### Task 6: `current_user`, `require_admin`, and the audit helper
+### Task 6: `current_user`, `require_admin`, the audit helper, and `/me`
 
 **Files:**
 - Modify: `src/api/dependencies.py`
 - Create: `src/api/auth.py`
+- Create: `src/api/routes/me.py`
+- Modify: `src/api/routes/__init__.py`
 - Modify: `src/api/app.py`
 - Modify: `tests/conftest.py`
 - Test: `tests/unit/api/test_auth_dependencies.py`
@@ -1456,6 +1458,12 @@ git commit -m "feat(api): add the error code envelope"
   - `api.auth.require_admin(...) -> User`, `api.auth.AdminUser = Annotated[User, Depends(require_admin)]`
   - `api.auth.record_admin_action(session, settings, *, admin, action, target_type, target_id, target_owner_id=None, detail=None) -> AdminAction | None`
   - `api.auth.LOCAL_IDENTITY: VerifiedIdentity`
+  - `api.routes.me.router` and `api.routes.me.CurrentUserResponse`
+
+**`/me` lands in this task, not the next one.** It is the smallest route that
+exercises the dependency chain end to end, and without it this task's own tests
+have nothing to call — every one of them would 404 and the task would have to be
+committed red. `/admin/*` stays in Task 7.
 
 - [ ] **Step 1: Extend the test fixtures**
 
@@ -1640,15 +1648,24 @@ async def test_a_disabled_account_is_403_not_401(
     assert response.json()["error"]["code"] == "AUTH_ACCOUNT_DISABLED"
 
 
-async def test_a_plain_user_cannot_reach_an_admin_route(client: AsyncClient) -> None:
-    response = await client.get("/admin/users", headers=auth_header("plain@example.com"))
-    assert response.status_code == 403
-    assert response.json()["error"]["code"] == "AUTH_FORBIDDEN"
+async def test_require_admin_rejects_a_plain_user() -> None:
+    """require_admin tested directly: the routes it guards land in Task 7, and the
+    rule it enforces should not wait on them."""
+    from api.auth import require_admin
+    from api.errors import ApiError
+
+    plain = User(firebase_uid="uid-plain", email="plain@example.com", role=UserRole.USER)
+    with pytest.raises(ApiError) as raised:
+        await require_admin(plain)
+    assert raised.value.status_code == 403
+    assert raised.value.code == "AUTH_FORBIDDEN"
 
 
-async def test_an_admin_can(client: AsyncClient) -> None:
-    response = await client.get("/admin/users", headers=auth_header(BOOTSTRAP_ADMIN_EMAIL))
-    assert response.status_code == 200
+async def test_require_admin_lets_an_admin_through() -> None:
+    from api.auth import require_admin
+
+    boss = User(firebase_uid="uid-boss", email=BOOTSTRAP_ADMIN_EMAIL, role=UserRole.ADMIN)
+    assert await require_admin(boss) is boss
 
 
 # ── last_seen throttling ──────────────────────────────────────────────────────
@@ -2057,33 +2074,111 @@ and inside `create_app`, after `register_error_handlers(app)`:
     app.state.identity_verifier = build_identity_verifier(resolved)
 ```
 
-- [ ] **Step 7: Run the tests — they will still fail on the routes**
+- [ ] **Step 7: Implement `src/api/routes/me.py`**
 
-Run: `cd src && uv run pytest ../tests/unit/api/test_auth_dependencies.py -v`
-Expected: FAIL — every test 404s, because `/me` and `/admin/users` do not exist yet. Task 7 adds them. Confirm the failures are 404s and not import errors, then move on.
+The smallest route that exercises the whole dependency chain — and the endpoint
+that provisions a user on their first ever request, since there is no registration
+endpoint.
 
-- [ ] **Step 8: Lint and commit**
+```python
+# /src/api/routes/me.py
+
+import uuid
+from datetime import datetime
+
+from fastapi import APIRouter
+from pydantic import BaseModel, ConfigDict
+
+from api.auth import CurrentUser
+from api.errors import ErrorResponse
+from models.user import UserRole
+
+router = APIRouter(tags=["identity"])
+
+
+class CurrentUserResponse(BaseModel):
+    """The caller's own profile.
+
+    `firebase_uid` is deliberately absent: it is an internal join key, and a client
+    that never sees it cannot come to depend on the identity provider.
+
+    A notebook count belongs here per the API contract and lands with Phase 2, when
+    the notebooks table exists.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    email: str
+    display_name: str | None
+    photo_url: str | None
+    role: UserRole
+    is_active: bool
+    auth_providers: list[str]
+    created_at: datetime
+    last_seen_at: datetime | None
+
+
+@router.get(
+    "/me",
+    response_model=CurrentUserResponse,
+    responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}},
+    summary="The signed-in user",
+)
+async def me(user: CurrentUser) -> CurrentUserResponse:
+    """Also the endpoint that provisions a user on their first ever request — there
+    is no registration endpoint, so first sign-in is the first authenticated call."""
+    return CurrentUserResponse.model_validate(user)
+```
+
+- [ ] **Step 8: Register the router**
+
+Replace `src/api/routes/__init__.py`:
+
+```python
+# /src/api/routes/__init__.py
+
+from api.routes import health, me
+
+__all__ = ["health", "me"]
+```
+
+In `src/api/app.py`, change the routes import to `from api.routes import health, me` and
+add below `app.include_router(health.router)`:
+
+```python
+    app.include_router(me.router)
+```
+
+- [ ] **Step 9: Run the tests to verify they pass**
+
+Run: `cd src && uv run pytest ../tests/unit -v`
+Expected: PASS — every test, including all of `test_auth_dependencies.py`.
+
+- [ ] **Step 10: Lint and commit**
 
 ```bash
 make lint
-git add src/api/auth.py src/api/dependencies.py src/api/app.py tests/conftest.py tests/unit/api/test_auth_dependencies.py
-git commit -m "feat(auth): add current_user, require_admin and the audit helper"
+git add src/api/auth.py src/api/dependencies.py src/api/routes src/api/app.py tests/conftest.py tests/unit/api/test_auth_dependencies.py
+git commit -m "feat(auth): add current_user, require_admin, the audit helper and /me"
 ```
 
 ---
 
-### Task 7: `/me` and the admin routes
+### Task 7: The admin routes
 
 **Files:**
-- Create: `src/api/routes/me.py`
 - Create: `src/api/routes/admin.py`
 - Modify: `src/api/routes/__init__.py`
 - Modify: `src/api/app.py`
 - Test: `tests/unit/api/test_admin_routes.py`
 
 **Interfaces:**
-- Consumes: `api.auth.{CurrentUser, AdminUser, record_admin_action}`, `api.dependencies.{SessionDep, SettingsDep}`, `api.errors.{ApiError, USER_NOT_FOUND, ADMIN_SELF_MODIFICATION, ADMIN_LAST_ACTIVE}`
-- Produces: `api.routes.me.router`, `api.routes.admin.router`, and the response models `CurrentUserResponse`, `AdminUserResponse`, `AdminUserUpdate`, `AdminActionResponse`
+- Consumes: `api.auth.{CurrentUser, AdminUser, record_admin_action}` and `api.routes.me.router` (Task 6), `api.dependencies.{SessionDep, SettingsDep}`, `api.errors.{ApiError, USER_NOT_FOUND, ADMIN_SELF_MODIFICATION, ADMIN_LAST_ACTIVE}`
+- Produces: `api.routes.admin.router`, `active_admins_besides`, and the response models `AdminUserResponse`, `AdminUserUpdate`, `AdminActionResponse`
+
+`src/api/routes/me.py` already exists — Task 6 created it so that its own tests had
+something to call. This task adds `/admin/*` only.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -2125,21 +2220,21 @@ async def a_user(client: AsyncClient, session: AsyncSession) -> User:
     return user
 
 
-# ── /me ───────────────────────────────────────────────────────────────────────
+# ── the admin guard over HTTP ─────────────────────────────────────────────────
 
 
-async def test_me_returns_the_caller_profile(client: AsyncClient) -> None:
-    body = (await client.get("/me", headers=auth_header("me@example.com"))).json()
-    assert body["email"] == "me@example.com"
-    assert body["role"] == "user"
-    assert body["is_active"] is True
-    assert body["auth_providers"] == ["dev"]
+async def test_a_plain_user_cannot_reach_an_admin_route(client: AsyncClient) -> None:
+    response = await client.get("/admin/users", headers=auth_header("plain@example.com"))
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "AUTH_FORBIDDEN"
 
 
-async def test_me_never_leaks_the_provider_uid(client: AsyncClient) -> None:
-    """firebase_uid is an internal join key, not something a client needs."""
-    body = (await client.get("/me", headers=auth_header("me@example.com"))).json()
-    assert "firebase_uid" not in body
+async def test_an_unauthenticated_caller_gets_401_not_403(client: AsyncClient) -> None:
+    """The order matters: identity is established before permission, so a caller with
+    no token is told to sign in rather than told they lack a role."""
+    response = await client.get("/admin/users")
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "AUTH_MISSING_TOKEN"
 
 
 # ── GET /admin/users ──────────────────────────────────────────────────────────
@@ -2312,62 +2407,9 @@ async def test_a_plain_user_cannot_read_the_audit_log(client: AsyncClient) -> No
 - [ ] **Step 2: Run the test to verify it fails**
 
 Run: `cd src && uv run pytest ../tests/unit/api/test_admin_routes.py -v`
-Expected: FAIL — `ModuleNotFoundError: No module named 'api.routes.me'`
+Expected: FAIL — `ModuleNotFoundError: No module named 'api.routes.admin'`
 
-- [ ] **Step 3: Implement `src/api/routes/me.py`**
-
-```python
-# /src/api/routes/me.py
-
-import uuid
-from datetime import datetime
-
-from fastapi import APIRouter
-from pydantic import BaseModel, ConfigDict
-
-from api.auth import CurrentUser
-from api.errors import ErrorResponse
-from models.user import UserRole
-
-router = APIRouter(tags=["identity"])
-
-
-class CurrentUserResponse(BaseModel):
-    """The caller's own profile.
-
-    `firebase_uid` is deliberately absent: it is an internal join key, and a client
-    that never sees it cannot come to depend on the identity provider.
-
-    A notebook count belongs here per the API contract and lands with Phase 2, when
-    the notebooks table exists.
-    """
-
-    model_config = ConfigDict(from_attributes=True)
-
-    id: uuid.UUID
-    email: str
-    display_name: str | None
-    photo_url: str | None
-    role: UserRole
-    is_active: bool
-    auth_providers: list[str]
-    created_at: datetime
-    last_seen_at: datetime | None
-
-
-@router.get(
-    "/me",
-    response_model=CurrentUserResponse,
-    responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}},
-    summary="The signed-in user",
-)
-async def me(user: CurrentUser) -> CurrentUserResponse:
-    """Also the endpoint that provisions a user on their first ever request — there
-    is no registration endpoint, so first sign-in is the first authenticated call."""
-    return CurrentUserResponse.model_validate(user)
-```
-
-- [ ] **Step 4: Implement `src/api/routes/admin.py`**
+- [ ] **Step 3: Implement `src/api/routes/admin.py`**
 
 ```python
 # /src/api/routes/admin.py
@@ -2571,7 +2613,7 @@ async def list_audit(
     return list(await session.scalars(statement))
 ```
 
-- [ ] **Step 5: Register the routers**
+- [ ] **Step 4: Register the router**
 
 Replace `src/api/routes/__init__.py`:
 
@@ -2583,31 +2625,24 @@ from api.routes import admin, health, me
 __all__ = ["admin", "health", "me"]
 ```
 
-In `src/api/app.py`, change the import to:
+In `src/api/app.py`, change the routes import to `from api.routes import admin, health, me`
+and add below `app.include_router(me.router)`:
 
 ```python
-from api.routes import admin, health, me
-```
-
-and replace `app.include_router(health.router)` with:
-
-```python
-    app.include_router(health.router)
-    app.include_router(me.router)
     app.include_router(admin.router)
 ```
 
-- [ ] **Step 6: Run the whole auth suite**
+- [ ] **Step 5: Run the whole auth suite**
 
 Run: `cd src && uv run pytest ../tests/unit -v`
 Expected: PASS — every test in `test_config_auth.py`, `test_user.py`, `test_identity.py`, `test_errors.py`, `test_auth_dependencies.py` and `test_admin_routes.py`
 
-- [ ] **Step 7: Lint and commit**
+- [ ] **Step 6: Lint and commit**
 
 ```bash
 make lint
 git add src/api/routes tests/unit/api/test_admin_routes.py src/api/app.py
-git commit -m "feat(auth): add /me and the admin user and audit routes"
+git commit -m "feat(auth): add the admin user and audit routes"
 ```
 
 ---
@@ -2835,7 +2870,8 @@ git commit -m "test(auth): verify identity against real Postgres"
 | §5.3 `current_user`, `require_admin`, `last_seen` throttle | 6 |
 | §5.3 `owned_notebook` | **Deferred** |
 | §5.4 Error contract | 5 (codes), 6 (raised), tested in 6 |
-| §6 `/me`, `/admin/users`, `PATCH`, `/admin/audit`, the two 409s | 7 |
+| §6 `/me` | 6 |
+| §6 `/admin/users`, `PATCH`, `/admin/audit`, the two 409s | 7 |
 | §6 `/admin/notebooks`, `/admin/usage` | **Deferred** |
 | §7 Configuration + production refusal | 1 |
 | §8 Module placement | matches exactly; `api/errors.py` is the one addition, and the error contract needs it |
