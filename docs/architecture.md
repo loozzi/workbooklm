@@ -145,7 +145,7 @@ workbooklm/
 │           ├── chat.py             # POST /chat (SSE streaming), GET /chat/history
 │           ├── summary.py          # POST /summary (SSE streaming)
 │           ├── graph.py            # ◇ PHASE 8 — graph status, subgraph query, entity lookup
-│           └── health.py           # GET /health, GET /ready (dependency checks)
+│           └── health.py           # GET /health (dependency checks), GET /live
 │
 ├── eval/
 │   ├── dataset/
@@ -926,8 +926,8 @@ All routes are prefixed with `/api/v1`.
 | POST | `/notebooks/{id}/deep-search` | Search the web for sources | 200 + SearchResult[] |
 | POST | `/notebooks/{id}/deep-search/ingest` | Ingest selected search results | 202 + Source[] |
 | GET | `/notebooks/{id}/usage` | LLM token and cost totals for the notebook | 200 + UsageReport |
-| GET | `/health` | Liveness check | 200 |
-| GET | `/ready` | Readiness check (DB, Qdrant, Redis) | 200 or 503 |
+| GET | `/health` | Per-dependency health (Postgres, Qdrant, object storage) | 200 all up, 503 any down |
+| GET | `/live` | Liveness check — touches no dependency | 200 |
 | POST | `/notebooks/{id}/graph/build` *(Phase 8)* | Enable graph + enqueue build for all completed sources | 202 + GraphBuildStatus |
 | GET | `/notebooks/{id}/graph/status` *(Phase 8)* | Per-source graph build progress | 200 + GraphBuildStatus |
 | GET | `/notebooks/{id}/graph` *(Phase 8)* | Fetch subgraph for visualization (optionally filtered by entity or type) | 200 + Subgraph |
@@ -1360,7 +1360,7 @@ The API layer catches `RAGError` subtypes and maps them to appropriate HTTP resp
 | Ingestion metrics | Custom timing decorators | Log `load_ms`, `chunk_ms`, `embed_ms`, `upsert_ms` per source for bottleneck identification. |
 | Retrieval metrics | Custom timing decorators | Log `rewrite_ms`, `search_ms`, `rerank_ms`, `generate_ms` per query. |
 | LLM cost | `LLMClient` wrapper + `llm_calls` table | One `llm.call` log line and one ledger row per provider call: operation, model, token counts, `cost_usd`, `latency_ms`. See §8.3. |
-| Health checks | `/health` + `/ready` | Liveness (API is up) vs. readiness (DB, Qdrant, Redis all reachable). |
+| Health checks | `/live` + `/health` | Liveness (the process answers) vs. dependency health (Postgres, Qdrant, object storage each reported by name; 503 if any is down). Redis joins once `services/queue.py` has a client. |
 | Graph metrics *(Phase 8)* | Custom timing decorators | Per source: `extract_ms`, `resolve_ms`, `graph_upsert_ms`, `community_ms`, `entities_extracted`, `relations_extracted`, `entities_merged`. Per query: `graph_traverse_ms`, `anchor_entities`, `subgraph_size`. Extraction token counts are logged explicitly — it is the one component whose cost scales with corpus size. |
 | Graph readiness *(Phase 8)* | `/ready` reports Neo4j as a **non-blocking** dependency | Neo4j down → `{"neo4j": "degraded"}` with an overall 200, because vector retrieval still works. Only PostgreSQL, Qdrant, and Redis can produce a 503. |
 
