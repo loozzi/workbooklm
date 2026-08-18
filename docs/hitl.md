@@ -1,6 +1,6 @@
 # WorkbookLM — Human-in-the-Loop Design
 
-> **Version:** 1.0
+> **Version:** 1.1
 > **Author:** Nguyen Quang Thao
 > **Date:** August 2026
 > **Parent Documents:** Project Proposal v1.1, High-Level Architecture v1.0
@@ -56,6 +56,8 @@ Before designing anything new, an honest inventory. The current design already c
 | G2 | **Unverified citations are flagged, not dropped** — rendered with visual distinction, user judges | `design.md` §3.5, alt-flow 3d | Silently discarding valid claims *and* silently passing invalid ones |
 | G3 | **Retry is user-triggered** after retries are exhausted | `design.md` §4.1, `architecture.md` §8.1 | Infinite retry loops on genuinely broken input |
 | G4 | **Graph build is opt-in per notebook** | `proposal.md` §9.5 | Spending extraction cost the user did not ask for |
+
+Two of these four are branches *inside* a running pipeline (G1, G3); the other two are not (§6.4 sorts them out). The distinction matters once the mechanism is specified, not before.
 
 **The gap:** all four gates take input from the human and none of them *record* it. G2 is the most wasteful — the system computes a confidence score, shows the user a flagged claim, the user forms a judgment, and that judgment evaporates. The entire HITL design below is mostly about not throwing that away.
 
@@ -168,6 +170,8 @@ A batched work queue for decisions the system explicitly declines to make alone.
 
 **Critical property — the queue is never blocking.** Every item type has a safe default that applies immediately. The queue improves outcomes; it never gates them. If nobody ever opens it, the system behaves exactly as it does today. This is what makes HITL viable for a single-operator portfolio project rather than a staffing requirement.
 
+That property is not a convention the code is asked to respect — it falls out of how gates are implemented. A pipeline applies the default *before* it is allowed to terminate, and terminating is the only thing it may do at a gate. §6 specifies the mechanism.
+
 `entity_merge` replaces the `use_llm_adjudication` option in `EntityResolver` for high-stakes cases: LLM adjudication remains the automated default, and the queue captures the cases where a human disagreeing with the LLM is itself the most valuable label in the system.
 
 ### 5.4 Loop 4 — Eval Curation
@@ -219,7 +223,106 @@ The output is a threshold chosen from a calibration curve with a stated precisio
 
 ---
 
-## 6. The Governing Constraint
+## 6. Execution Mechanism — END-Based Gates
+
+Everything above describes *where* humans sit. This section specifies *how* a running pipeline hands control to one, because the choice of mechanism is what makes the non-blocking property claimed in §5.3 true rather than aspirational.
+
+### 6.1 The Rule
+
+> **A pipeline never pauses for a human. It decides, records, and ends.**
+
+WorkbookLM's pipelines are LangGraph `StateGraph`s (`architecture.md` §5.2). LangGraph ships a native pause primitive — `interrupt()` inside a node, a checkpointer persisting the suspended thread, `Command(resume=...)` to continue. **WorkbookLM does not use it.**
+
+Instead a **gate node** does exactly three things, in this order:
+
+1. **Apply the safe default** — the §5.3 default for this task type, written into the graph's own state.
+2. **Record the decision point** — insert a `review_tasks` row carrying the domain facts a later run would need.
+3. **Route to `END`** — the run terminates *successfully*, carrying both the defaulted result and a reference to the pending task.
+
+```mermaid
+flowchart LR
+    N1[upstream node] --> GATE{"needs human<br/>judgment?"}
+    GATE -->|no| N2[continue pipeline]
+    GATE -->|yes| APPLY["1 · apply safe default"]
+    APPLY --> REC["2 · INSERT review_tasks<br/>status = open"]
+    REC --> E([3 · END])
+    E --> OUT[/"result + pending_task_id<br/>already usable"/]
+
+    REC -.->|"queued"| HUMAN((Human))
+    HUMAN -.->|"minutes or days later"| RESOLVE["POST /review/tasks/{id}/resolve"]
+    RESOLVE --> ENQ["enqueue corrective job"]
+    ENQ --> NEWRUN["NEW graph run<br/>entered at resume_entry"]
+```
+
+The human's decision never re-enters the original run. It starts a fresh one.
+
+### 6.2 Why Not `interrupt()`
+
+The ordering in §6.1 is the entire argument.
+
+Under `interrupt()`, the safe default is code sitting *after* the pause. A run that is never resumed never reaches it. "Every item type has a safe default that applies immediately" (§5.3) then depends on an implementer having remembered to duplicate that default on the pre-pause side, and on a suspended thread surviving in the checkpointer until someone acts.
+
+Under an END gate the default is applied *before* the graph is permitted to terminate. A decision nobody ever reviews is indistinguishable at runtime from a system with no queue at all — which is exactly what §5.3 promises, now obtained structurally rather than by discipline.
+
+Three further consequences, in descending order of weight:
+
+| | `interrupt()` + checkpointer | END gate |
+|---|---|---|
+| **Ownership of pending state** | LangGraph checkpoint tables — a second, parallel store of application state | `review_tasks` in PostgreSQL behind `src/models/`, like every other piece of application state |
+| **Refactor safety** | A suspended thread holds serialized graph state; renaming a state field strands every open thread | Rows hold domain facts. Graph internals stay free to change |
+| **Request lifecycle** | A paused run is a live object awaiting a resume that may never arrive | Every request and every worker job runs to completion. Nothing is long-lived |
+
+The first row is the binding one for this codebase: `software-architecture.md` §2 forbids `src/models/` from depending on `src/rag/`. A checkpointer inverts that rule — the persistence layer would hold serialized structures owned by the engine.
+
+### 6.3 Two Classes of Gate
+
+The four task types in §5.3 do not behave alike, and conflating them invites building a resume path where none may exist.
+
+| Class | Task types | Resumed run? | What resolution changes |
+|---|---|---|---|
+| **Corrective** | `entity_merge`, `extraction_dispute`, `ingestion_failure` | Yes | Stored state — a merge is performed, a relation is written, a job is re-enqueued |
+| **Label-only** | `low_confidence_answer` | No | Nothing at runtime. The answer shipped long ago; resolution produces labels for §5.5 and stops |
+
+Label-only tasks are not gates in the §6.1 sense at all — they are observation points borrowing the same table, enqueued *after* a run completes rather than by a node inside it. Only corrective tasks carry a `resume_entry`.
+
+### 6.4 What Is Not a Gate
+
+The §3 inventory lists four human gates, but only two are in-run branches. Stated plainly, because the distinction decides where code goes:
+
+| # | Gate | Mechanism |
+|---|---|---|
+| G1 | Source selection after deep search | **Already END-based.** Two endpoints: `/deep-search` ends a run and returns ranked candidates, `/deep-search/ingest` starts new work from the user's selection (`design.md` §3.4). The reference instance of this pattern, predating its naming |
+| G2 | Unverified citations flagged | **Not a gate.** Post-hoc feedback on a completed answer — no branch, no task row |
+| G3 | User-triggered retry after `dead` | **END gate, corrective class.** `ingestion_failure` task; default is that the source stays failed |
+| G4 | Graph build opt-in | **Not a gate.** A precondition evaluated before a run starts, not a branch inside one |
+
+**The retrieval pipeline is never gated.** Q&A is synchronous and token-streamed (`design.md` §5.3); a mid-pipeline gate would kill the stream mid-sentence. Uncertainty in Q&A is expressed through flagged citations (G2) and, after the fact, a `low_confidence_answer` observation — never through a pause.
+
+### 6.5 The Resume Contract
+
+A corrective task is resumable only if its row carries all three of:
+
+| Field | Purpose | Failure if absent |
+|---|---|---|
+| `resume_entry` | Named graph node where the corrective run begins | Resuming code guesses an entry point and silently redoes or skips work |
+| `payload_json` + `payload_version` | Domain facts sufficient to rebuild an initial state — **never a serialized graph state** | Coupling to engine internals: the trap §6.2 exists to avoid |
+| `resolution_json` | The human's decision | Nothing to apply |
+
+**Version mismatch expires; it does not adapt.** If a resuming worker does not recognize `payload_version`, the row moves to `expired` and leaves the queue. A stale row is worth less than the risk of reinterpreting fields whose meaning has changed. This is affordable *only because* every task type had a safe default applied at gate time — an expired row costs a label, never a correct outcome.
+
+**Resume is asynchronous.** `POST /review/tasks/{id}/resolve` validates, writes `resolution_json`, and enqueues an ARQ job; the corrective run executes on a worker (`architecture.md` §5.4). The endpoint returns without waiting. A corrective run may redo real work — re-resolving entities, re-parsing a document — and that belongs on the existing job infrastructure, not inside an HTTP request.
+
+**Resolution is idempotent by construction.** The handler moves the row `open → resolved` in a single conditional `UPDATE ... WHERE status = 'open'`, and only the transaction whose update actually affected a row enqueues the corrective job. Two concurrent resolves, or one retried request, cannot produce two merges.
+
+### 6.6 The Cost, Stated Plainly
+
+Work performed before a gate is discarded. The corrective run rebuilds what it needs from `payload_json` and repeats any intermediate steps between `resume_entry` and the gate.
+
+That is the price of holding no mid-graph state, and it is worth paying here because gates sit at points where upstream work is cheap to redo — an entity-pair comparison, one relation's verification — and fire on a small fraction of runs. Where that stops being true, because a gate ends up downstream of an expensive extraction, the fix is to move the gate earlier rather than to introduce a checkpointer.
+
+---
+
+## 7. The Governing Constraint
 
 > **Human feedback never silently changes retrieval or generation behavior.**
 
@@ -237,7 +340,7 @@ Three reasons, in order of importance:
 
 ---
 
-## 7. Data Model
+## 8. Data Model
 
 New tables, following the conventions in `architecture.md` §4.1 (UUID PKs, timezone-aware timestamps).
 
@@ -276,13 +379,17 @@ The two snapshot columns are the reason this table earns its place. Storing the 
 | id | UUID | PK |
 | task_type | ENUM('entity_merge','low_confidence_answer','ingestion_failure','extraction_dispute') | NOT NULL |
 | notebook_id | UUID | FK → notebooks.id, CASCADE |
-| payload_json | JSONB | Type-specific context (candidate entity pair, message ref, job ref) |
+| payload_json | JSONB | **Domain facts only** — candidate entity pair, message ref, job ref. Never a serialized graph state (§6.5) |
+| payload_version | SMALLINT | NOT NULL, default 1. An unrecognized version expires the row rather than reinterpreting it |
+| resume_entry | VARCHAR(64) | NULLABLE — named graph node where the corrective run begins. NULL for label-only types (§6.3) |
 | status | ENUM('open','resolved','dismissed','expired') | default 'open' |
 | resolution_json | JSONB | NULLABLE — the human's decision |
 | priority | SMALLINT | Higher = surfaced first |
 | created_at / resolved_at | TIMESTAMP(tz) | |
 
 **Index:** `(status, priority DESC, created_at)` — the queue read path.
+
+`payload_version` and `resume_entry` are what make this table a resume log rather than just a to-do list. Their design rationale is §6.5; the short version is that a row must be interpretable by code that did not exist when the row was written, or it must refuse to be interpreted at all.
 
 #### eval_candidates
 
@@ -299,7 +406,7 @@ All four tables hold **application state**, so they live in PostgreSQL behind `s
 
 ---
 
-## 8. API Surface
+## 9. API Surface
 
 Following the conventions in `architecture.md` §6.1, prefix `/api/v1`. The Role column uses the same vocabulary as `architecture.md` §6.1: `owner` means owner-or-admin, and an admin reaching another user's resource writes an `admin_actions` row.
 
@@ -310,7 +417,7 @@ Following the conventions in `architecture.md` §6.1, prefix `/api/v1`. The Role
 | POST | `/messages/{id}/citations/{index}/feedback` | owner | Confirm or reject one citation | 204 |
 | POST | `/notebooks/{id}/sources/{source_id}/missed` | owner | Flag a source that should have been retrieved | 204 |
 | GET | `/review/tasks` | admin | Open review queue, filterable by type | 200 + ReviewTask[] |
-| POST | `/review/tasks/{id}/resolve` | admin | Submit a decision | 200 + ReviewTask |
+| POST | `/review/tasks/{id}/resolve` | admin | Submit a decision; enqueues the corrective run for corrective types (§6.3) | 202 + ReviewTask |
 | POST | `/review/tasks/{id}/dismiss` | admin | Skip without deciding | 204 |
 | GET | `/eval/candidates` | admin | Promotion queue | 200 + EvalCandidate[] |
 | POST | `/eval/candidates/{id}/promote` | admin | Write a curated entry to the golden set | 201 |
@@ -320,11 +427,13 @@ Following the conventions in `architecture.md` §6.1, prefix `/api/v1`. The Role
 
 That has a consequence §5.4 already implies and should say plainly: promoting a candidate means an admin reads a user's question, their answer, and the chunks behind it. The audit trail (`architecture.md` D19) covers it, and it is one more reason promotion requires a human-authored expected answer rather than a one-click accept.
 
+`resolve` returns **202, not 200**, and the distinction is load-bearing: the response means *the decision is recorded*, not *the decision is applied*. For corrective task types the graph run that acts on it happens on a worker afterwards (§6.5). A resolve that returns 202 and whose corrective job later fails leaves the row `resolved` with the safe default still in force — degraded, never inconsistent.
+
 All feedback endpoints are **fire-and-forget from the frontend's perspective**: 204, no body, failures logged and swallowed client-side. A feedback POST that fails must never surface an error — the user did the system a favor and should not be shown a stack trace for it.
 
 ---
 
-## 9. Metrics for the HITL System Itself
+## 10. Metrics for the HITL System Itself
 
 A feedback system with no feedback on itself is a well-intentioned data graveyard.
 
@@ -342,35 +451,42 @@ Agreement rate deserves emphasis: if it is high, the verifier is trustworthy and
 
 ---
 
-## 10. Failure Modes
+## 11. Failure Modes
 
 | Failure Mode | Consequence | Mitigation |
 |---|---|---|
 | Nobody uses the feedback controls | No labels; thresholds stay guesses | Measure label yield from day one; controls default to visible on low-confidence citations where they matter most |
 | Review queue grows unbounded | Guilt-inducing backlog, then abandonment | Every item has a safe default and an `expired` status; queue is explicitly non-blocking |
-| Feedback is systematically biased | Calibration overfits to one user's habits | Constraint §6 keeps feedback out of the runtime path; promoted eval entries require an independently written expected answer |
+| Feedback is systematically biased | Calibration overfits to one user's habits | Constraint §7 keeps feedback out of the runtime path; promoted eval entries require an independently written expected answer |
 | Labels invalidated by a threshold change | Historical labels become unusable | `citation_feedback` snapshots the verifier's confidence and verdict at judgment time |
 | Curation encodes system output as truth | Eval measures self-consistency, quality stagnates | §5.4 requires human-authored expected answers; `origin` field keeps promoted and authored entries separable in analysis |
 | Feedback UI adds latency or errors | Degrades the primary experience | Fire-and-forget endpoints; client-side failures swallowed |
+| Corrective run fails after a decision is recorded | Human judgment collected but never applied | Resolution is persisted before the job is enqueued; ARQ retries the corrective job like any other, and the safe default remains in force meanwhile (§6.5) |
+| `payload_json` schema drifts under rows already open | Old rows silently misread by newer code | `payload_version` mismatch moves the row to `expired`; it is never reinterpreted (§6.5) |
+| A gate is placed downstream of expensive work | Every resolution redoes costly extraction | Move the gate earlier. Introducing a checkpointer to preserve mid-run state is explicitly not the remedy (§6.6) |
 
 ---
 
-## 11. Phasing
+## 12. Phasing
 
 | Phase | Scope | Rationale |
 |---|---|---|
 | **9a — Capture** *(fold into Phase 5)* | `message_feedback` + `citation_feedback` tables, feedback endpoints, inline UI controls, Loop 2 instrumentation | Cheap, and the eval framework is being built anyway. Collecting labels early is worth far more than the feature costs — labels cannot be collected retroactively |
 | **9b — Act** *(after Phase 5)* | `eval_candidates`, promotion pipeline, calibration report, `/hitl/metrics` | Only useful once enough labels exist |
-| **9c — Review queue** *(with or after Phase 8)* | `review_tasks`, queue UI, `entity_merge` and `extraction_dispute` types | The two highest-value task types are Phase 8 concepts |
+| **9c — Review queue** *(with or after Phase 8)* | `review_tasks`, gate nodes and the resume path (§6), queue UI, `entity_merge` and `extraction_dispute` types | The two highest-value task types are Phase 8 concepts |
+
+Nothing in 9a or 9b requires a gate node: `low_confidence_answer` is label-only (§6.3), and G1/G3 are already END-shaped today. The mechanism in §6 becomes real code only in 9c, alongside the first corrective task types.
 
 **Phase 9a is the load-bearing one.** Every day the system runs without capture is labeled data permanently lost. The remainder can wait; capture cannot.
 
 ---
 
-## 12. Where to Read Next
+## 13. Where to Read Next
 
 | For… | Read |
 |---|---|
+| Why pipelines end instead of pausing | §6, and `architecture.md` D21 |
+| The LangGraph pipelines gates live in | `architecture.md` §5.2, §5.5 |
 | The evaluation framework HITL feeds | `proposal.md` §8 |
 | Citation verification internals and the 0.75 threshold | `architecture.md` §5.3, `design.md` §6.3 |
 | Entity resolution and the ambiguous band | `architecture.md` §5.5, `design.md` §6.4 |

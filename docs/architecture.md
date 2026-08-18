@@ -622,6 +622,8 @@ The retrieval pipeline is implemented as a LangGraph StateGraph with conditional
                   RetrievalResult
 ```
 
+**No human gate exists in this pipeline.** Q&A is synchronous and token-streamed (D8), so a node that suspended the run to ask a question would terminate the stream mid-sentence. Retrieval uncertainty surfaces as flagged citations (§5.3) and, once the response completes, as a `low_confidence_answer` observation in the review queue (`hitl.md` §6.4). Gates appear only in the ingestion and graph-build pipelines.
+
 #### Pipeline State
 
 ```python
@@ -872,6 +874,8 @@ class EntityResolver:
 
     async def resolve(self, entities: list[Entity], notebook_id: str) -> list[ResolvedEntity]: ...
 ```
+
+Similarity landing in the ambiguous band (0.85–0.92) is the system's primary **human gate**. The resolver does not wait for anyone: it applies the conservative default (do not merge), emits an `entity_merge` review task carrying the candidate pair, and lets the build run finish. If a curator later judges the two to be the same entity, that decision starts a *new*, narrowly scoped graph run rather than resuming this one. The mechanism is specified in `hitl.md` §6 and the node contract in §8.6 below.
 
 #### GraphStoreProtocol
 
@@ -1775,6 +1779,51 @@ tests/
 
 ---
 
+### 8.6 Human Gates in Pipelines
+
+Some pipeline decisions are deliberately not the system's to make alone. The mechanism is **END-based**: a gate node applies a safe default, records the decision point, and routes to `END`. Runs never suspend, and no LangGraph checkpointer is used anywhere in this codebase. The rationale, the taxonomy of gate types, and the resume contract live in `hitl.md` §6 — this section states only what an implementer must not get wrong.
+
+**Gate node contract.** Every gate node performs three steps in this order, and the order *is* the specification:
+
+```python
+async def gate_node(state: PipelineState) -> PipelineState:
+    # A gate node NEVER blocks, awaits a human, or raises.
+    #
+    # 1. Apply the safe default to `state` - the run must be complete and
+    #    usable even if nobody ever opens the queue.
+    # 2. Record a review_tasks row with the DOMAIN facts needed to act later.
+    #    Never a serialized graph state.
+    # 3. Return, routing to END.
+
+    state = apply_safe_default(state)             # 1
+
+    task_id = await self.review_sink.enqueue(     # 2
+        task_type="entity_merge",
+        notebook_id=state["notebook_id"],
+        payload_json={"left": ..., "right": ..., "score": ...},
+        payload_version=1,
+        resume_entry="merge_entities",            # node the corrective run starts at
+    )
+
+    state["pending_task_ids"].append(task_id)
+    return state                                  # 3 - conditional edge to END
+```
+
+**The dependency rule still holds.** `src/rag/` must not import `src/models/` (§3.1), so a gate node emits its task through an injected `ReviewTaskSink` protocol — the same shape as `LLMClient` producing `LLMUsage` for the caller to persist (D14). The engine describes a decision point; the service layer stores it.
+
+**Resume path.** `POST /review/tasks/{id}/resolve` moves the row `open → resolved` in one conditional `UPDATE ... WHERE status = 'open'`, and only the transaction that actually moved it enqueues an ARQ corrective job (§5.4). The endpoint returns `202` — the decision is recorded, not yet applied. The worker rebuilds an initial state from `payload_json` plus `resolution_json` and invokes the graph at `resume_entry`.
+
+**Version handling.** A worker that does not recognize `payload_version` moves the row to `expired` and stops. It never guesses. That is affordable precisely because step 1 already applied a default that is correct-if-unreviewed.
+
+| Rule | Consequence if broken |
+|---|---|
+| The default is applied *before* `END`, never after resume | An unreviewed queue silently changes system behavior — the exact failure this design exists to prevent |
+| `payload_json` holds domain facts only | Renaming a `TypedDict` field strands every open row |
+| Resolve is a single conditional `UPDATE` | A retried request merges the same entity pair twice |
+| Label-only task types carry `resume_entry = NULL` | Someone builds a resume path for a decision that must not change stored state |
+
+---
+
 ## 9. Data Flow Summary
 
 ### 9.1 Upload & Ingest (Write Path)
@@ -1949,6 +1998,7 @@ Key architectural decisions and their rationale, for interview reference.
 | D18 | Ownership enforced once, at the notebook boundary | `user_id` on every table; row-level security in PostgreSQL; a filter in every Qdrant query | Every store is already keyed by `notebook_id` — sources, jobs, chat, `llm_calls`, the per-notebook Qdrant collection (D7), the storage prefix, and every graph node (D13). Proving ownership of the notebook secures the whole subtree, so one column and one dependency replace a check in every query. Worth naming because it was not planned: per-notebook isolation was chosen for deletion simplicity, and it happened to be the exact shape multi-tenancy needed. A design built on one shared collection with payload filters would be adding a user filter to every search call instead. |
 | D19 | Admin is a superuser with a mandatory audit trail | Metadata-only admin (no content access); superuser with no logging | A metadata-only admin cannot do the job: diagnosing a failed ingestion means reading the source, and an admin who can delete a notebook can already destroy its contents. Documenting a boundary the first support request would break is worse than not having one. The price of that reach is `admin_actions` — every action against a resource the admin does not own is recorded, with `ON DELETE RESTRICT` on the actor and no delete route. Actions on their own notebooks write nothing, because a log that records ordinary work stops being read, and a log nobody reads is not a control. |
 | D20 | Unreachable resources return `404`, never `403` | `403 Forbidden` on someone else's notebook | `403` confirms the resource exists, turning a UUID probe into an enumeration oracle. `404` makes "no such notebook" and "not yours" indistinguishable. `403` is kept for cases where the caller is already known to be inside the blast radius — a disabled account, or a non-admin calling `/admin/*` — where there is nothing left to leak. The rule gets an explicit test, because it is exactly the kind of property a later refactor quietly converts back into a `403`. |
+| D21 | Human gates end the run (END-based HITL); no LangGraph checkpointer | `interrupt()` + `AsyncPostgresSaver` + `Command(resume=...)`; blocking a worker on a queue read | Under `interrupt()` the safe default is code sitting *after* the pause, so a run nobody resumes never applies it — "the queue is never blocking" degrades into a promise the implementer must remember to keep. An END gate applies the default before the graph may terminate, making the property structural. It also keeps pending state in `review_tasks` behind `src/models/` rather than in a parallel checkpoint store holding serialized engine internals, which would invert the dependency rule (§3.1), and it means a graph refactor cannot strand rows written by an older build. The cost is real and accepted: pre-gate work is discarded and redone by the corrective run (`hitl.md` §6.6), so gates are placed where upstream work is cheap to repeat. |
 
 ---
 

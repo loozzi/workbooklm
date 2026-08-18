@@ -1,10 +1,12 @@
 # WorkbookLM — Detail Design & UML Document
 
-> **Version:** 1.2
+> **Version:** 1.3
 > **Author:** Nguyen Quang Thao
 > **Date:** August 2026
 > **Parent Documents:** Project Proposal v1.1, Architecture Detail v1.2
 > **Status:** Living Document
+
+> **Changelog v1.3** — Made the human-gate mechanism explicit as **END-based HITL**: pipelines apply a safe default and terminate rather than suspending on `interrupt()`. Added the review task lifecycle (§4.5) and the generic gate / corrective-run activity view (§6.5), reworked the ambiguous-merge branch in §6.4, and annotated UC-2 as the pattern's existing instance. Rationale in `hitl.md` §6; node contract in `architecture.md` §8.6 and D21.
 
 > **Changelog v1.2** — Added LLM cost accounting to the behavioral views: the `LLM_CALL` entity in the ERD (§8), the ledger write in the Q&A sequence (§5.3), and `LLMClient` / `UsageSink` in the service-layer class diagram (§7.2). Specification lives in `architecture.md` §8.3.
 
@@ -330,6 +332,8 @@ graph LR
 | 2a | No results found | Display "No relevant sources found. Try different keywords." |
 | 2b | Search API rate-limited | Return 429; frontend shows "Search temporarily unavailable, try again shortly" |
 | 2c | Some selected URLs fail validation | Ingest the valid ones; return partial success with per-URL status |
+
+**This flow is the existing instance of END-based HITL** (`hitl.md` §6.4). Steps 1–8 are one complete unit of work that ends by returning ranked candidates; steps 9–14 are separate work begun by the user's selection. Nothing is held open between them — no server-side run waits at step 8, and a user who closes the tab leaves nothing suspended. The pattern was adopted here for ordinary reasons (a search result set is cheap to recompute, and holding a connection open for a human to read ten snippets is absurd); §4.5 and §6.5 generalize it to decisions where the stakes are higher.
 
 ---
 
@@ -802,6 +806,48 @@ stateDiagram-v2
 ```
 
 **Invariant:** no transition in this diagram can move `sources.status` out of `completed`. A notebook with three graph-completed sources and two graph-failed sources is a valid, useful state — the graph simply covers less of the corpus, and vector retrieval still covers all of it.
+
+
+### 4.5 Review Task Lifecycle *(Phase 9c — planned)*
+
+A gate node never suspends its pipeline; it applies a safe default, writes a `review_tasks` row, and ends. That row — not a paused graph — is what carries the pending decision forward. This state machine is therefore the complete runtime representation of "a human still owes us an answer."
+
+```mermaid
+stateDiagram-v2
+    [*] --> open : Gate node routes to END\nafter applying the safe default
+
+    open --> resolved : Curator submits a decision\nvia the resolve endpoint
+    open --> dismissed : Curator skips without deciding
+    open --> expired : payload_version unrecognized\nby the resuming worker
+
+    resolved --> [*]
+    dismissed --> [*]
+    expired --> [*]
+
+    note right of open
+        The safe default is ALREADY
+        in force. The system is in a
+        correct, usable state and
+        stays there indefinitely.
+    end note
+
+    note right of resolved
+        Corrective types only:
+        enqueue an ARQ job that starts
+        a NEW graph run at resume_entry.
+        Label-only types stop here.
+    end note
+
+    note right of expired
+        Schema drifted under an open row.
+        Costs a label, never an outcome —
+        the default never stopped applying.
+    end note
+```
+
+**The absorbing states are all equivalent from the system's point of view.** `dismissed` and `expired` differ from `resolved` only in whether a label and a corrective run were produced; none of the three can leave the notebook in a worse state than `open` did. That is the property that makes an unattended queue harmless, and it exists because of the ordering inside the gate node (`hitl.md` §6.1), not because of anything in this diagram.
+
+**There is no `awaiting_human` or `paused` state, deliberately.** Such a state would imply a run holding resources and a default not yet applied — which is precisely the design that was rejected in `architecture.md` D21.
 
 ---
 
@@ -1418,10 +1464,13 @@ flowchart TD
     SIM --> THRESH{similarity ≥ 0.92?}
     THRESH -->|Yes| MERGE_E[Merge into canonical entity\nappend alias]
     THRESH -->|Borderline 0.85-0.92\nAND llm_adjudication on| JUDGE[LLM: same entity?]
+    THRESH -->|Borderline 0.85-0.92\nadjudication off| GATE["HUMAN GATE\n1. default: do NOT merge\n2. INSERT review_tasks\n   entity_merge + resume_entry\n3. continue to END"]
     THRESH -->|No| NEW_E[Create new canonical entity\nid = uuid5 notebook:type:name]
 
     JUDGE -->|Same| MERGE_E
     JUDGE -->|Different| NEW_E
+    JUDGE -->|Unsure| GATE
+    GATE --> NEW_E
 
     REUSE --> WRITE
     MERGE_E --> WRITE
@@ -1452,6 +1501,57 @@ Two design choices are visible in this diagram and worth stating explicitly:
 **Ungrounded relations are dropped, not stored with low confidence.** A relation the extractor cannot tie to specific chunk IDs has no path back to verbatim text, so it could never survive citation verification anyway. Storing it would only pollute traversal results.
 
 **Community detection is deferred to the last job of a notebook.** Leiden over a partial graph produces communities that are invalidated by the next source anyway, and community summarization is an LLM cost per community — running it per source would multiply that cost by the source count for no benefit.
+
+**The human gate does not interrupt the build.** The `HUMAN GATE` node applies the conservative default — treat the pair as distinct entities, which is why it flows into `NEW_E` like any other non-match — records an `entity_merge` task, and lets the job run to `DONE`. A notebook whose queue is never opened produces exactly the graph it produces today. A curator who later judges the pair identical triggers a separate, narrowly scoped merge run (§6.5). Over-merging is the unrecoverable direction (`architecture.md` §5.5), so defaulting toward a split graph is what makes deferring the decision safe.
+
+
+### 6.5 Human Gate & Corrective Run *(Phase 9c — planned)*
+
+The generic control flow every gate follows, drawn once so the specific gates (§6.4's ambiguous-merge band, ingestion retry) do not each restate it. Note that the diagram contains two independent runs separated by an unbounded wait, and that the first one completes.
+
+```mermaid
+flowchart TD
+    subgraph RUN1["Run 1 — the gated pipeline (completes, always)"]
+        START([Pipeline running]) --> DECIDE{Decision the system\nmay not make alone?}
+        DECIDE -->|No| CONTINUE[Continue pipeline]
+        DECIDE -->|Yes| DEFAULT["Apply safe default\nto pipeline state"]
+        DEFAULT --> RECORD["INSERT review_tasks\npayload_json + payload_version\n+ resume_entry, status = open"]
+        RECORD --> ENDNODE([END])
+        CONTINUE --> ENDNODE
+        ENDNODE --> RESULT[/"Result returned:\ncomplete and usable"/]
+    end
+
+    RECORD -.->|"row visible in queue"| WAIT{{"Unbounded wait\nminutes, days, or forever"}}
+
+    WAIT -->|"never reviewed"| NOOP([Default stands\nsystem already correct])
+    WAIT -->|"curator decides"| RESOLVE["POST /review/tasks/{id}/resolve"]
+
+    RESOLVE --> CAS{"UPDATE ... WHERE status = 'open'\nrows affected = 1?"}
+    CAS -->|No — already resolved| IGNORE([202, no job enqueued\nidempotent])
+    CAS -->|Yes| WRITE_RES[Write resolution_json\nstatus → resolved]
+    WRITE_RES --> KIND{Corrective\nor label-only?}
+    KIND -->|Label-only| LABEL([Label stored for calibration\nno runtime change])
+    KIND -->|Corrective| ENQUEUE[Enqueue ARQ corrective job]
+
+    ENQUEUE --> R202[/"202 returned:\nrecorded, not yet applied"/]
+
+    subgraph RUN2["Run 2 — the corrective run (worker, later)"]
+        ENQUEUE --> VER{"payload_version\nrecognized?"}
+        VER -->|No| EXPIRE([status → expired\nnever reinterpret])
+        VER -->|Yes| REBUILD["Rebuild initial state from\npayload_json + resolution_json"]
+        REBUILD --> INVOKE["graph.ainvoke\nentered at resume_entry"]
+        INVOKE --> APPLIED([Decision applied\nto stored state])
+        INVOKE -->|Error| ARQ[ARQ retry with backoff\ndefault remains in force]
+    end
+```
+
+Three properties are worth reading off this diagram, because each one is a bug that a checkpointer-based design invites:
+
+**Run 1 always finishes.** There is no path from `DECIDE` that leaves a run suspended. Whatever the human does or fails to do, the pipeline that hit the gate produced a complete result and released its worker.
+
+**The wait is unbounded and that is fine.** The `never reviewed` branch terminates in a correct state, so queue depth is an efficiency metric rather than a correctness one (`hitl.md` §10).
+
+**The corrective run is a first-class run, not a continuation.** It re-enters at `resume_entry` and rebuilds its state from domain facts, which is why work between `resume_entry` and the gate is repeated (`hitl.md` §6.6) and why a graph refactor cannot strand an open row.
 
 ---
 
@@ -2558,6 +2658,7 @@ Maps use cases to components, API endpoints, and data stores.
 | UC-8: Delete Source | /sources/{id} (DELETE) | — | sources, ingestion_jobs | delete points | delete file | delete source subgraph |
 | **BP-3: Build Graph** *(P8)* | /graph/build (POST), /graph/status (GET) | GraphExtractor, EntityResolver, CommunityBuilder | sources.graph_status, graph_jobs, notebooks.graph_enabled | scroll points (read chunk text) | — | MERGE nodes + edges, GDS Leiden |
 | **UC-9: Explore Graph** *(P8)* | /graph (GET), /graph/entities/{id} (GET) | GraphStore | — | — | — | neighborhood traversal |
+| **HITL-1: Resolve Review Task** *(P9c)* | /review/tasks (GET), /review/tasks/{id}/resolve (POST) | gate nodes in IngestionService / GraphExtractor / EntityResolver | review_tasks | — | — | MERGE on corrective merge run |
 | **UC-10: Multi-Hop Q&A** *(P8)* | /chat (POST SSE, `retrieval_mode`) | RetrievalPipeline + GraphRetriever, GenerationService | chat_sessions, chat_messages | search points | — | k-hop traversal, community read |
 
 Two things this table makes visible. The RAG Module column is empty for both auth use cases — `src/rag/` is untouched by authentication, which is the dependency rule holding under a genuinely cross-cutting feature. And every row below UC-12 is reached through `owned_notebook`, so the ownership check appears once in the system rather than once per row.
