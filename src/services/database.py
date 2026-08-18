@@ -15,10 +15,10 @@ from config import DatabaseSettings
 
 
 class Database:
-    """Async engine + session factory với vòng đời tường minh.
+    """Async engine + session factory with an explicit lifecycle.
 
-    Ai tạo thì người đó đóng: API gọi trong lifespan, worker gọi trong
-    on_startup/on_shutdown, CLI dùng `async with`. Không có global state.
+    Whoever opens it closes it: the API from its lifespan, the worker from
+    on_startup/on_shutdown, the CLI via `async with`. No global state.
     """
 
     def __init__(self, settings: DatabaseSettings) -> None:
@@ -27,10 +27,10 @@ class Database:
         self._sessionmaker: async_sessionmaker[AsyncSession] | None = None
 
     async def connect(self) -> None:
-        """Dựng engine và session factory. Gọi lại lần nữa là no-op.
+        """Build the engine and the session factory. Calling it again is a no-op.
 
-        Không mở connection thật ở đây — SQLAlchemy nối lazy ở lần dùng đầu tiên.
-        Muốn biết Postgres có sống không thì gọi ping().
+        No real connection is opened here — SQLAlchemy connects lazily on first use.
+        To find out whether Postgres is alive, call ping().
         """
         if self._engine is not None:
             return
@@ -52,19 +52,19 @@ class Database:
     @property
     def engine(self) -> AsyncEngine:
         if self._engine is None:
-            raise RuntimeError("Database.connect() phải được await trước khi dùng engine")
+            raise RuntimeError("Database.connect() must be awaited before using engine")
         return self._engine
 
     @asynccontextmanager
     async def session(self) -> AsyncIterator[AsyncSession]:
-        """Mở một session. Commit là việc của caller — lớp này không có business logic."""
+        """Open a session. Committing is the caller's job — this class holds no business logic."""
         if self._sessionmaker is None:
-            raise RuntimeError("Database.connect() phải được await trước khi gọi session()")
+            raise RuntimeError("Database.connect() must be awaited before calling session()")
         async with self._sessionmaker() as session:
             yield session
 
     async def ping(self) -> bool:
-        """True nếu Postgres trả lời được SELECT 1. Nuốt lỗi vì đây là health check."""
+        """True if Postgres answers SELECT 1. Swallows errors because this is a health check."""
         engine = self.engine
         try:
             async with engine.connect() as conn:

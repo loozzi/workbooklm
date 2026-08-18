@@ -9,7 +9,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 def _blank_to_none(value: str | None) -> str | None:
-    """File .env để trống một key nghĩa là "không có", không phải chuỗi rỗng."""
+    """An empty key in .env means "absent", not an empty string."""
     return value or None
 
 
@@ -30,7 +30,7 @@ class DatabaseSettings(BaseModel):
 
 
 class QueueSettings(BaseModel):
-    """Redis, xét theo vai trò duy nhất của nó trong hệ: transport của ARQ job queue."""
+    """Redis, named after its only role here: the transport for the ARQ job queue."""
 
 
     host: str = "localhost"
@@ -59,7 +59,27 @@ class QdrantSettings(BaseModel):
         return f"{'https' if self.use_tls else 'http'}://{self.host}:{self.port}"
 
 
-class StorageSettings(BaseModel): ...
+class StorageSettings(BaseModel):
+    """Object storage speaking the S3 protocol: MinIO in dev, real S3 in prod.
+
+    A blank `endpoint` means no custom endpoint — boto3 builds AWS S3's default
+    URL for the region itself. With an endpoint set, path-style addressing is
+    turned on: MinIO requires it and AWS ignores it.
+
+    Blank access_key/secret_key fall back to boto3's default credential chain
+    (AWS_* env vars, ~/.aws, IAM role) — the normal path in production.
+    """
+
+    endpoint: str | None = None
+    access_key: str | None = "minioadmin"
+    secret_key: str | None = "minioadmin"
+    bucket: str = "workbooklm-uploads"
+    region: str = "us-east-1"
+    presign_expires: int = 3600
+
+    _endpoint_blank = field_validator("endpoint", mode="before")(_blank_to_none)
+    _access_key_blank = field_validator("access_key", mode="before")(_blank_to_none)
+    _secret_key_blank = field_validator("secret_key", mode="before")(_blank_to_none)
 
 
 class EmbeddingSettings(BaseModel):

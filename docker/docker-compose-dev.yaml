@@ -1,6 +1,6 @@
-# Các biến WORKBOOKLM_* dưới đây đọc từ src/.env — cùng một file mà ứng dụng dùng:
+# The WORKBOOKLM_* variables below are read from src/.env — the same file the app uses:
 #   docker compose --env-file src/.env -f docker/docker-compose-dev.yaml up -d
-# Không truyền --env-file thì các default ngay trong file này được dùng.
+# Without --env-file, the defaults written into this file are used instead.
 
 name: workbooklm
 
@@ -56,7 +56,29 @@ services:
       retries: 10
       start_period: 10s
 
+  minio:
+    image: minio/minio
+    container_name: workbooklm-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${WORKBOOKLM_STORAGE__ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${WORKBOOKLM_STORAGE__SECRET_KEY:-minioadmin}
+    ports:
+      # Change the port here and WORKBOOKLM_STORAGE__ENDPOINT has to match.
+      - "${WORKBOOKLM_STORAGE__PORT:-9000}:9000"           # S3 API
+      - "${WORKBOOKLM_STORAGE__CONSOLE_PORT:-9001}:9001"   # Web console
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
 volumes:
   pgdata:
   redisdata:
   qdrantdata:
+  miniodata:

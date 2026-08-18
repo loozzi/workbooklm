@@ -4,11 +4,11 @@ from qdrant_client import AsyncQdrantClient
 
 
 class VectorStore:
-    """Qdrant client với vòng đời tường minh.
+    """Qdrant client with an explicit lifecycle.
 
-    Nhận tham số rời chứ không nhận Settings: `rag/` không import `config`, nhờ vậy
-    eval harness và CLI dựng được VectorStore chỉ với một URL. Việc đọc settings
-    rồi truyền vào thuộc về api/dependencies.py.
+    Takes loose parameters rather than Settings: `rag/` never imports `config`, so
+    the eval harness and the CLI can build a VectorStore from a URL alone. Reading
+    settings and passing them in belongs to api/dependencies.py.
     """
 
     def __init__(
@@ -23,11 +23,12 @@ class VectorStore:
         self._client: AsyncQdrantClient | None = None
 
     async def connect(self) -> None:
-        """Dựng client. Gọi lại lần nữa là no-op.
+        """Build the client. Calling it again is a no-op.
 
-        qdrant-client có gọi mạng ngay trong constructor để so version client/server,
-        nhưng chỉ cảnh báo chứ không raise khi server im lặng. Vậy nên connect() thành
-        công vẫn chưa chứng minh Qdrant sống — đó là việc của ping().
+        qdrant-client does hit the network from its constructor to compare client and
+        server versions, but it only warns instead of raising when the server stays
+        silent. So a successful connect() is no proof that Qdrant is alive — that is
+        what ping() is for.
         """
         if self._client is not None:
             return
@@ -42,15 +43,15 @@ class VectorStore:
     @property
     def client(self) -> AsyncQdrantClient:
         if self._client is None:
-            raise RuntimeError("VectorStore.connect() phải được await trước khi dùng client")
+            raise RuntimeError("VectorStore.connect() must be awaited before using client")
         return self._client
 
     def collection_name(self, notebook_id: object) -> str:
-        """Tên collection của một notebook (§4.2: một collection cho mỗi notebook)."""
+        """A notebook's collection name (§4.2: one collection per notebook)."""
         return f"{self.collection_prefix}{str(notebook_id).replace('-', '_')}"
 
     async def ping(self) -> bool:
-        """True nếu Qdrant trả lời được. Nuốt lỗi vì đây là health check."""
+        """True if Qdrant answers. Swallows errors because this is a health check."""
         client = self.client
         try:
             await client.get_collections()
