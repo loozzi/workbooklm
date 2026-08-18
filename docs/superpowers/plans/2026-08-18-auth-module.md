@@ -2069,10 +2069,16 @@ async def _provision(
             display_name=identity.display_name,
             photo_url=identity.photo_url,
             auth_providers=identity.providers,
-            # How the first administrator exists without a seed script.
+            # How the first administrator exists without a seed script. Also admin
+            # when auth is switched off entirely: the synthetic LOCAL_IDENTITY is
+            # never in bootstrap_admin_emails, and a single-user local stack with no
+            # administrator could never reach /admin/* to look at itself.
             role=(
                 UserRole.ADMIN
-                if identity.email in settings.auth.bootstrap_admin_emails
+                if (
+                    identity.email in settings.auth.bootstrap_admin_emails
+                    or not settings.auth.enabled
+                )
                 else UserRole.USER
             ),
         )
