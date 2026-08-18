@@ -4,7 +4,7 @@ A NotebookLM-style RAG system built for retrieval quality you can measure, and a
 
 Create a notebook, fill it with documents (PDFs, web pages, plain text, or sources found through web search), and ask questions in natural language. Every factual claim in an answer carries a citation to its source passage — and claims that cannot be traced to a source are flagged rather than passed through silently.
 
-> **Status: specification stage.** The design is complete and under active implementation (Phase 1 of 7). This repository currently contains the design documents; application code lands as phases complete. Nothing here is runnable yet — see [Roadmap](#roadmap).
+> **Status: Phase 1 of 7, in progress.** The design is complete and implementation has started. The development stack, configuration, object storage, database migrations and the API's health surface are runnable today — see [Running it](#running-it). The retrieval and generation engine lands as later phases complete; see [Roadmap](#roadmap).
 
 ---
 
@@ -149,7 +149,40 @@ Phase 8 is deliberately gated behind Phase 5: without a working eval framework t
 
 ## Running it
 
-Not yet runnable. When Phase 1 completes, the development stack is Docker Compose (PostgreSQL, Redis, Qdrant, MinIO, Ollama) plus an API container and a worker container; the compose file and the full `Settings` schema are specified in [architecture.md §7](docs/architecture.md). Setup instructions land here alongside the code.
+Needs [Docker](https://docs.docker.com/get-docker/) and [uv](https://docs.astral.sh/uv/getting-started/installation/). Nothing else — no local Python, no manual `.env` editing.
+
+```bash
+git clone git@github.com:loozzi/workbooklm.git && cd workbooklm
+make up        # create src/.env, install deps, start the stack, wait until healthy
+make migrate   # apply database migrations
+make test      # verify the whole thing
+```
+
+`make up` is safe to re-run: it copies `src/.env` from `src/.env.example` only when the file is missing, so your local edits are never overwritten. Change a port there and both the container and the application follow it — the compose file and `Settings` read the same file.
+
+Then start the API:
+
+```bash
+make api                          # http://localhost:8000
+curl -s localhost:8000/health     # per-dependency status, 503 if any is down
+```
+
+### Make targets
+
+| Target | Does |
+|---|---|
+| `make up` | Start PostgreSQL, Redis, Qdrant, MinIO; waits for all healthchecks |
+| `make down` | Stop the containers; volumes and data survive |
+| `make migrate` | `alembic upgrade head` |
+| `make revision name=<slug>` | Autogenerate a migration from the ORM models |
+| `make test` | Run pytest; integration tests skip when the stack is down |
+| `make lint` | Ruff across `src/`, `tests/`, `eval/`, `scripts/` |
+| `make api` | Run the API with reload |
+| `make ps` · `make logs` · `make restart` | Compose status, logs, restart (`svc=qdrant` narrows to one) |
+| `make clean` | Delete `__pycache__`, `.pytest_cache`, `.ruff_cache` |
+| `make nuke` | Destroy containers **and volumes** — deletes local data, asks first |
+
+Service consoles while the stack is up: Qdrant at `:6333/dashboard`, MinIO at `:9001` (`minioadmin` / `minioadmin`).
 
 ---
 

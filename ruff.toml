@@ -1,0 +1,24 @@
+# Repo-root config so one rule set covers src/, tests/, eval/ and scripts/ — the
+# Python here is split across four top-level directories and only src/ has a
+# pyproject.toml.
+
+line-length = 100
+target-version = "py313"
+
+# extend-exclude, not exclude: plain `exclude` REPLACES ruff's built-in list, which
+# would put .venv, node_modules and friends back in scope. Alembic's generated
+# revisions follow its own template, not this rule set.
+extend-exclude = ["src/alembic/versions"]
+
+[lint]
+select = [
+    "E",   # pycodestyle
+    "F",   # pyflakes
+    "I",   # import sorting
+    "UP",  # pyupgrade
+    "B",   # bugbear
+    "SIM", # simplify
+]
+
+[lint.isort]
+known-first-party = ["api", "config", "eval", "models", "rag", "services"]
