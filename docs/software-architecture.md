@@ -95,6 +95,7 @@ src/
 │   │                      query_rewriter · hybrid_search · reranker · embeddings
 │   ├── generation/      service.py → LLM → structured citations
 │   │                      verifier.py · summarizer.py · prompts/
+│   ├── llm/             the only door to a provider: client.py · pricing.py · schemas.py
 │   ├── graph/           ◇ Phase 8 — extractor · resolver · store · retriever
 │   └── schemas.py       Pydantic I/O boundary: Chunk, ScoredChunk, CitedAnswer…
 │
@@ -110,7 +111,7 @@ Detail: `architecture.md` §3.
 
 ## 4. Key Abstractions
 
-Five protocols carry the extensibility of the system. Each exists because something behind it was expected to change.
+Six protocols carry the extensibility of the system. Each exists because something behind it was expected to change.
 
 | Protocol | Contract | Implementations | Why it's an interface |
 |---|---|---|---|
@@ -119,6 +120,7 @@ Five protocols carry the extensibility of the system. Each exists because someth
 | `RerankerProtocol` | `rerank(query, chunks, top_k) -> list[ScoredChunk]` | Cohere (cloud), bge (local) | Cost/latency/quality tradeoff, decided per deployment |
 | `ObjectStorageProtocol` | `upload · download · delete · delete_prefix` | MinIO, S3, filesystem | Dev/prod parity without code changes |
 | `GraphStoreProtocol` *(P8)* | `upsert_* · neighborhood · communities` | Neo4j | Keeps the engine free of Cypher specifics; makes the graph mockable in tests |
+| `UsageSink` | `record(LLMUsage) -> None` | in-memory list (default), eval collector, null | Lets `rag/` report what every LLM call cost without knowing that a database exists |
 
 These are **structural** protocols (`typing.Protocol`), not abstract base classes. Implementations do not inherit from anything; they simply have the right shape. This keeps the concrete classes independent of the interface module and makes test doubles trivial — any object with the right methods works.
 
@@ -196,6 +198,16 @@ One `Settings` class, `WLM_` prefix, read once. Provider choices (`llm_provider`
 
 Detail: `architecture.md` §8.1–8.2, §7.2, `design.md` §14.
 
+### 7.4 Cost
+
+Every provider call in the system goes through one wrapper, `rag/llm/client.py`, which times the call, prices it from a versioned table in code, logs it, and hands an `LLMUsage` record to a `UsageSink`. One door means coverage is a structural property: a component cannot reach a model without being counted.
+
+The sink exists because of the dependency rule. `rag/` produces usage records; it does not store them. The API route, the worker, and the eval harness each decide where those records go — the `llm_calls` table for the first two, a run result file for the third. This is the same shape as error translation in §7.1: the engine reports a fact, and the caller decides what that fact means in its context.
+
+Scope today is text generation only. Embeddings and reranking run locally and cost nothing; when they stop being free they become additional operations behind the same interface.
+
+Detail: `architecture.md` §8.3, §4.1.
+
 ---
 
 ## 8. Testability
@@ -210,7 +222,7 @@ The dependency rule exists partly to make this table possible:
 
 Two properties make unit tests cheap: RRF fusion and chunking are **pure functions** over data, and every model call sits behind a protocol that a fake can satisfy. The expensive, nondeterministic parts — LLM output, embeddings — are exactly the parts behind interfaces.
 
-Detail: `architecture.md` §8.3.
+Detail: `architecture.md` §8.4.
 
 ---
 

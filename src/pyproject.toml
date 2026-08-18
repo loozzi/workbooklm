@@ -1,0 +1,38 @@
+[project]
+name = "WorkbookLM"
+version = "0.1.0"
+description = "A workbook with AI"
+readme = "README.md"
+authors = [
+    { name = "Nguyen Quang Thao", email = "thaonq.dev@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "alembic>=1.19.1",
+    "asyncpg>=0.30.0",
+    "boto3>=1.35.0",
+    "fastapi>=0.141.1",
+    "pydantic>=2.13.4",
+    "pydantic-settings>=2.15.0",
+    "qdrant-client>=1.12.0",
+    "sqlalchemy[asyncio]>=2.0.52",
+    "uvicorn>=0.52.3",
+]
+
+[project.scripts]
+# module:callable — "main" alone is not a valid entry point target.
+workbooklm = "main:main"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.1",
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.16.3",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["../tests"]
+asyncio_mode = "auto"
+

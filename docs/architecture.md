@@ -1,10 +1,12 @@
 # WorkbookLM — Architecture Detail Document
 
-> **Version:** 1.1
+> **Version:** 1.2
 > **Author:** Nguyen Quang Thao
 > **Date:** August 2026
 > **Parent Document:** WorkbookLM Project Proposal v1.1
 > **Status:** Living Document
+
+> **Changelog v1.2** — Added LLM cost accounting: the `llm_calls` ledger (§4.1), the `LLMClient` / `UsageSink` design and the pricing table (§8.3), the usage endpoint (§6.1–6.2), the `cost_tracking_enabled` setting (§7.2), and decisions D14–D15. Former §8.3–8.4 are renumbered §8.4–8.5. Scope is text-generating calls only; embeddings and reranking are explicitly deferred.
 
 > **Changelog v1.1** — Added the planned Neo4j knowledge-graph layer: graph schema (§4.4), graph components (§5.5), graph API routes and contracts (§6.1–6.2), infrastructure and config additions (§7), graph data flows (§9.3–9.4), the rollout plan (§10), and decisions D9–D13. All graph material is marked **Phase 8 — planned** and describes design intent, not implemented code.
 
@@ -143,7 +145,7 @@ workbooklm/
 │           ├── chat.py             # POST /chat (SSE streaming), GET /chat/history
 │           ├── summary.py          # POST /summary (SSE streaming)
 │           ├── graph.py            # ◇ PHASE 8 — graph status, subgraph query, entity lookup
-│           └── health.py           # GET /health, GET /ready (dependency checks)
+│           └── health.py           # GET /health (dependency checks), GET /live
 │
 ├── eval/
 │   ├── dataset/
@@ -270,6 +272,34 @@ Neo4j sits on the same side of that line as Qdrant: it is a *knowledge store* ow
 | retrieved_chunks_json | JSONB | NULLABLE | Snapshot of chunks used for this response |
 | model_name | VARCHAR(100) | NULLABLE | Which LLM generated this response |
 | created_at | TIMESTAMP(tz) | NOT NULL, default now() | |
+
+#### llm_calls
+
+The cost ledger. One row per attempted call to a text-generating model, written by whichever entry point made the call. Design rationale and the code path that produces these rows are in §8.3.
+
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| id | UUID | PK, default uuid4 | |
+| notebook_id | UUID | FK → notebooks.id, NULLABLE, ON DELETE SET NULL | Null for calls made outside a notebook (CLI, eval). Set null rather than cascade — spend history outlives the notebook it was spent on |
+| message_id | UUID | FK → chat_messages.id, NULLABLE, ON DELETE SET NULL | Set on the Q&A read path |
+| job_id | UUID | FK → ingestion_jobs.id, NULLABLE, ON DELETE SET NULL | Set for calls made inside a worker job |
+| operation | VARCHAR(32) | NOT NULL | `query_rewrite` \| `hyde` \| `generate` \| `summarize` \| `deep_search` \| `graph_extract` *(P8)* \| `judge` *(eval)* |
+| provider | VARCHAR(32) | NOT NULL | `openai` \| `anthropic` \| `ollama` |
+| model | VARCHAR(100) | NOT NULL | Exact model string sent to the provider |
+| input_tokens | INTEGER | NOT NULL, default 0 | |
+| output_tokens | INTEGER | NOT NULL, default 0 | |
+| cached_input_tokens | INTEGER | NOT NULL, default 0 | Prompt-cache hits, billed at a lower rate than fresh input |
+| cost_usd | NUMERIC(12,6) | NULLABLE | NULL = model absent from the price table. `0` = local model. Never a float — this is money |
+| pricing_version | VARCHAR(16) | NULLABLE | Date stamp of the price table used, so historical rows stay interpretable after a price change |
+| latency_ms | INTEGER | NOT NULL | Wall clock around the provider call |
+| status | ENUM('ok','error') | NOT NULL | A failed call still consumed input tokens and still gets a row |
+| error_type | VARCHAR(64) | NULLABLE | Exception class name, e.g. `RateLimitError` |
+| attempt | SMALLINT | NOT NULL, default 1 | One row per attempt; a retried call produces several |
+| created_at | TIMESTAMP(tz) | NOT NULL, default now() | |
+
+**Indexes:** `(notebook_id, created_at DESC)`, `(operation, created_at DESC)`, `(model, created_at DESC)` — the three axes every cost question is asked along: which notebook, which step of the pipeline, which model.
+
+No prompt or completion text is stored. This is an accounting ledger, not a transcript; message content already lives in `chat_messages` where it is meant to be read.
 
 ### 4.2 Qdrant Collection Schema
 
@@ -610,7 +640,7 @@ class RerankerProtocol(Protocol):
 
 ```python
 class GenerationService:
-    def __init__(self, llm: BaseChatModel, verifier: CitationVerifier): ...
+    def __init__(self, llm: LLMClient, verifier: CitationVerifier): ...
 
     async def generate_answer(
         self,
@@ -650,6 +680,8 @@ class CitedAnswer(BaseModel):
     model_name: str                # Which LLM generated this
     generation_time_ms: int        # Wall clock time
 ```
+
+`GenerationService` takes an `LLMClient` rather than a raw `BaseChatModel` because every provider call in the system goes through that wrapper — it is where token usage, latency, and cost are captured (§8.3). The same substitution applies to `QueryRewriter` and `Summarizer`.
 
 #### CitationVerifier
 
@@ -893,8 +925,9 @@ All routes are prefixed with `/api/v1`.
 | POST | `/notebooks/{id}/summary` | Generate notebook summary (SSE stream) | 200 + SSE stream |
 | POST | `/notebooks/{id}/deep-search` | Search the web for sources | 200 + SearchResult[] |
 | POST | `/notebooks/{id}/deep-search/ingest` | Ingest selected search results | 202 + Source[] |
-| GET | `/health` | Liveness check | 200 |
-| GET | `/ready` | Readiness check (DB, Qdrant, Redis) | 200 or 503 |
+| GET | `/notebooks/{id}/usage` | LLM token and cost totals for the notebook | 200 + UsageReport |
+| GET | `/health` | Per-dependency health (Postgres, Qdrant, object storage) | 200 all up, 503 any down |
+| GET | `/live` | Liveness check — touches no dependency | 200 |
 | POST | `/notebooks/{id}/graph/build` *(Phase 8)* | Enable graph + enqueue build for all completed sources | 202 + GraphBuildStatus |
 | GET | `/notebooks/{id}/graph/status` *(Phase 8)* | Per-source graph build progress | 200 + GraphBuildStatus |
 | GET | `/notebooks/{id}/graph` *(Phase 8)* | Fetch subgraph for visualization (optionally filtered by entity or type) | 200 + Subgraph |
@@ -1015,6 +1048,29 @@ data: {"session_id": "uuid", "message_id": "uuid", "generation_time_ms": 3200, "
   ]
 }
 ```
+
+#### GET /notebooks/{id}/usage
+
+Aggregates the `llm_calls` ledger (§4.1) for one notebook. Query params: `since` and `until` (ISO 8601; default is notebook creation → now).
+
+**Response (200):**
+
+```json
+{
+  "notebook_id": "uuid",
+  "window": {"since": "2026-08-01T00:00:00Z", "until": "2026-08-17T00:00:00Z"},
+  "total_calls": 128,
+  "total_cost_usd": "0.412300",
+  "unpriced_calls": 0,
+  "by_operation": [
+    {"operation": "generate",      "calls": 62, "input_tokens": 388400, "output_tokens": 41200, "cost_usd": "0.331900"},
+    {"operation": "query_rewrite", "calls": 62, "input_tokens":  12400, "output_tokens":  3100, "cost_usd": "0.004700"},
+    {"operation": "summarize",     "calls":  4, "input_tokens":  91000, "output_tokens":  6200, "cost_usd": "0.075700"}
+  ]
+}
+```
+
+`cost_usd` is serialized as a string, not a number — JSON floats cannot represent decimal currency exactly, and the column is `NUMERIC` for the same reason. `unpriced_calls` counts rows whose model was missing from the price table; when it is non-zero, `total_cost_usd` is a lower bound and the response is honest about that rather than quietly under-reporting.
 
 #### GET /notebooks/{id}/graph *(Phase 8)*
 
@@ -1224,6 +1280,9 @@ class Settings(BaseSettings):
     llm_model: str = "gpt-4o-mini"
     llm_api_key: str | None = None
 
+    # Cost accounting (§8.3) — prices themselves live in code, not here
+    cost_tracking_enabled: bool = True        # Off = skip DB persistence; the log line still happens
+
     # Reranker
     reranker_provider: Literal["cohere", "bge"] = "cohere"
     cohere_api_key: str | None = None
@@ -1300,11 +1359,103 @@ The API layer catches `RAGError` subtypes and maps them to appropriate HTTP resp
 | Structured logging | `structlog` | JSON output in production, pretty-print in dev. Every log line includes `notebook_id`, `source_id`, `job_id` where applicable. |
 | Ingestion metrics | Custom timing decorators | Log `load_ms`, `chunk_ms`, `embed_ms`, `upsert_ms` per source for bottleneck identification. |
 | Retrieval metrics | Custom timing decorators | Log `rewrite_ms`, `search_ms`, `rerank_ms`, `generate_ms` per query. |
-| Health checks | `/health` + `/ready` | Liveness (API is up) vs. readiness (DB, Qdrant, Redis all reachable). |
+| LLM cost | `LLMClient` wrapper + `llm_calls` table | One `llm.call` log line and one ledger row per provider call: operation, model, token counts, `cost_usd`, `latency_ms`. See §8.3. |
+| Health checks | `/live` + `/health` | Liveness (the process answers) vs. dependency health (Postgres, Qdrant, object storage each reported by name; 503 if any is down). Redis joins once `services/queue.py` has a client. |
 | Graph metrics *(Phase 8)* | Custom timing decorators | Per source: `extract_ms`, `resolve_ms`, `graph_upsert_ms`, `community_ms`, `entities_extracted`, `relations_extracted`, `entities_merged`. Per query: `graph_traverse_ms`, `anchor_entities`, `subgraph_size`. Extraction token counts are logged explicitly — it is the one component whose cost scales with corpus size. |
 | Graph readiness *(Phase 8)* | `/ready` reports Neo4j as a **non-blocking** dependency | Neo4j down → `{"neo4j": "degraded"}` with an overall 200, because vector retrieval still works. Only PostgreSQL, Qdrant, and Redis can produce a 503. |
 
-### 8.3 Testing Strategy
+### 8.3 Cost Accounting
+
+Every call to a text-generating model is recorded: what it cost, how long it took, and which step of the pipeline caused it. Without this, "the LLM bill is too high" cannot be answered with anything better than a guess about which operation is responsible, and the cost budget in `evaluation.md` §10 stays an estimate forever.
+
+**One door.** All LLM invocation goes through a single wrapper, `rag/llm/client.py`. Nothing else in the codebase touches a provider SDK or a LangChain chat model directly. That constraint is what makes coverage structural rather than a rule someone has to remember at each new call site — a component that forgets to report usage cannot exist, because it has no way to reach a model without the wrapper.
+
+```python
+# rag/llm/schemas.py
+class LLMUsage(BaseModel):
+    operation: Literal[
+        "query_rewrite", "hyde", "generate", "summarize",
+        "deep_search", "graph_extract", "judge",
+    ]
+    provider: str
+    model: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_input_tokens: int = 0
+    cost_usd: Decimal | None            # None = model absent from the price table
+    pricing_version: str | None
+    latency_ms: int
+    status: Literal["ok", "error"]
+    error_type: str | None = None
+    attempt: int = 1
+
+
+class UsageSink(Protocol):
+    def record(self, usage: LLMUsage) -> None: ...
+
+
+class ListUsageSink:
+    """Default sink: accumulates in memory for the life of one request or job."""
+
+    def __init__(self) -> None:
+        self.records: list[LLMUsage] = []
+
+    def record(self, usage: LLMUsage) -> None:
+        self.records.append(usage)
+```
+
+```python
+# rag/llm/client.py
+class LLMClient:
+    def __init__(
+        self,
+        model: BaseChatModel,
+        provider: str,
+        model_name: str,
+        sink: UsageSink | None = None,      # None → usage is logged but not collected
+    ): ...
+
+    async def invoke(self, operation: str, messages, attempt: int = 1, **kwargs):
+        t0 = perf_counter()
+        try:
+            response = await self._model.ainvoke(messages, **kwargs)
+        except Exception as exc:
+            self._emit(operation, usage=None, t0=t0, attempt=attempt, error=exc)
+            raise
+        self._emit(operation, usage=response.usage_metadata, t0=t0, attempt=attempt)
+        return response
+```
+
+`_emit` does three things and never raises: it prices the call from the table, writes a `structlog` line, and calls `sink.record()`. A failure inside cost accounting must not fail the request that triggered it — a swallowed exception there costs one ledger row, while a propagated one costs the user their answer. The `try/except` around the provider call exists so that a failed call is still recorded: it consumed input tokens and was billed.
+
+**Pricing is code, not configuration.** `rag/llm/pricing.py` holds a literal table in USD per 1M tokens, stamped with a version date:
+
+```python
+PRICING_VERSION = "2026-08-01"
+
+PRICING: dict[str, ModelPrice] = {
+    "gpt-4o-mini":       ModelPrice(input=0.15, cached_input=0.075, output=0.60),
+    "claude-sonnet-4-5": ModelPrice(input=3.00, cached_input=0.30,  output=15.00),
+    "llama3.1:8b":       ModelPrice(input=0.0,  cached_input=0.0,   output=0.0),   # local
+}
+```
+
+Prices in `.env` would drift silently between environments and could not be unit-tested; in code they are reviewed, diffed, and pinned by `pricing_version` to the rows they produced, so a price change does not retroactively rewrite history. An unknown model produces `cost_usd = None` plus a warning log — token counts are still recorded, and the gap surfaces as `unpriced_calls` in the usage report instead of hiding behind a confidently wrong number. Local models are priced at zero explicitly, which is a different fact from "unknown" and is stored as one.
+
+**Persistence belongs to the caller.** `rag/` may not import `sqlalchemy` (§3.1), so it never writes the ledger — it only produces `LLMUsage` objects and hands them to whatever sink the caller supplied. Each entry point owns the write:
+
+| Caller | When it persists | Ledger linkage |
+|---|---|---|
+| `POST /notebooks/{id}/chat` | After the SSE stream closes — usage metadata only arrives on the provider's final chunk | `notebook_id` + `message_id` |
+| `POST /notebooks/{id}/summary` | On stream close | `notebook_id` |
+| Ingestion / graph worker | On job completion or failure, alongside the job status update | `notebook_id` + `job_id` |
+| `eval/`, `scripts/` | Never — neither may touch the database (§3.1). The eval harness aggregates usage into its run result file instead (`evaluation.md` §8.2) | — |
+
+Rows are batch-inserted once per request or job rather than one at a time, so a five-call query costs one round trip. Streaming is the subtle case: a client that disconnects mid-stream still produced a call the provider will bill, so the wrapper records it with whatever token counts were reported before the disconnect.
+
+**Deliberately out of scope for now.** Embeddings and reranking are not tracked. Both run locally by default (Ollama, bge) and cost nothing, so a ledger row per embedded chunk would be a large amount of writing to record zeros. When either moves to a hosted provider, each becomes one more `operation` value and a second wrapper of the same shape — the table does not change. Prompt and completion text are never written to the ledger or to the log line.
+
+### 8.4 Testing Strategy
 
 ```
 tests/
@@ -1315,6 +1466,8 @@ tests/
 │   │   ├── test_query_rewriter.py     # Mock LLM, verify prompt construction
 │   │   ├── test_verifier.py           # Mock embeddings, verify threshold logic
 │   │   ├── test_rrf_fusion.py         # Pure function: ranked lists → fused scores
+│   │   ├── test_llm_pricing.py        # Pure function: token counts → cost; unknown model → None
+│   │   ├── test_llm_client.py         # Fake sink: assert one LLMUsage per call, incl. on provider error
 │   │   ├── test_graph_extractor.py    # ◇ P8: mock LLM, assert evidence_chunk_ids always populated
 │   │   └── test_entity_resolver.py    # ◇ P8: mock embeddings, assert merge/no-merge at threshold
 │   └── api/
@@ -1337,7 +1490,7 @@ tests/
     # - test_neo4j: ◇ P8 — ephemeral database per test, dropped on teardown
 ```
 
-### 8.4 Security Considerations (Portfolio Scope)
+### 8.5 Security Considerations (Portfolio Scope)
 
 | Concern | Current Scope | Production Path |
 |---|---|---|
@@ -1350,6 +1503,7 @@ tests/
 | CORS | Permissive in dev | Lock to specific frontend origin in production |
 | Rate limiting | None | Add slowapi or Redis-based rate limiter at API level |
 | Secrets | `.env` file (gitignored) | Vault / cloud secrets manager |
+| Cost ledger contents | `llm_calls` stores counts and money only — never prompt or completion text (§8.3) | Unchanged; the rule is what makes the ledger safe to export to a billing dashboard |
 
 ---
 
@@ -1398,6 +1552,7 @@ User types question in React chat UI
   ├─ FastAPI route handler:
   │   ├─ Validate notebook exists
   │   ├─ Load chat history from PostgreSQL (if session_id provided)
+  │   ├─ Create ListUsageSink() — collects every LLM call made below
   │   ├─ Call RetrievalPipeline.retrieve():
   │   │   ├─ QueryRewriter.rewrite() → [hypothetical_doc] or [query1, query2, query3]
   │   │   ├─ HybridSearch.search() per query → candidate chunks (dense + sparse + RRF)
@@ -1409,7 +1564,8 @@ User types question in React chat UI
   │   │   ├─ Parse citations from structured output
   │   │   ├─ CitationVerifier.verify() → flag unverified claims
   │   │   └─ Yield SSE "citation" events + final "done" event
-  │   └─ Persist ChatMessage to PostgreSQL (after stream completes)
+  │   ├─ Persist ChatMessage to PostgreSQL (after stream completes)
+  │   └─ Batch-insert sink.records into llm_calls, linked to that message_id (§8.3)
   │
   └─ React: renders tokens as they arrive, renders citation chips after "citation" events
 ```
@@ -1513,6 +1669,8 @@ Key architectural decisions and their rationale, for interview reference.
 | D11 *(P8)* | Graph build as a separate job on a separate queue | Extra step inside the existing ingestion pipeline | Extraction is LLM-bound and roughly an order of magnitude slower than embedding. Inline, it would delay the moment a source becomes searchable and would let an extraction failure mark a perfectly good source as failed. Separate jobs also make graph rebuild on existing notebooks a normal operation rather than a re-upload. |
 | D12 *(P8)* | Graph retrieval returns `ScoredChunk`, not triples | Feed extracted triples directly into the prompt | Returning chunks means generation, citation, and verification are untouched, and every graph-derived claim is still grounded in verbatim text. Injecting triples would create a second, unverifiable evidence channel — precisely the hand-waving this project exists to avoid. |
 | D13 *(P8)* | Single Neo4j database scoped by `notebook_id` | Per-notebook database (mirroring D7's per-notebook Qdrant collections) | Multi-database is an Enterprise feature in Neo4j, and Community has no cheap per-notebook drop. An indexed `notebook_id` property is the idiomatic model; deletion is a scoped `DETACH DELETE`. Consciously inconsistent with D7 because the constraint differs. |
+| D14 | Cost captured in one `LLMClient` wrapper, persisted by the caller | Per-call-site accounting; a callback registry; an ambient `contextvars` collector | Routing every provider call through one wrapper makes coverage a property of the structure instead of per-site discipline, and keeping the DB write in the caller preserves the dependency rule (§3.1) — `rag/` produces `LLMUsage` objects and stays ignorant of PostgreSQL. `contextvars` would avoid threading a sink through constructors, but hides the dependency and leaks across concurrent asyncio tasks, which is exactly the class of bug a portfolio project should not be defending in an interview. |
+| D15 | Model prices live in code with a `PRICING_VERSION` stamp | Prices in `.env`; prices in a DB table; no cost math, tokens only | Prices in code are reviewable, diffable, and unit-testable, and the version stamp on every row keeps historical spend interpretable after a price change. Env vars drift silently between environments; a DB table adds a migration for data that changes a few times a year. Recording tokens without cost pushes the same arithmetic onto every consumer of the data. |
 
 ---
 
