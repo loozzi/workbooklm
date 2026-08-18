@@ -117,7 +117,10 @@ from config import AuthSettings, Settings
 
 
 def test_auth_defaults_to_firebase_and_enabled() -> None:
-    auth = Settings(_env_file=None).auth
+    """Safe by default: auth on, Firebase, no bootstrap admins. A project id is
+    supplied here because the defaults alone are deliberately not a bootable
+    configuration — see test_firebase_provider_requires_a_project_id."""
+    auth = Settings(_env_file=None, auth=AuthSettings(firebase_project_id="p")).auth
     assert auth.enabled is True
     assert auth.provider == "firebase"
     assert auth.bootstrap_admin_emails == []
@@ -260,7 +263,40 @@ And add the two validators to `Settings`:
 Run: `cd src && uv run pytest ../tests/unit/test_config_auth.py -v`
 Expected: PASS, 7 tests
 
-- [ ] **Step 6: Document the settings in `.env.example`**
+- [ ] **Step 6: Keep the existing suite bootable**
+
+The validator added in Step 4 means `get_settings()` now refuses a configuration
+that says "use Firebase" without naming a project. That is the intent — a
+verifier with nothing to verify against would 401 every request instead of
+failing at startup — but a developer's existing `src/.env` predates this group
+and carries no `WORKBOOKLM_AUTH__*` keys, so `get_settings()` raises and the
+existing integration tests and `make api` stop working.
+
+`src/.env` is gitignored (`src/.gitignore` line 153), so this is a local
+environment fix, not a commit. Append the same block Step 7 adds to
+`.env.example`:
+
+```bash
+cat >> src/.env <<'ENVEOF'
+
+# AUTH
+WORKBOOKLM_AUTH__ENABLED=false
+WORKBOOKLM_AUTH__PROVIDER=dev
+WORKBOOKLM_AUTH__FIREBASE_PROJECT_ID=
+WORKBOOKLM_AUTH__FIREBASE_CREDENTIALS_PATH=
+WORKBOOKLM_AUTH__BOOTSTRAP_ADMIN_EMAILS=
+WORKBOOKLM_AUTH__LAST_SEEN_THROTTLE_SECONDS=300
+WORKBOOKLM_AUTH__ADMIN_AUDIT_ENABLED=true
+ENVEOF
+```
+
+Verify: `cd src && uv run python -c "from config import get_settings; print(get_settings().auth)"`
+Expected: prints the settings, no exception.
+
+Then confirm nothing regressed: `cd src && uv run pytest ../tests/integration/test_health.py -v`
+Expected: PASS (or skip if a dependency is down) — never a ValidationError.
+
+- [ ] **Step 7: Document the settings in `.env.example`**
 
 Append to `src/.env.example`:
 
@@ -285,7 +321,7 @@ WORKBOOKLM_AUTH__ADMIN_AUDIT_ENABLED=true
 
 Note the defaults here are the *local development* ones (`ENABLED=false`), which differ from the code defaults (`ENABLED=true`, `PROVIDER=firebase`) on purpose: the code is safe by default, and the example file is what a developer with no Firebase project needs.
 
-- [ ] **Step 7: Lint and commit**
+- [ ] **Step 8: Lint and commit**
 
 ```bash
 make lint
