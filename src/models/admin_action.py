@@ -56,13 +56,29 @@ class AdminAction(Base):
     )
     # native_enum=False renders VARCHAR + CHECK rather than a Postgres ENUM type:
     # adding a value to an audit vocabulary should be an ordinary migration, not an
-    # ALTER TYPE that cannot run inside a transaction.
+    # ALTER TYPE that cannot run inside a transaction. create_constraint=True is what
+    # actually emits the CHECK — native_enum=False alone just picks VARCHAR storage
+    # and leaves the column willing to accept any string.
     action: Mapped[AdminActionType] = mapped_column(
-        Enum(AdminActionType, native_enum=False, length=64, values_callable=enum_values),
+        Enum(
+            AdminActionType,
+            name="admin_action_type",
+            native_enum=False,
+            length=64,
+            values_callable=enum_values,
+            create_constraint=True,
+        ),
         nullable=False,
     )
     target_type: Mapped[AdminActionTarget] = mapped_column(
-        Enum(AdminActionTarget, native_enum=False, length=32, values_callable=enum_values),
+        Enum(
+            AdminActionTarget,
+            name="admin_action_target",
+            native_enum=False,
+            length=32,
+            values_callable=enum_values,
+            create_constraint=True,
+        ),
         nullable=False,
     )
     # Deliberately not a foreign key — the most important row in an audit log is

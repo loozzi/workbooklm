@@ -11,6 +11,7 @@ SQLite cannot stand in for lives in tests/integration/ and skips when the stack 
 from collections.abc import AsyncIterator
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -35,6 +36,16 @@ async def engine() -> AsyncIterator[AsyncEngine]:
         poolclass=StaticPool,
         connect_args={"check_same_thread": False},
     )
+
+    # SQLite ignores foreign keys unless a connection turns them on for itself —
+    # without this, a referential-integrity mistake in a model would pass the unit
+    # suite and only surface later, against real Postgres.
+    @event.listens_for(engine.sync_engine, "connect")
+    def _enable_sqlite_foreign_keys(dbapi_connection: object, _connection_record: object) -> None:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     yield engine
