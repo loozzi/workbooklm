@@ -50,6 +50,7 @@ The quality attributes that actually shaped the structure, in priority order:
 | 4 | **Durability of user input** — an accepted upload is never lost to a crash | Original files are stored before processing; jobs are persisted with retry state |
 | 5 | **Swappability** — embedding model, LLM provider, and reranker must change without a rewrite | Every external model sits behind an interface; provider choice is configuration |
 | 6 | **Evolvability** — a major capability (knowledge graph) must be addable without restructuring | The retrieval pipeline accepts candidates from pluggable sources |
+| 7 | **Tenant isolation** — one user must not reach another's documents, conversations, or spend | Identity is delegated to Firebase; permission is decided locally; ownership is enforced at a single boundary that every other store already inherits from |
 
 Detail: `proposal.md` §10 (non-functional requirements) and §12 (risks).
 
@@ -63,6 +64,7 @@ graph TB
 
     SYS[WorkbookLM<br/>Notebook-scoped RAG system]
 
+    FB[Firebase Auth<br/>social sign-in · ID tokens]
     OL[Ollama<br/>local embeddings]
     LLM[LLM Provider<br/>OpenAI · Anthropic · Ollama]
     RR[Reranker<br/>Cohere · local bge]
@@ -71,15 +73,20 @@ graph TB
     USER -->|documents, URLs, questions| SYS
     SYS -->|cited answers, summaries,<br/>source status| USER
 
+    USER <-->|social sign-in / ID token| FB
+    SYS -->|fetch public keys<br/>cached, not per-request| FB
+
     SYS <-->|text to embed / vectors| OL
     SYS <-->|prompts / completions| LLM
     SYS <-->|query + chunks / scores| RR
     SYS <-->|search query / results| WS
 ```
 
-**Four external dependencies, all of them models or search.** There is no external auth provider, no payment system, no third-party data store. The system is deliberately self-contained: everything except inference can run on one machine via Docker Compose.
+**Five external dependencies: four models or search, plus one identity provider.** There is no payment system and no third-party data store. Everything except inference and sign-in runs on one machine via Docker Compose.
 
-Every external dependency is optional or substitutable. Ollama can be replaced by a hosted embedding API, the LLM provider is configuration, reranking can run locally, and web search only affects one optional feature.
+Note the direction of the auth arrows. The **user** talks to Firebase, not the system — the sign-in popup, the redirect and the token refresh all happen in the browser. WorkbookLM only ever receives an already-signed token and checks it against public keys it has cached. It has no login endpoint, stores no password, and holds no refresh token.
+
+Four of the five dependencies are optional or substitutable by configuration: Ollama can be replaced by a hosted embedding API, the LLM provider is a config value, reranking can run locally, and web search affects one optional feature. Firebase is the exception — it is genuinely required in production. That is bounded rather than eliminated: verification sits behind an interface, so replacing the provider is one implementation file, and a dev verifier means the test suite and offline development never touch it.
 
 Detail: `architecture.md` §2.
 
@@ -89,18 +96,21 @@ Detail: `architecture.md` §2.
 
 ```mermaid
 graph TB
-    FE[Frontend<br/>React · Vite · Tailwind]
+    FE[Frontend<br/>React · Vite · Tailwind<br/>+ Firebase SDK]
+    FB[Firebase Auth<br/>external]
 
     API[API Service<br/>FastAPI · uvicorn]
     WORKER[Worker Service<br/>ARQ process]
 
-    PG[(PostgreSQL<br/>application state)]
+    PG[(PostgreSQL<br/>application state<br/>+ users · roles · audit)]
     QDR[(Qdrant<br/>vectors + chunk text)]
     REDIS[(Redis<br/>job queue + cache)]
     OBJ[(Object Storage<br/>MinIO / S3<br/>original files)]
     NEO[(Neo4j — Phase 8<br/>knowledge graph)]
 
-    FE -->|REST + SSE| API
+    FE <-->|sign in / refresh| FB
+    FE -->|REST + SSE<br/>Bearer ID token| API
+    FB -.->|public keys, cached| API
 
     API -->|read / write| PG
     API -->|search| QDR
@@ -122,14 +132,16 @@ graph TB
 
 | Container | Owns | Explicitly Does Not |
 |---|---|---|
-| **Frontend** | Notebook workspace, chat, source panel, status polling | Any retrieval or business logic |
-| **API Service** | HTTP contracts, validation, auth boundary, orchestrating a query end to end | Long-running work — it accepts and delegates |
+| **Frontend** | Notebook workspace, chat, source panel, status polling; the entire sign-in flow via the Firebase SDK | Any retrieval or business logic; any permission decision — it renders what the API allows, it does not decide |
+| **API Service** | HTTP contracts, validation, orchestrating a query end to end; **the only place a permission decision is made** — token verification, role check, ownership check | Long-running work — it accepts and delegates; issuing or refreshing tokens, which is Firebase's job |
 | **Worker Service** | Ingestion jobs: parse, chunk, embed, index, retry | Serving requests; it has no HTTP surface |
-| **PostgreSQL** | Notebooks, sources, job lifecycle, chat history — everything with a status | Document content or vectors |
-| **Qdrant** | Chunk vectors, chunk text, provenance metadata; hybrid dense + sparse search | Application state or ownership |
+| **PostgreSQL** | Notebooks, sources, job lifecycle, chat history — everything with a status or an owner; **users, roles, and the admin audit trail** | Document content or vectors; credentials of any kind |
+| **Qdrant** | Chunk vectors, chunk text, provenance metadata; hybrid dense + sparse search | Application state or ownership — it is reached only after the API has already decided the caller owns the notebook |
 | **Redis** | Job queue, caching | Anything durable — it is reconstructible |
 | **Object Storage** | Original uploaded files, untouched | Derived artifacts |
 | **Neo4j** *(Phase 8)* | Extracted entities, relations, communities — all derived | Anything authoritative; it is rebuildable from the others |
+
+The same discipline applies to identity: Firebase is the source of truth for *who a caller is*, PostgreSQL for *what they may do*. Neither store answers the other's question, which is why a role change takes effect immediately while remaining unaffected by anything Firebase does.
 
 **The load-bearing property of this table:** exactly one container is the source of truth for each kind of data. Qdrant, Redis, and Neo4j can all be wiped and rebuilt from PostgreSQL plus object storage. That is what makes re-chunking with a new strategy, or adding a graph layer, an ordinary operation instead of a migration.
 
@@ -191,6 +203,8 @@ graph LR
 
 The development stack is the production stack with different endpoints. MinIO speaks the S3 API, so moving to S3 is a configuration change. The API is stateless and scales horizontally; workers scale independently on queue depth, which is the point of separating them.
 
+Auth does not change that. Token verification is local and reads only a cached key set, so it introduces no shared state and no sticky sessions — an API replica can answer any request without knowing what the others have seen. Development runs the dev verifier, so the local stack needs no Firebase project at all.
+
 Detail: `architecture.md` §7.1, `design.md` §10.
 
 ---
@@ -204,6 +218,9 @@ Detail: `architecture.md` §7.1, `design.md` §10.
 | Ingestion durability | No accepted upload is lost | Original persisted before processing; job state in PostgreSQL; automatic retry with backoff |
 | Answer trustworthiness | ≥ 0.90 citation faithfulness | Verification stage between generation and response |
 | Data isolation | No cross-notebook leakage | Per-notebook vector collections; row-level scoping in PostgreSQL |
+| Tenant isolation | No cross-user leakage of documents, chat, or spend | One ownership column (`notebooks.user_id`) checked by one dependency; every downstream store is already keyed by `notebook_id` and inherits it |
+| Auth overhead | < 5ms added p95 | Signature checked against in-process cached keys — no network call; one indexed unique lookup for role and active status |
+| Revocation | Immediate on the local switch | `users.is_active` is read on every request; Firebase-side disable lags by up to the token TTL, so the admin path sets both |
 | Idempotency | Re-upload creates no duplicates | Content hash on ingest; deterministic chunk IDs on index |
 | Graceful degradation | Optional components fail quietly | Reranking is skippable; graph retrieval falls back to vector-only |
 
@@ -221,9 +238,12 @@ The system is built in phases, and the architecture is judged by whether later p
 | 4 | API + frontend | Consumes the engine; adds no capability to it |
 | 5 | Evaluation framework | Validates decision 6.2 — if eval needs a running server, the boundary leaked |
 | 6–7 | Audio overview, deployment | Additive |
+| **7a** | **Authentication + roles (Firebase, user/admin)** | The check on driver 5. A whole external dependency and a new cross-cutting concern, absorbed by three FastAPI dependencies and one foreign key — because per-notebook isolation (decision 6.1's sibling) had already put every store behind a single boundary. `src/rag/` did not change |
 | **8** | **Knowledge graph (Neo4j)** | **The real test.** A whole new store, a new background job type, and a new retrieval source — added as one optional candidate producer feeding the existing pipeline, defaulting to off, with no change to generation or verification |
 
 Phase 8 is designed so that turning it off returns the system to its Phase 7 behavior exactly, because the graph holds nothing that does not already exist elsewhere.
+
+Phase 7a is the smaller but more telling test. Multi-tenancy is the change that usually forces a filter into every query in a codebase; here it needed one column, because the notebook boundary was already the unit of isolation everywhere. An architecture that had shared one vector collection across notebooks would be paying for that decision now.
 
 Detail: `proposal.md` §9 (motivation, kill criterion), `architecture.md` §10 (rollout).
 
@@ -237,6 +257,7 @@ Detail: `proposal.md` §9 (motivation, kill criterion), `architecture.md` §10 (
 | Why a knowledge graph, and when | `proposal.md` §9 |
 | How the code is layered and what the dependency rule is | `software-architecture.md` §2–3 |
 | How to add a document type, reranker, or retrieval mode | `software-architecture.md` §9 |
+| How sign-in, roles, and ownership work | `architecture.md` §5.6, `design.md` §3.11–3.12 |
 | Database schemas and the Qdrant/Neo4j models | `architecture.md` §4 |
 | API endpoints and payloads | `architecture.md` §6 |
 | Configuration and Docker Compose | `architecture.md` §7 |

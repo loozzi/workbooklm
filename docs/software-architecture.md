@@ -32,7 +32,7 @@ graph TB
     end
 
     subgraph Infrastructure
-        SVC["src/services/<br/>database · storage · queue"]
+        SVC["src/services/<br/>database · storage · queue · identity"]
         MOD["src/models/<br/>SQLAlchemy ORM"]
     end
 
@@ -60,7 +60,7 @@ graph TB
 |---|---|---|
 | `src/rag/` | pydantic, langchain, qdrant_client, ollama, neo4j driver, stdlib | fastapi, sqlalchemy, and anything under `src/api`, `src/workers`, `src/services`, `src/models` |
 | `src/models/` | sqlalchemy | `src/rag/`, `src/api/` |
-| `src/services/` | sqlalchemy, redis/arq, minio/boto3 | `src/rag/`, `src/api/` |
+| `src/services/` | sqlalchemy, redis/arq, minio/boto3, firebase-admin | `src/rag/`, `src/api/` |
 | `src/api/` | `src/rag/`, `src/models/`, `src/services/`, fastapi | `src/workers/` |
 | `src/workers/` | `src/rag/`, `src/models/`, `src/services/`, arq | `src/api/` |
 | `eval/`, `scripts/` | `src/rag/` only | everything else |
@@ -73,6 +73,8 @@ A second benefit falls out for free. Because `rag/` takes plain objects and retu
 
 **The line that decides where new data goes:** `rag/` may own *knowledge* stores — vectors, and in Phase 8 the graph — because their content is derived entirely from ingested documents. It may never own *application state* — notebooks, jobs, chat history, anything with a status or an owner. That belongs to PostgreSQL, behind `src/services/` and `src/models/`.
 
+Authentication was the clean test of that line. Users, roles and the audit trail are application state, so they land in `models/`. Token verification is infrastructure — it turns a string into claims and knows nothing about this application — so it lands in `services/identity.py`, the same shape as `services/storage.py`. The permission *decision* is neither: it is business logic about who may do what, so it lives at the entry point in `api/auth.py`. `rag/` gained no import, no parameter, and no awareness that users exist.
+
 Detail: `architecture.md` §3.1.
 
 ---
@@ -83,9 +85,9 @@ Detail: `architecture.md` §3.1.
 src/
 ├── config.py          Pydantic Settings — the only place env vars are read
 │
-├── models/            SQLAlchemy ORM: Notebook, Source, IngestionJob, Chat*
+├── models/            SQLAlchemy ORM: User, AdminAction, Notebook, Source, IngestionJob, Chat*
 ├── services/          Thin infra wrappers, no business logic
-│                        database.py · storage.py · queue.py
+│                        database.py · storage.py · queue.py · identity.py
 │
 ├── rag/               ◆ THE ENGINE
 │   ├── ingestion/       service.py orchestrates: load → chunk → embed → upsert
@@ -101,9 +103,11 @@ src/
 │
 ├── workers/           ARQ tasks — the only place rag/ meets infrastructure
 └── api/               Thin route handlers + dependencies.py (DI wiring)
+    └── auth.py          current_user · require_admin · owned_notebook — the whole
+                         enforcement surface; no handler checks a role by hand
 ```
 
-**Where the seams are:** `rag/schemas.py` is the contract between the engine and everyone else. `api/dependencies.py` is where concrete implementations get chosen and injected. `config.py` is the only module that reads the environment. If you find an env var read anywhere else, that is a bug.
+**Where the seams are:** `rag/schemas.py` is the contract between the engine and everyone else. `api/dependencies.py` is where concrete implementations get chosen and injected. `api/auth.py` is where every permission decision is made. `config.py` is the only module that reads the environment. If you find an env var read anywhere else, or a `user.role` comparison outside `api/auth.py`, that is a bug.
 
 Detail: `architecture.md` §3.
 
@@ -111,7 +115,7 @@ Detail: `architecture.md` §3.
 
 ## 4. Key Abstractions
 
-Six protocols carry the extensibility of the system. Each exists because something behind it was expected to change.
+Seven protocols carry the extensibility of the system. Each exists because something behind it was expected to change.
 
 | Protocol | Contract | Implementations | Why it's an interface |
 |---|---|---|---|
@@ -121,6 +125,7 @@ Six protocols carry the extensibility of the system. Each exists because somethi
 | `ObjectStorageProtocol` | `upload · download · delete · delete_prefix` | MinIO, S3, filesystem | Dev/prod parity without code changes |
 | `GraphStoreProtocol` *(P8)* | `upsert_* · neighborhood · communities` | Neo4j | Keeps the engine free of Cypher specifics; makes the graph mockable in tests |
 | `UsageSink` | `record(LLMUsage) -> None` | in-memory list (default), eval collector, null | Lets `rag/` report what every LLM call cost without knowing that a database exists |
+| `IdentityVerifier` | `verify(token) -> VerifiedIdentity` | Firebase, dev | Keeps the word "Firebase" inside one file, so swapping providers is one implementation. The dev variant is what lets the whole test suite and the CLI run with no network and no Firebase project |
 
 These are **structural** protocols (`typing.Protocol`), not abstract base classes. Implementations do not inherit from anything; they simply have the right shape. This keeps the concrete classes independent of the interface module and makes test doubles trivial — any object with the right methods works.
 
@@ -210,6 +215,18 @@ Detail: `architecture.md` §8.3, §4.1.
 
 ---
 
+### 7.5 Identity & Permission
+
+Identity is delegated, permission is not. Firebase runs the sign-in flow in the browser and issues a short-lived signed token; the API verifies that signature locally against cached public keys and then reads the role from its own `users` table. Firebase answers *who is calling*; PostgreSQL answers *what they may do*. Neither store answers the other's question, which is why a demotion takes effect on the next request instead of when a token happens to expire.
+
+Enforcement is three dependencies — `current_user`, `require_admin`, `owned_notebook` — and one foreign key, `notebooks.user_id`. That one column is enough because every other store is already scoped by `notebook_id`: the per-notebook Qdrant collection, the object-storage key prefix, every row in `sources`, `chat_sessions` and `llm_calls`, and every Phase 8 graph node. Establishing ownership of the notebook secures everything beneath it, so no query anywhere gained a user filter.
+
+This is the same shape as §7.1 and §7.4. The engine reports facts and the caller decides what they mean; here the caller also decides whether there was going to be a call at all.
+
+Detail: `architecture.md` §5.6, §8.5, D16–D20.
+
+---
+
 ## 8. Testability
 
 The dependency rule exists partly to make this table possible:
@@ -218,7 +235,9 @@ The dependency rule exists partly to make this table possible:
 |---|---|---|
 | Unit — `rag/` | Chunkers, RRF fusion, verifier thresholds, prompt construction | Nothing. Deterministic input → deterministic output |
 | Unit — `api/` | HTTP contracts | Mocked engine services via DI override |
+| Unit — `api/auth.py` | The 401/403/404 matrix, admin bypass and its audit row, JIT provisioning, last-active-admin lockout | `DevIdentityVerifier` — no network, no Firebase project |
 | Integration | Upload → queue → worker → Qdrant; query → cited answer | Docker services running |
+| Integration — isolation | Two users see none of each other's notebooks, sources, chat, or spend | Docker services running |
 
 Two properties make unit tests cheap: RRF fusion and chunking are **pure functions** over data, and every model call sits behind a protocol that a fake can satisfy. The expensive, nondeterministic parts — LLM output, embeddings — are exactly the parts behind interfaces.
 
@@ -238,10 +257,13 @@ How to add the things most likely to be added.
 | **An LLM provider** | Change `llm_provider` config | Write code |
 | **A retrieval mode** | Add a field to `RetrievalConfig`, add a node to the LangGraph pipeline | Branch inside route handlers |
 | **A new candidate source** (the Phase 8 graph) | Return `list[ScoredChunk]` and let RRF fusion merge it in | Inject facts into the prompt directly — that bypasses citation verification |
+| **An identity provider** (Auth0, Cognito) | Implement `IdentityVerifier`, add an `auth_provider` value, construct it in `dependencies.py` | Let the provider's vocabulary — claims, custom fields, SDK types — leak past that file |
+| **A role** (e.g. `reviewer`) | Extend the `UserRole` enum + migration, add a dependency next to `require_admin` | Compare `user.role` inside a route handler. The check belongs in `api/auth.py` or it will be missing from the next route |
+| **Sharing a notebook** | A `notebook_members` join table, consulted inside `owned_notebook` | Add a second ownership check anywhere else — the boundary is the point |
 
-The last row is the general rule: **anything that contributes evidence must contribute chunks.** That single constraint is what keeps grounding intact as the system grows, and it is why the graph layer required no changes to generation or verification.
+Two general rules are doing the work in that table. **Anything that contributes evidence must contribute chunks** — the constraint that keeps grounding intact as the system grows, and the reason the graph layer required no changes to generation or verification. And **anything that decides permission lives in `api/auth.py`** — the constraint that keeps authorization from becoming twenty near-identical checks, one of which is wrong.
 
-Detail: `architecture.md` §5.5, `design.md` §7.4.
+Detail: `architecture.md` §5.5, §5.6, `design.md` §7.4.
 
 ---
 
@@ -254,6 +276,10 @@ Rules that should fail a build, not a review comment:
 3. No raw SQL; no string-interpolated Cypher — parameterized queries only.
 4. Chunk point IDs must stay deterministic; changing the ID scheme is a breaking change to idempotency and to the Qdrant ↔ Neo4j join.
 5. `rag/` functions accept and return types from `rag/schemas.py` — no ORM objects cross the boundary in either direction.
+6. No comparison of `user.role` and no comparison of a `user_id` outside `src/api/auth.py` — greppable, and the thing that keeps constraint 7 checkable.
+7. Every route except `/health` and `/live` declares one of the three auth dependencies. A route with none is a hole, not a public endpoint, and a test enumerates the app's routes to prove it.
+
+Constraint 7 exists because the failure is silent: an unauthenticated route does not raise, log, or fail a test — it simply works for everyone. Enumerating routes is the only way that shows up before a user finds it.
 
 Constraint 5 is the one most likely to erode: passing a `Source` ORM object into the engine is convenient and quietly couples the engine to the database. The mapping belongs in the caller.
 
@@ -269,7 +295,8 @@ Constraint 5 is the one most likely to erode: passing a `Source` ORM object into
 | Protocol signatures and service internals | `architecture.md` §5 |
 | Endpoints, payloads, SSE event formats | `architecture.md` §6 |
 | Compose file and `Settings` fields | `architecture.md` §7 |
-| Decision rationale (D1–D13) | `architecture.md` §11 |
+| Decision rationale (D1–D20) | `architecture.md` §11 |
+| Auth, roles, and the ownership boundary | `architecture.md` §5.6 |
 | Class diagrams | `design.md` §7 |
 | Runtime sequences and state machines | `design.md` §4–5 |
 

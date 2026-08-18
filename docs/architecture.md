@@ -1,10 +1,12 @@
 # WorkbookLM — Architecture Detail Document
 
-> **Version:** 1.2
+> **Version:** 1.3
 > **Author:** Nguyen Quang Thao
 > **Date:** August 2026
 > **Parent Document:** WorkbookLM Project Proposal v1.1
 > **Status:** Living Document
+
+> **Changelog v1.3** — Added authentication and authorization: Firebase-delegated identity (§2, §5.6), the `users` and `admin_actions` tables plus `notebooks.user_id` and `llm_calls.user_id` (§4.1), auth dependencies and the `/me` + `/admin/*` routes (§6.1–6.3), the `auth_*` settings (§7.2), a rewritten security posture (§8.5), and decisions D16–D20. `src/rag/` is unchanged — the dependency rule absorbed the feature without modification.
 
 > **Changelog v1.2** — Added LLM cost accounting: the `llm_calls` ledger (§4.1), the `LLMClient` / `UsageSink` design and the pricing table (§8.3), the usage endpoint (§6.1–6.2), the `cost_tracking_enabled` setting (§7.2), and decisions D14–D15. Former §8.3–8.4 are renumbered §8.4–8.5. Scope is text-generating calls only; embeddings and reranking are explicitly deferred.
 
@@ -20,16 +22,16 @@ This document defines the internal architecture of WorkbookLM at the level neede
 
 ## 2. System Context
 
-WorkbookLM operates as a self-contained application with four external integration points:
+WorkbookLM operates as a self-contained application with five external integration points — four of them models or search, plus one identity provider:
 
 ```
-                  ┌───────────┐
-                  │  End User │
-                  │ (Browser) │
-                  └─────┬─────┘
-                        │ HTTPS
-                ┌───────▼────────┐
-                │   WorkbookLM   │
+                  ┌───────────┐   social sign-in   ┌──────────────┐
+                  │  End User │◄──────────────────►│   Firebase   │
+                  │ (Browser) │   ID token (RS256) │     Auth     │
+                  └─────┬─────┘                    └──────┬───────┘
+                        │ HTTPS + Bearer <ID token>       │ public keys
+                ┌───────▼────────┐                        │ (cached certs)
+                │   WorkbookLM   │◄───────────────────────┘
                 │   Application  │
                 └──┬────┬────┬───┘
                    │    │    │
@@ -42,9 +44,15 @@ WorkbookLM operates as a self-contained application with four external integrati
    Embeddings     Generation     Reranking
 ```
 
-There is no external auth provider in the portfolio scope. User identity is simplified (single-user or session-based). The system is designed so that an auth layer (OAuth2, JWT) can be added at the API boundary without touching `src/rag/`.
+**Identity is delegated; permission is not.** Firebase Authentication runs the social sign-in flow in the browser and issues a short-lived RS256 ID token. WorkbookLM verifies that token locally against Firebase's cached public keys — no network call on the request path — and then consults its own `users` table for the role. Firebase is the authority on *who the caller is*; PostgreSQL is the authority on *what they may do* (§5.6, D17).
 
-**Phase 8 note:** the planned knowledge-graph layer adds Neo4j as a fifth *internal* dependency (self-hosted, alongside PostgreSQL and Qdrant), not a fifth external integration point. It introduces no new external service. See Section 10.
+The consequence worth noting: the application has **no login endpoint**. No password is stored, no OAuth redirect is implemented, no refresh token is held, no session table exists. Sign-in, refresh and sign-out are entirely client-side SDK operations. The server's only job is to check a signature and read a role.
+
+Adding this touched nothing under `src/rag/`. The engine still receives plain Python objects from a caller that has already decided the caller is allowed to ask.
+
+Firebase is the one external dependency that is **not** substitutable by configuration. That is deliberate and bounded: verification sits behind an `IdentityVerifier` protocol (§5.6), so replacing the provider is one implementation file, and no other module knows the word "Firebase."
+
+**Phase 8 note:** the planned knowledge-graph layer adds Neo4j as an *internal* dependency (self-hosted, alongside PostgreSQL and Qdrant), not a sixth external integration point. It introduces no new external service. See Section 10.
 
 ---
 
@@ -63,7 +71,9 @@ workbooklm/
 │   ├── models/                     # SQLAlchemy ORM models (shared across layers)
 │   │   ├── __init__.py
 │   │   ├── base.py                 # DeclarativeBase, common mixins (TimestampMixin)
-│   │   ├── notebook.py             # Notebook
+│   │   ├── user.py                 # User, UserRole enum ('user' | 'admin')
+│   │   ├── admin_action.py         # AdminAction — the cross-user audit trail
+│   │   ├── notebook.py             # Notebook (owned: user_id FK)
 │   │   ├── source.py               # Source, SourceStatus enum
 │   │   ├── ingestion_job.py        # IngestionJob, JobStatus enum
 │   │   └── chat.py                 # ChatSession, ChatMessage
@@ -72,6 +82,7 @@ workbooklm/
 │   │   ├── __init__.py
 │   │   ├── database.py             # async engine, sessionmaker, get_db dependency
 │   │   ├── storage.py              # ObjectStorage protocol + MinIO/S3/FS implementations
+│   │   ├── identity.py             # IdentityVerifier protocol + Firebase/dev implementations
 │   │   └── queue.py                # ARQ job enqueue helpers
 │   │
 │   ├── rag/                        # ◆ Core engine — ZERO web-framework imports
@@ -137,9 +148,11 @@ workbooklm/
 │   └── api/
 │       ├── __init__.py
 │       ├── app.py                  # FastAPI app factory, lifespan, CORS, middleware
+│       ├── auth.py                  # current_user, require_admin, owned_notebook, audit helper
 │       ├── dependencies.py         # Dependency injection: get_db, get_rag_services, etc.
 │       └── routes/
 │           ├── __init__.py
+│           ├── admin.py            # /admin/* — users, notebooks, usage, audit log
 │           ├── notebooks.py        # CRUD: create, list, get, delete notebook
 │           ├── sources.py          # Upload, list, get status, delete, retry source
 │           ├── chat.py             # POST /chat (SSE streaming), GET /chat/history
@@ -195,6 +208,8 @@ scripts/    →  imports: src/rag/ directly (no API, no DB)
 
 The `rag/` boundary is strict. It takes plain Python objects (Pydantic models from `rag/schemas.py`) and returns plain Python objects. It never touches the database, never reads from object storage, never enqueues jobs. The caller (API route, worker, CLI script, eval harness) handles all infrastructure before calling into `rag/`.
 
+Identity lands on the application-state side of that line without argument. `services/identity.py` is a thin verifier — it turns a token into a set of claims and knows nothing about roles. The permission decision that follows is business logic and lives in `api/auth.py`, at the entry point, alongside the other things that translate the outside world into engine calls. `rag/` gained no import and no parameter.
+
 Neo4j sits on the same side of that line as Qdrant: it is a *knowledge store* owned by the RAG engine (chunks, entities, relations — all derived from ingested content), not *application state* like notebooks, jobs, or chat history, which stay in PostgreSQL and stay outside `rag/`. This is the rule that decides where any future data lands.
 
 ---
@@ -203,15 +218,57 @@ Neo4j sits on the same side of that line as Qdrant: it is a *knowledge store* ow
 
 ### 4.1 PostgreSQL Schema
 
+#### users
+
+Identity mirrored from Firebase, plus the one column Firebase does not own: `role`. See §5.6 for why permission lives here and not in a token claim.
+
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| id | UUID | PK, default uuid4 | Internal identity. Every FK points here, never at the Firebase UID — the provider is replaceable, our primary keys are not |
+| firebase_uid | VARCHAR(128) | UNIQUE, NOT NULL | The token's `sub` claim. Stable across provider linking |
+| email | VARCHAR(320) | UNIQUE, NOT NULL | From the verified token. Firebase is configured one-account-per-email |
+| display_name | VARCHAR(255) | NULLABLE | Provider-supplied; refreshed on each sign-in |
+| photo_url | VARCHAR(1000) | NULLABLE | Provider-supplied avatar |
+| auth_providers | JSONB | NOT NULL, default `[]` | `["google.com"]`, `["github.com","google.com"]`. Observability only — never read for authorization |
+| role | ENUM('user','admin') | NOT NULL, default 'user' | The authority on permission (D17) |
+| is_active | BOOLEAN | NOT NULL, default true | Local kill switch, checked on every request. Immediate, unlike Firebase-side disable |
+| last_seen_at | TIMESTAMP(tz) | NULLABLE | Throttled write (§5.6) — an SSE chat must not become a write per request |
+| created_at | TIMESTAMP(tz) | NOT NULL, default now() | |
+| updated_at | TIMESTAMP(tz) | NOT NULL, auto-update | |
+
+**Indexes:** unique on `firebase_uid` (the per-request lookup), unique on `email` (bootstrap and admin search).
+
+No password hash, no salt, no reset token, no session table. That absence is the entire argument for delegating identity (D16).
+
+#### admin_actions
+
+The audit trail that pays for admin's reach (D19). One row per action an admin takes against a resource they do **not** own. Actions on their own notebooks write nothing — a log that records ordinary work stops being read, and a log nobody reads is not a control.
+
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| id | UUID | PK, default uuid4 | |
+| admin_user_id | UUID | FK → users.id, NOT NULL, ON DELETE RESTRICT | The trail outlives the convenience of deleting an account |
+| action | VARCHAR(64) | NOT NULL | `read_notebook` \| `delete_notebook` \| `read_source` \| `read_chat_session` \| `change_role` \| `deactivate_user` \| `reactivate_user` |
+| target_type | VARCHAR(32) | NOT NULL | `user` \| `notebook` \| `source` \| `chat_session` |
+| target_id | UUID | NOT NULL | **Deliberately not a foreign key** — the most important row in an audit log is often the one describing something that no longer exists |
+| target_owner_id | UUID | FK → users.id, NULLABLE, ON DELETE SET NULL | Whose data was reached |
+| detail_json | JSONB | NULLABLE | e.g. `{"from":"user","to":"admin"}` on a role change |
+| created_at | TIMESTAMP(tz) | NOT NULL, default now() | |
+
+**Indexes:** `(admin_user_id, created_at DESC)`, `(target_type, target_id, created_at DESC)` — "what did this admin do" and "who touched this notebook".
+
 #### notebooks
 
 | Column | Type | Constraints | Notes |
 |---|---|---|---|
 | id | UUID | PK, default uuid4 | |
+| user_id | UUID | FK → users.id, NOT NULL, ON DELETE CASCADE | **The only ownership column in the system** (D18). Everything else is scoped by `notebook_id` and inherits from here |
 | name | VARCHAR(255) | NOT NULL | User-facing notebook title |
 | description | TEXT | NULLABLE | Optional description |
 | created_at | TIMESTAMP(tz) | NOT NULL, default now() | |
 | updated_at | TIMESTAMP(tz) | NOT NULL, auto-update | |
+
+**Index:** `(user_id, updated_at DESC)` — the "my notebooks" query, which is now every notebook list.
 
 #### sources
 
@@ -280,6 +337,7 @@ The cost ledger. One row per attempted call to a text-generating model, written 
 | Column | Type | Constraints | Notes |
 |---|---|---|---|
 | id | UUID | PK, default uuid4 | |
+| user_id | UUID | FK → users.id, NULLABLE, ON DELETE SET NULL | Who the spend is attributable to. Null for CLI and eval calls. SET NULL for the same reason as `notebook_id` — spend history outlives the account |
 | notebook_id | UUID | FK → notebooks.id, NULLABLE, ON DELETE SET NULL | Null for calls made outside a notebook (CLI, eval). Set null rather than cascade — spend history outlives the notebook it was spent on |
 | message_id | UUID | FK → chat_messages.id, NULLABLE, ON DELETE SET NULL | Set on the Q&A read path |
 | job_id | UUID | FK → ingestion_jobs.id, NULLABLE, ON DELETE SET NULL | Set for calls made inside a worker job |
@@ -297,7 +355,9 @@ The cost ledger. One row per attempted call to a text-generating model, written 
 | attempt | SMALLINT | NOT NULL, default 1 | One row per attempt; a retried call produces several |
 | created_at | TIMESTAMP(tz) | NOT NULL, default now() | |
 
-**Indexes:** `(notebook_id, created_at DESC)`, `(operation, created_at DESC)`, `(model, created_at DESC)` — the three axes every cost question is asked along: which notebook, which step of the pipeline, which model.
+**Indexes:** `(notebook_id, created_at DESC)`, `(operation, created_at DESC)`, `(model, created_at DESC)`, `(user_id, created_at DESC)` — the four axes every cost question is asked along: which notebook, which step of the pipeline, which model, and now which user. The last one is what `GET /admin/usage` reads.
+
+The worker fills `user_id` by resolving `notebooks.user_id` from the notebook it is already loading. Jobs stay userless and no job payload changed.
 
 No prompt or completion text is stored. This is an accounting ledger, not a transcript; message content already lives in `chat_messages` where it is meant to be read.
 
@@ -902,37 +962,124 @@ async def process_graph_job(ctx: dict, source_id: str, notebook_id: str) -> None
 
 ---
 
+### 5.6 Identity & Authorization (`src/services/identity.py`, `src/api/auth.py`)
+
+Two files, split along the dependency rule: one turns a token into claims, the other turns claims into a decision.
+
+**`IdentityVerifier` protocol** — the same structural-protocol pattern as `ObjectStorageProtocol` and `RerankerProtocol`.
+
+```python
+class VerifiedIdentity(BaseModel):
+    provider_uid: str          # Firebase `sub`
+    email: str
+    display_name: str | None
+    photo_url: str | None
+    providers: list[str]       # ["google.com"], ["github.com", "google.com"]
+
+class IdentityVerifier(Protocol):
+    async def verify(self, token: str) -> VerifiedIdentity: ...
+```
+
+| Implementation | Selected by | Behavior |
+|---|---|---|
+| `FirebaseIdentityVerifier` | `auth_provider="firebase"` | Validates the RS256 signature against Firebase's public certificates, then `iss == https://securetoken.google.com/{project_id}`, `aud == {project_id}`, `exp`, `iat`, and a non-empty `sub` |
+| `DevIdentityVerifier` | `auth_provider="dev"` | Accepts `dev:<email>` and synthesizes an identity. Refuses to construct when the environment is production |
+
+The dev implementation is not a convenience — it is what keeps the test suite and the CLI scripts free of a network dependency. Unit tests, integration tests and offline development need no Firebase project.
+
+**Verification makes no network call.** Firebase's public certificates are cached in-process and refreshed per their `Cache-Control` max-age. `check_revoked` is deliberately left off: it costs an Identity Toolkit round trip per request to buy a revocation guarantee that `users.is_active` already provides locally, immediately, and for free.
+
+#### Just-in-time provisioning
+
+There is no registration endpoint. The first valid token bearing an unknown `firebase_uid` inserts a `users` row inside the request:
+
+```python
+role = UserRole.ADMIN if identity.email in settings.bootstrap_admin_emails else UserRole.USER
+```
+
+That is how the first administrator exists without a seed script or a manual `UPDATE`. The insert is `ON CONFLICT (firebase_uid) DO UPDATE`, so two concurrent first requests produce one user rather than an integrity error.
+
+#### The three dependencies
+
+The entire enforcement surface is three FastAPI dependencies. No route handler writes an ownership check by hand.
+
+| Dependency | Does | Raises |
+|---|---|---|
+| `current_user` | Verify token → load or provision the user → reject if inactive → cache on `request.state.user` | 401 missing / invalid / expired, 403 disabled |
+| `require_admin` | `current_user` + role check | 403 |
+| `owned_notebook(id)` | `current_user` + load notebook + owner check. Admin bypasses the check and writes an `admin_actions` row | 404 |
+
+`last_seen_at` is written at most once per `auth_last_seen_throttle_seconds` per user, so a long chat does not turn every SSE request into a database write.
+
+#### Error contract
+
+| Condition | Status | `error.code` | What the client should do |
+|---|---|---|---|
+| No or malformed `Authorization` header | 401 | `AUTH_MISSING_TOKEN` | Redirect to sign-in |
+| Bad signature, wrong `aud`, wrong `iss` | 401 | `AUTH_INVALID_TOKEN` | Sign out |
+| `exp` in the past | 401 | `AUTH_TOKEN_EXPIRED` | Refresh via the SDK and **retry once** |
+| `is_active = false` | 403 | `AUTH_ACCOUNT_DISABLED` | Terminal message; do not retry |
+| Non-admin on `/admin/*` | 403 | `AUTH_FORBIDDEN` | |
+| Notebook not owned, caller not admin | 404 | `NOTEBOOK_NOT_FOUND` | Indistinguishable from a nonexistent ID |
+
+Expiry is a separate code from invalidity on purpose. They are both 401, but one means *refresh and continue* and the other means *you are signed out*; collapsing them produces an application that logs users out every hour.
+
+#### Why one ownership check is enough
+
+`notebooks.user_id` is the only ownership column in the schema, and that is sufficient because every other store is already keyed by `notebook_id`:
+
+| Store | Scoping that already existed | Established by |
+|---|---|---|
+| PostgreSQL | `sources`, `ingestion_jobs`, `chat_sessions`, `llm_calls` all carry `notebook_id` | §4.1 |
+| Qdrant | One collection per notebook, `notebook_{id}` | D7 |
+| Object storage | Key prefix `{notebook_id}/{source_id}/…` | §4.3 |
+| Neo4j *(Phase 8)* | Every node carries `notebook_id`; every query is scoped by it | D13 |
+
+Proving that the caller owns a notebook therefore secures the entire subtree beneath it. This is worth naming because it was not planned: per-notebook isolation was chosen for deletion simplicity and blast-radius control, and it turned out to be exactly the shape multi-tenancy needed. A design that had used one shared Qdrant collection with payload filters would be adding a user filter to every search call right now.
+
+---
+
 ## 6. API Design
 
 ### 6.1 Route Summary
 
-All routes are prefixed with `/api/v1`.
+All routes are prefixed with `/api/v1`. Every route requires `Authorization: Bearer <firebase_id_token>` except `/health` and `/live` — a liveness probe that needs a token is not a liveness probe.
 
-| Method | Path | Description | Response |
-|---|---|---|---|
-| POST | `/notebooks` | Create a notebook | 201 + Notebook |
-| GET | `/notebooks` | List all notebooks | 200 + Notebook[] |
-| GET | `/notebooks/{id}` | Get notebook detail (with source summary) | 200 + NotebookDetail |
-| DELETE | `/notebooks/{id}` | Delete notebook + all sources + Qdrant collection | 204 |
-| POST | `/notebooks/{id}/sources` | Upload a document or submit a URL | 202 + Source (status: pending) |
-| GET | `/notebooks/{id}/sources` | List sources with status | 200 + Source[] |
-| GET | `/sources/{id}` | Get source detail + status | 200 + SourceDetail |
-| DELETE | `/sources/{id}` | Delete source + chunks from Qdrant | 204 |
-| POST | `/sources/{id}/retry` | Retry a failed ingestion | 202 + Source (status: pending) |
-| POST | `/notebooks/{id}/chat` | Send a question (SSE stream) | 200 + SSE stream |
-| GET | `/notebooks/{id}/chat/sessions` | List chat sessions | 200 + ChatSession[] |
-| GET | `/chat/sessions/{id}/messages` | Get messages in a session | 200 + ChatMessage[] |
-| POST | `/notebooks/{id}/summary` | Generate notebook summary (SSE stream) | 200 + SSE stream |
-| POST | `/notebooks/{id}/deep-search` | Search the web for sources | 200 + SearchResult[] |
-| POST | `/notebooks/{id}/deep-search/ingest` | Ingest selected search results | 202 + Source[] |
-| GET | `/notebooks/{id}/usage` | LLM token and cost totals for the notebook | 200 + UsageReport |
-| GET | `/health` | Per-dependency health (Postgres, Qdrant, object storage) | 200 all up, 503 any down |
-| GET | `/live` | Liveness check — touches no dependency | 200 |
-| POST | `/notebooks/{id}/graph/build` *(Phase 8)* | Enable graph + enqueue build for all completed sources | 202 + GraphBuildStatus |
-| GET | `/notebooks/{id}/graph/status` *(Phase 8)* | Per-source graph build progress | 200 + GraphBuildStatus |
-| GET | `/notebooks/{id}/graph` *(Phase 8)* | Fetch subgraph for visualization (optionally filtered by entity or type) | 200 + Subgraph |
-| GET | `/notebooks/{id}/graph/entities/{entity_id}` *(Phase 8)* | Entity detail: neighbors + all evidence chunks | 200 + EntityDetail |
-| DELETE | `/notebooks/{id}/graph` *(Phase 8)* | Drop the notebook's graph (vector search unaffected) | 204 |
+**There is no `/auth/login`, `/auth/callback`, `/auth/refresh` or `/auth/logout`.** Sign-in, token refresh and sign-out are client-side Firebase SDK operations. Their absence from this table is the fastest way to explain the design.
+
+| Method | Path | Role | Description | Response |
+|---|---|---|---|---|
+| GET | `/me` | any | Current profile, role, notebook count | 200 + CurrentUser |
+| POST | `/notebooks` | any | Create a notebook (owned by the caller) | 201 + Notebook |
+| GET | `/notebooks` | any | List **the caller's** notebooks | 200 + Notebook[] |
+| GET | `/notebooks/{id}` | owner | Get notebook detail (with source summary) | 200 + NotebookDetail |
+| DELETE | `/notebooks/{id}` | owner | Delete notebook + all sources + Qdrant collection | 204 |
+| POST | `/notebooks/{id}/sources` | owner | Upload a document or submit a URL | 202 + Source (status: pending) |
+| GET | `/notebooks/{id}/sources` | owner | List sources with status | 200 + Source[] |
+| GET | `/sources/{id}` | owner | Get source detail + status | 200 + SourceDetail |
+| DELETE | `/sources/{id}` | owner | Delete source + chunks from Qdrant | 204 |
+| POST | `/sources/{id}/retry` | owner | Retry a failed ingestion | 202 + Source (status: pending) |
+| POST | `/notebooks/{id}/chat` | owner | Send a question (SSE stream) | 200 + SSE stream |
+| GET | `/notebooks/{id}/chat/sessions` | owner | List chat sessions | 200 + ChatSession[] |
+| GET | `/chat/sessions/{id}/messages` | owner | Get messages in a session | 200 + ChatMessage[] |
+| POST | `/notebooks/{id}/summary` | owner | Generate notebook summary (SSE stream) | 200 + SSE stream |
+| POST | `/notebooks/{id}/deep-search` | owner | Search the web for sources | 200 + SearchResult[] |
+| POST | `/notebooks/{id}/deep-search/ingest` | owner | Ingest selected search results | 202 + Source[] |
+| GET | `/notebooks/{id}/usage` | owner | LLM token and cost totals for the notebook | 200 + UsageReport |
+| GET | `/admin/users` | admin | List users with notebook and spend totals | 200 + AdminUser[] |
+| PATCH | `/admin/users/{id}` | admin | Set `role` and/or `is_active` | 200 + AdminUser |
+| GET | `/admin/notebooks` | admin | All notebooks, with owner | 200 + AdminNotebook[] |
+| GET | `/admin/usage` | admin | System-wide cost, grouped by user, model, or operation | 200 + AdminUsageReport |
+| GET | `/admin/audit` | admin | The `admin_actions` log, filterable by admin and target | 200 + AdminAction[] |
+| GET | `/health` | **none** | Per-dependency health (Postgres, Qdrant, object storage) | 200 all up, 503 any down |
+| GET | `/live` | **none** | Liveness check — touches no dependency | 200 |
+| POST | `/notebooks/{id}/graph/build` *(Phase 8)* | owner | Enable graph + enqueue build for all completed sources | 202 + GraphBuildStatus |
+| GET | `/notebooks/{id}/graph/status` *(Phase 8)* | owner | Per-source graph build progress | 200 + GraphBuildStatus |
+| GET | `/notebooks/{id}/graph` *(Phase 8)* | owner | Fetch subgraph for visualization (optionally filtered by entity or type) | 200 + Subgraph |
+| GET | `/notebooks/{id}/graph/entities/{entity_id}` *(Phase 8)* | owner | Entity detail: neighbors + all evidence chunks | 200 + EntityDetail |
+| DELETE | `/notebooks/{id}/graph` *(Phase 8)* | owner | Drop the notebook's graph (vector search unaffected) | 204 |
+
+**`owner` means owner-or-admin.** An admin reaching a notebook they do not own is served the real resource and writes an `admin_actions` row (§5.6, D19). A non-admin gets `404`, not `403` — a `403` would confirm the notebook exists (D20).
 
 ### 6.2 Key Request/Response Contracts
 
@@ -1072,6 +1219,96 @@ Aggregates the `llm_calls` ledger (§4.1) for one notebook. Query params: `since
 
 `cost_usd` is serialized as a string, not a number — JSON floats cannot represent decimal currency exactly, and the column is `NUMERIC` for the same reason. `unpriced_calls` counts rows whose model was missing from the price table; when it is non-zero, `total_cost_usd` is a lower bound and the response is honest about that rather than quietly under-reporting.
 
+#### GET /me
+
+The only identity endpoint. It does not sign anyone in — by the time the handler runs, the caller is already authenticated. It exists so the frontend can render the right chrome without decoding the token itself.
+
+**Response (200):**
+
+```json
+{
+  "id": "uuid",
+  "email": "thao@example.com",
+  "display_name": "Nguyen Quang Thao",
+  "photo_url": "https://lh3.googleusercontent.com/...",
+  "role": "admin",
+  "auth_providers": ["google.com", "github.com"],
+  "notebook_count": 7,
+  "created_at": "2026-08-18T09:14:02Z"
+}
+```
+
+`role` is read from `users`, not from the token (D17). A demotion is visible on the caller's next request, without waiting for the token to expire.
+
+#### PATCH /admin/users/{id}
+
+The only route that changes a permission. Both fields are optional; sending neither is a `422`.
+
+**Request:**
+
+```json
+{"role": "admin", "is_active": true}
+```
+
+**Response (200):** the updated `AdminUser`.
+
+Two rules the handler enforces, both about the same failure mode — an administrator locking the system out of itself:
+
+| Rule | Status on violation |
+|---|---|
+| An admin cannot change their own `role` or `is_active` | 409 `ADMIN_SELF_MODIFICATION` |
+| The last active admin cannot be demoted or deactivated | 409 `ADMIN_LAST_ACTIVE` |
+
+The change writes an `admin_actions` row with `action: "change_role"` and `detail_json: {"from": "user", "to": "admin"}` before returning. Setting `is_active: false` takes effect on the target's very next request — this is the revocation path that does not wait on token expiry (§5.6).
+
+#### GET /admin/usage
+
+The same aggregation as `GET /notebooks/{id}/usage`, unscoped and with a `group_by` of `user`, `model`, or `operation`. Same serialization rules: `cost_usd` as a string, `unpriced_calls` reported rather than hidden.
+
+**Response (200), `group_by=user`:**
+
+```json
+{
+  "window": {"since": "2026-08-01T00:00:00Z", "until": "2026-09-01T00:00:00Z"},
+  "group_by": "user",
+  "total_calls": 4182,
+  "total_cost_usd": "14.882100",
+  "unpriced_calls": 12,
+  "groups": [
+    {"key": "uuid", "email": "thao@example.com", "calls": 3011, "cost_usd": "11.204400"},
+    {"key": null,   "email": null,               "calls":  388, "cost_usd": "1.093200"}
+  ]
+}
+```
+
+The `null` group is real and is not a bug: `llm_calls.user_id` is `ON DELETE SET NULL`, so spend by deleted accounts survives them, and eval and CLI calls never had a user. Folding that into another row would misreport what each remaining user cost.
+
+#### GET /admin/audit
+
+Reads `admin_actions` (§4.1). Query params: `admin_user_id`, `target_type`, `target_id`, `since`, `until`, `limit` (default 50, max 500). Ordered newest first.
+
+**Response (200):**
+
+```json
+{
+  "total": 3,
+  "actions": [
+    {
+      "id": "uuid",
+      "admin": {"id": "uuid", "email": "thao@example.com"},
+      "action": "read_chat_session",
+      "target_type": "chat_session",
+      "target_id": "uuid",
+      "target_owner": {"id": "uuid", "email": "user@example.com"},
+      "detail": null,
+      "created_at": "2026-08-18T11:02:41Z"
+    }
+  ]
+}
+```
+
+`target_owner` is `null` when that account has since been deleted, and the row remains. This endpoint is read-only by design: there is no route that deletes an audit row, and `admin_user_id` is `ON DELETE RESTRICT`, so the trail cannot be erased through the API or by deleting the account that made it.
+
 #### GET /notebooks/{id}/graph *(Phase 8)*
 
 Returns a visualization-ready subgraph. Node and edge shapes are deliberately flat so the frontend can hand them straight to a force-directed renderer.
@@ -1132,14 +1369,16 @@ Every route handler follows the same thin pattern — no business logic in the h
 ```python
 @router.post("/{notebook_id}/chat")
 async def chat(
-    notebook_id: UUID,
     request: ChatRequest,
+    notebook: Notebook = Depends(owned_notebook),      # authn + authz + existence
+    user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
     retrieval_pipeline: RetrievalPipeline = Depends(get_retrieval_pipeline),
     generation_service: GenerationService = Depends(get_generation_service),
 ) -> EventSourceResponse:
-    # 1. Validate notebook exists (DB lookup)
-    notebook = await get_or_404(db, Notebook, notebook_id)
+    # 1. Nothing to validate — owned_notebook already verified the token,
+    #    loaded the notebook, checked ownership, and audited any admin bypass.
+    #    It raised 401 / 403 / 404 before this line ran.
 
     # 2. Load chat history if session_id provided
     history = await load_chat_history(db, request.session_id) if request.session_id else []
@@ -1161,11 +1400,16 @@ async def chat(
         ):
             yield event.to_sse()
 
-        # 5. Persist chat message after generation completes
+        # 5. Persist chat message and the cost ledger row after generation
         await save_chat_message(db, ...)
+        await record_llm_calls(db, user_id=user.id, notebook_id=notebook.id, ...)
 
     return EventSourceResponse(event_generator())
 ```
+
+**What changed when auth landed:** the `get_or_404` line became a dependency, and `user.id` became available for the ledger. Nothing else. That is the whole point of putting the check in `owned_notebook` rather than in each handler — an authorization rule expressed once cannot be forgotten in the twentieth route, and the handler stays a description of what the endpoint *does* rather than who is allowed to call it.
+
+The rule that keeps it that way: **a route handler never reads `user.role` and never compares a `user_id`.** If a handler needs a permission decision the three dependencies cannot express, the dependency is what should grow.
 
 ---
 
@@ -1254,6 +1498,15 @@ Note that `api` and `worker` gain `neo4j` in `depends_on` when Phase 8 lands, bu
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_prefix="WLM_")
 
+    # Auth (§5.6)
+    auth_enabled: bool = True
+    auth_provider: Literal["firebase", "dev"] = "firebase"
+    firebase_project_id: str | None = None
+    firebase_credentials_path: str | None = None   # service account JSON
+    bootstrap_admin_emails: list[str] = []         # JIT-provisioned with role='admin'
+    auth_last_seen_throttle_seconds: int = 300     # Cap last_seen_at writes per user
+    admin_audit_enabled: bool = True               # Local dev only reason to turn off
+
     # Database
     database_url: str = "postgresql+asyncpg://workbooklm:localdev@localhost:5432/workbooklm"
 
@@ -1316,6 +1569,11 @@ class Settings(BaseSettings):
 ```
 
 All configuration flows through this single `Settings` class. No magic strings scattered across modules. Environment variables use the `WLM_` prefix to avoid collisions.
+
+Two auth settings are refused at startup rather than trusted:
+
+- `auth_enabled = False` runs every request as a synthetic local user. It exists so `docker compose up` yields a working system with no Firebase project, and the app **fails to start** if it is set while the environment is production.
+- `auth_provider = "dev"` is refused the same way, for the same reason. A verifier that accepts `dev:someone@example.com` as proof of identity is a development tool, and the only safe place to enforce that is the process that reads the config.
 
 ---
 
@@ -1470,13 +1728,18 @@ tests/
 │   │   ├── test_llm_client.py         # Fake sink: assert one LLMUsage per call, incl. on provider error
 │   │   ├── test_graph_extractor.py    # ◇ P8: mock LLM, assert evidence_chunk_ids always populated
 │   │   └── test_entity_resolver.py    # ◇ P8: mock embeddings, assert merge/no-merge at threshold
-│   └── api/
-│       └── test_routes.py             # Mock rag/ services, verify HTTP contracts
+│   ├── api/
+│   │   ├── test_routes.py             # Mock rag/ services, verify HTTP contracts
+│   │   ├── test_auth_verifier.py      # Locally generated keypairs: expired, wrong aud/iss, bad signature
+│   │   ├── test_auth_dependencies.py  # The 401/403/404 matrix, admin bypass, JIT provisioning,
+│   │   │                              #   bootstrap-admin promotion, last-active-admin lockout
+│   │   └── test_admin_audit.py        # Row written on cross-user access, NOT written on own-resource access
 │
 ├── integration/                       # Requires Docker services running
 │   ├── test_ingestion_e2e.py          # Upload → queue → worker → chunks in Qdrant
 │   ├── test_retrieval_e2e.py          # Seed Qdrant → query → verify ranked results
 │   ├── test_deep_search_e2e.py        # Web search → select → ingest → verify
+│   ├── test_tenant_isolation_e2e.py   # Two users: notebooks, sources, chat, usage — none visible across
 │   ├── test_graph_build_e2e.py        # ◇ P8: completed source → graph job → nodes+edges in Neo4j
 │   └── test_graph_retrieval_e2e.py    # ◇ P8: seeded graph → multi-hop query → expected evidence chunks
 │
@@ -1490,19 +1753,24 @@ tests/
     # - test_neo4j: ◇ P8 — ephemeral database per test, dropped on teardown
 ```
 
-### 8.5 Security Considerations (Portfolio Scope)
+### 8.5 Security Considerations
 
 | Concern | Current Scope | Production Path |
 |---|---|---|
-| Authentication | None (single-user) | Add OAuth2/JWT middleware at API boundary; no rag/ changes needed |
-| Authorization | Notebook isolation via ID | Add user_id FK to notebooks table, enforce ownership in route handlers |
+| Authentication | Firebase-issued RS256 ID token, verified locally against cached public keys on every request (§5.6). No password, no session, no login endpoint in this codebase | Unchanged. The verifier is an interface, so swapping identity providers is one implementation file |
+| Authorization | `users.role` in PostgreSQL, enforced by three dependencies; ownership via `notebooks.user_id` at a single choke point (D18) | Add per-notebook sharing (a `notebook_members` join table) if collaboration lands; the choke point is where it would go |
+| Admin reach | Admin passes every ownership check and can read any content (D19) | Unchanged, but pair it with alerting on `admin_actions` volume and a periodic review of `bootstrap_admin_emails` |
+| Audit trail | Every cross-user admin action writes an `admin_actions` row; `ON DELETE RESTRICT` on the acting admin; no delete route exists | Ship the log off-box (append-only store or SIEM) so a database compromise cannot rewrite it |
+| Resource enumeration | Unreachable resources return `404`, never `403` (D20) | Unchanged |
+| Token revocation | `users.is_active` checked per request — immediate. Firebase-side disable lags by up to the token TTL (≤1h) | Set both; optionally enable `check_revoked` at the cost of a round trip per request |
+| Privilege lockout | Admins cannot demote themselves; the last active admin cannot be demoted (§6.2) | Unchanged |
 | File upload validation | Type check + size limit (50MB) | Add virus scanning (ClamAV), stricter MIME validation |
 | SQL injection | Prevented by SQLAlchemy ORM | No raw SQL queries anywhere |
 | Cypher injection *(Phase 8)* | All Cypher uses parameterized queries (`$notebook_id`, `$entities`); no string interpolation of user input, including entity names | Same rule; additionally never expose a raw-Cypher endpoint to clients |
-| Graph data isolation *(Phase 8)* | Every node carries `notebook_id`; every query is scoped by it | Add `user_id` scoping alongside `notebook_id` when auth lands |
+| Graph data isolation *(Phase 8)* | Every node carries `notebook_id`; every query is scoped by it, and the notebook is ownership-checked before the query runs (D18) | Unchanged — `user_id` scoping in Cypher would duplicate a check already made upstream |
 | CORS | Permissive in dev | Lock to specific frontend origin in production |
-| Rate limiting | None | Add slowapi or Redis-based rate limiter at API level |
-| Secrets | `.env` file (gitignored) | Vault / cloud secrets manager |
+| Rate limiting | None | Add slowapi or a Redis-based limiter, keyed on `user.id` rather than IP — which auth is what makes possible |
+| Secrets | `.env` file (gitignored), including the Firebase service account path | Vault / cloud secrets manager. The service account JSON is the highest-value secret in the system — it is the only credential that can mint identity |
 | Cost ledger contents | `llm_calls` stores counts and money only — never prompt or completion text (§8.3) | Unchanged; the rule is what makes the ledger safe to export to a billing dashboard |
 
 ---
@@ -1515,8 +1783,13 @@ tests/
 User uploads PDF via React UI
   │
   ├─ React: POST /api/v1/notebooks/{id}/sources (multipart)
+  │        Authorization: Bearer <firebase_id_token>
   │
   ├─ FastAPI route handler:
+  │   ├─ owned_notebook dependency:
+  │   │   ├─ Verify token signature vs cached public keys (no network call)
+  │   │   ├─ SELECT users WHERE firebase_uid = sub  → role, is_active
+  │   │   └─ Check notebook.user_id == user.id  (admin bypasses + audits)
   │   ├─ Validate file type + size
   │   ├─ Compute SHA-256 content_hash
   │   ├─ Check (notebook_id, content_hash) uniqueness in PostgreSQL
@@ -1671,6 +1944,11 @@ Key architectural decisions and their rationale, for interview reference.
 | D13 *(P8)* | Single Neo4j database scoped by `notebook_id` | Per-notebook database (mirroring D7's per-notebook Qdrant collections) | Multi-database is an Enterprise feature in Neo4j, and Community has no cheap per-notebook drop. An indexed `notebook_id` property is the idiomatic model; deletion is a scoped `DETACH DELETE`. Consciously inconsistent with D7 because the constraint differs. |
 | D14 | Cost captured in one `LLMClient` wrapper, persisted by the caller | Per-call-site accounting; a callback registry; an ambient `contextvars` collector | Routing every provider call through one wrapper makes coverage a property of the structure instead of per-site discipline, and keeping the DB write in the caller preserves the dependency rule (§3.1) — `rag/` produces `LLMUsage` objects and stays ignorant of PostgreSQL. `contextvars` would avoid threading a sink through constructors, but hides the dependency and leaks across concurrent asyncio tasks, which is exactly the class of bug a portfolio project should not be defending in an interview. |
 | D15 | Model prices live in code with a `PRICING_VERSION` stamp | Prices in `.env`; prices in a DB table; no cost math, tokens only | Prices in code are reviewable, diffable, and unit-testable, and the version stamp on every row keeps historical spend interpretable after a price change. Env vars drift silently between environments; a DB table adds a migration for data that changes a few times a year. Recording tokens without cost pushes the same arithmetic onto every consumer of the data. |
+| D16 | Firebase Authentication for identity | Hand-rolled OAuth2 with Authlib, Auth0, Supabase Auth, Clerk | Social login is a solved problem with a long tail of correctness details — provider quirks, account linking, email verification, token rotation, revocation. Building it demonstrates willingness to rebuild commodity infrastructure, which is a portfolio liability rather than an asset. Firebase's free tier covers this project's entire scope, its client SDKs own the popup and redirect flows, and the server integration is a signature check against a public key set. Auth0 is equivalent with a smaller free tier; Supabase Auth would drag in a second PostgreSQL. |
+| D17 | Role lives in `users.role`, not in a Firebase custom claim | Custom claims only; claims as a cache over the DB | A claim is baked into a token that lives up to an hour, so a demotion does not take effect until the client refreshes — a revoked admin stays an admin for up to 60 minutes. Writing a claim also needs an Admin SDK call inside an admin action, turning a local transaction into a distributed one. The DB lookup it avoids costs about a millisecond and returns `is_active` in the same row, which is the project's own immediate revocation switch. Caching the role in both places buys ~0.3ms and adds a way for two sources of truth to disagree. |
+| D18 | Ownership enforced once, at the notebook boundary | `user_id` on every table; row-level security in PostgreSQL; a filter in every Qdrant query | Every store is already keyed by `notebook_id` — sources, jobs, chat, `llm_calls`, the per-notebook Qdrant collection (D7), the storage prefix, and every graph node (D13). Proving ownership of the notebook secures the whole subtree, so one column and one dependency replace a check in every query. Worth naming because it was not planned: per-notebook isolation was chosen for deletion simplicity, and it happened to be the exact shape multi-tenancy needed. A design built on one shared collection with payload filters would be adding a user filter to every search call instead. |
+| D19 | Admin is a superuser with a mandatory audit trail | Metadata-only admin (no content access); superuser with no logging | A metadata-only admin cannot do the job: diagnosing a failed ingestion means reading the source, and an admin who can delete a notebook can already destroy its contents. Documenting a boundary the first support request would break is worse than not having one. The price of that reach is `admin_actions` — every action against a resource the admin does not own is recorded, with `ON DELETE RESTRICT` on the actor and no delete route. Actions on their own notebooks write nothing, because a log that records ordinary work stops being read, and a log nobody reads is not a control. |
+| D20 | Unreachable resources return `404`, never `403` | `403 Forbidden` on someone else's notebook | `403` confirms the resource exists, turning a UUID probe into an enumeration oracle. `404` makes "no such notebook" and "not yours" indistinguishable. `403` is kept for cases where the caller is already known to be inside the blast radius — a disabled account, or a non-admin calling `/admin/*` — where there is nothing left to leak. The rule gets an explicit test, because it is exactly the kind of property a later refactor quietly converts back into a `403`. |
 
 ---
 

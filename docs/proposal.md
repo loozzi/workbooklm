@@ -258,6 +258,8 @@ This is not cosmetic — it ensures the retrieval engine is testable, evaluable,
 | **Job Queue** | ARQ (async Redis queue) | Lightweight Python-native async task queue. Ingestion jobs run in a background worker process, not on the API thread. Built-in retry with configurable backoff, job timeout, and dead-letter tracking. Chosen over Celery for simplicity — no broker config beyond Redis, which is already needed for caching |
 | **Reranker** | Cohere Rerank (cloud) or bge-reranker (local) | Cross-encoder reranking is the single highest-impact retrieval quality improvement; dual option balances cost vs. latency |
 | **API Framework** | FastAPI | Async-native, auto-generated OpenAPI docs, dependency injection, SSE support |
+| **Authentication** | Firebase Authentication (social sign-in) | Social login is commodity infrastructure with a long tail of correctness details — provider quirks, account linking, token rotation, revocation. Rebuilding it demonstrates willingness to rebuild commodity infrastructure, which is not the skill this portfolio is arguing for. Firebase's client SDKs own the popup and redirect flows, and the server side is a signature check against a cached public key set, so the backend stores no password, implements no OAuth callback, and has no login endpoint. Free tier covers this project's entire scope. Verification sits behind an interface, so the provider is one file |
+| **Authorization** | `users.role` in PostgreSQL (`user` \| `admin`) | Roles deliberately live in our database rather than in Firebase custom claims: a claim is baked into a token that lives up to an hour, so a demotion would not take effect until refresh. The DB lookup that avoids costs ~1ms and returns `is_active` in the same row, which is an immediate revocation switch Firebase cannot offer without a round trip per request |
 | **Frontend** | React + Vite + Tailwind + Redux Toolkit | Fast dev cycle, familiar stack, component-driven UI for notebook/chat/source panels |
 | **Streaming** | SSE (Server-Sent Events) | Simpler than WebSockets for unidirectional LLM token streaming; native browser support |
 | **TTS (stretch)** | Existing FastAPI TTS pipeline | Reuse existing infrastructure; no new dependency |
@@ -586,6 +588,11 @@ To keep Phase 8 additive rather than a rewrite, the current build must hold thre
 | **Retry on failure** | Max 3 retries with exponential backoff | Worker crashes, Ollama timeouts, and transient errors don't permanently lose uploads |
 | **Concurrency** | 5 simultaneous users | Portfolio scope; worker pool and API are independently scalable |
 | **Data isolation** | Per-notebook Qdrant collections + row-level DB isolation | No cross-notebook data leakage in vector store or relational state |
+| **Tenant isolation** | No cross-user access to documents, conversations, or spend | Enforced at one boundary — `notebooks.user_id` — because every other store is already keyed by `notebook_id` and inherits from it |
+| **Auth overhead** | < 5ms added p95 per request | Token signature verified against in-process cached public keys (no network call) plus one indexed unique lookup for role and active status |
+| **Revocation** | Immediate for local disable; ≤ 1h for provider-side disable | `users.is_active` is read on every request; the admin path sets both so the local switch is the one that binds |
+| **Enumeration resistance** | An unowned resource is indistinguishable from a nonexistent one | `404` for anything the caller cannot reach; `403` reserved for cases with nothing left to leak |
+| **Admin accountability** | Every cross-user admin action is attributable | `admin_actions` rows with `ON DELETE RESTRICT` on the actor and no delete route |
 | **Idempotent ingestion** | Re-upload same doc = no duplicates | SHA-256 content_hash checked against PostgreSQL before storage |
 | **Original file durability** | Originals persisted in object storage indefinitely | Enables re-ingestion with new chunking strategies without re-upload |
 | **Error handling** | Graceful degradation on LLM/embedding failures | Retry with backoff; error_message stored per source; clear status in UI |
@@ -603,9 +610,12 @@ To keep Phase 8 additive rather than a rewrite, the current build must hold thre
 | **Phase 5: Eval Framework** | qa_pairs dataset, precision/recall/MRR/faithfulness metrics, comparison tooling | 1 week | ⬜ Planned |
 | **Phase 6: Audio Overview** | Conversational script generation, TTS integration, audio player UI | 1–2 weeks | ⬜ Stretch |
 | **Phase 7: Polish + Deploy** | Error handling, edge cases, demo deployment, README, portfolio writeup | 1 week | ⬜ Planned |
+| **Phase 7a: Authentication + Roles** | Firebase social sign-in, `users` + `admin_actions` tables, `notebooks.user_id` + `llm_calls.user_id`, the three auth dependencies, `/me` and `/admin/*` routes, tenant-isolation tests | 1 week | ⬜ Planned |
 | **Phase 8: Knowledge Graph (Neo4j)** | Neo4j in Docker Compose, graph schema + constraints, entity/relationship extraction job, entity resolution, Neo4j `MERGE` upsert, local + global graph retrieval, community detection & summaries, graph explorer UI, multi-hop eval dataset and A/B results | 3–4 weeks | ⬜ Future |
 
-**Estimated total: 9–14 weeks** for Phases 1–7 (part-time, alongside other work), plus 3–4 weeks for Phase 8.
+**Estimated total: 10–15 weeks** for Phases 1–7a (part-time, alongside other work), plus 3–4 weeks for Phase 8.
+
+Phase 7a lands after deployment rather than before it, because until the system is exposed to more than one person, ownership is a column nobody reads. Steps 1–4 of the rollout (`architecture.md` §5.6) are invisible to users and independently revertable, and nothing before the final step requires a Firebase project to exist — so the work can start early without blocking on an account. Its one-week estimate is a claim the architecture is making about itself: multi-tenancy is normally the change that puts a filter in every query, and here it should be one foreign key and three dependencies. If it takes three weeks, the notebook boundary was not doing what §5.6 says it does.
 
 Phase 8 is deliberately gated behind Phase 5: without a working eval framework there is no way to prove the graph layer earns its cost, and an unmeasured GraphRAG implementation is exactly the kind of unfalsifiable claim this project is built to avoid.
 
@@ -621,6 +631,9 @@ Phase 8 is deliberately gated behind Phase 5: without a working eval framework t
 | Citation verification is too strict (drops valid claims) | High | Medium | Tune verification threshold on eval set; use semantic similarity, not exact match |
 | Qdrant hybrid search BM25 quality is poor on short chunks | Medium | Medium | Experiment with chunk size and BM25 parameters; compare against standalone BM25 index |
 | Scope creep into features that don't demonstrate RAG depth | Low | High | Strict phase gating; audio overview is explicitly a stretch goal |
+| Firebase outage blocks all sign-in | Medium | Low | Already-issued tokens keep working until they expire, so active sessions survive a short outage. Verification is local, so an outage does not affect requests in flight. The verifier is an interface, so replacing the provider is one implementation file rather than a rewrite |
+| Admin role becomes a silent backdoor to every user's documents | High | Low | Reach is deliberate and documented (`architecture.md` D19) rather than fenced off with a boundary support work would break. It is paid for by a mandatory audit trail that cannot be deleted through the API, self-modification and last-admin lockouts, and a `bootstrap_admin_emails` list small enough to review in a config diff |
+| An unauthenticated route ships by accident | High | Medium | The failure is silent — an open endpoint does not raise, log, or fail a test, it just works for everyone. A test enumerates the app's routes and asserts every one except `/health` and `/live` declares an auth dependency (`software-architecture.md` §10, constraint 7) |
 | *(Phase 8)* Entity extraction cost/latency dominates ingestion | Medium | High | Extraction is a separate opt-in job, not inline; batch chunks per LLM call; local Ollama model as the default extractor with a cloud model reserved for benchmark runs |
 | *(Phase 8)* Entity resolution produces near-duplicate nodes ("Qdrant" vs "Qdrant DB") | Medium | High | Normalize + embed entity names, merge above a similarity threshold, keep an `aliases[]` array; tune the threshold on the eval set rather than by eye |
 | *(Phase 8)* Graph adds complexity without measurable answer quality gain | High | Medium | Explicit kill criterion in §9.6 — if the A/B shows no multi-hop gain, ship it off-by-default and document the negative result |

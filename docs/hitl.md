@@ -301,20 +301,24 @@ All four tables hold **application state**, so they live in PostgreSQL behind `s
 
 ## 8. API Surface
 
-Following the conventions in `architecture.md` §6.1, prefix `/api/v1`.
+Following the conventions in `architecture.md` §6.1, prefix `/api/v1`. The Role column uses the same vocabulary as `architecture.md` §6.1: `owner` means owner-or-admin, and an admin reaching another user's resource writes an `admin_actions` row.
 
-| Method | Path | Description | Response |
-|---|---|---|---|
-| POST | `/messages/{id}/feedback` | Rate an answer | 204 |
-| DELETE | `/messages/{id}/feedback` | Withdraw a rating | 204 |
-| POST | `/messages/{id}/citations/{index}/feedback` | Confirm or reject one citation | 204 |
-| POST | `/notebooks/{id}/sources/{source_id}/missed` | Flag a source that should have been retrieved | 204 |
-| GET | `/review/tasks` | Open review queue, filterable by type | 200 + ReviewTask[] |
-| POST | `/review/tasks/{id}/resolve` | Submit a decision | 200 + ReviewTask |
-| POST | `/review/tasks/{id}/dismiss` | Skip without deciding | 204 |
-| GET | `/eval/candidates` | Promotion queue | 200 + EvalCandidate[] |
-| POST | `/eval/candidates/{id}/promote` | Write a curated entry to the golden set | 201 |
-| GET | `/hitl/metrics` | Label yield, agreement rate, queue depth | 200 + HitlMetrics |
+| Method | Path | Role | Description | Response |
+|---|---|---|---|---|
+| POST | `/messages/{id}/feedback` | owner | Rate an answer | 204 |
+| DELETE | `/messages/{id}/feedback` | owner | Withdraw a rating | 204 |
+| POST | `/messages/{id}/citations/{index}/feedback` | owner | Confirm or reject one citation | 204 |
+| POST | `/notebooks/{id}/sources/{source_id}/missed` | owner | Flag a source that should have been retrieved | 204 |
+| GET | `/review/tasks` | admin | Open review queue, filterable by type | 200 + ReviewTask[] |
+| POST | `/review/tasks/{id}/resolve` | admin | Submit a decision | 200 + ReviewTask |
+| POST | `/review/tasks/{id}/dismiss` | admin | Skip without deciding | 204 |
+| GET | `/eval/candidates` | admin | Promotion queue | 200 + EvalCandidate[] |
+| POST | `/eval/candidates/{id}/promote` | admin | Write a curated entry to the golden set | 201 |
+| GET | `/hitl/metrics` | admin | Label yield, agreement rate, queue depth | 200 + HitlMetrics |
+
+**The split down that column is the honest boundary between the two halves of this document.** Feedback is something a user gives about their own answer, so it is scoped by ownership like everything else under a notebook. Curation is something a *curator* does — deciding what enters the golden set is deciding what the project's quality numbers mean, and that is not a per-notebook permission. It runs on `require_admin`.
+
+That has a consequence §5.4 already implies and should say plainly: promoting a candidate means an admin reads a user's question, their answer, and the chunks behind it. The audit trail (`architecture.md` D19) covers it, and it is one more reason promotion requires a human-authored expected answer rather than a one-click accept.
 
 All feedback endpoints are **fire-and-forget from the frontend's perspective**: 204, no body, failures logged and swallowed client-side. A feedback POST that fails must never surface an error — the user did the system a favor and should not be shown a stack trace for it.
 

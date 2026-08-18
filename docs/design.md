@@ -26,11 +26,18 @@ This document provides the detailed design of WorkbookLM through UML diagrams (M
 graph TB
     subgraph Actors
         User((End User))
+        Admin((Administrator))
         Worker((Async Worker))
         Scheduler((Eval Runner))
     end
 
     subgraph WorkbookLM System
+        subgraph Access
+            UC11[UC-11: Sign In with a Social Account]
+            UC12[UC-12: Administer Users & Roles]
+            AUDIT[Record Admin Action]
+        end
+
         subgraph Notebook Management
             UC1[UC-1: Create / Manage Notebook]
             UC1a[UC-1a: Upload Document Source]
@@ -66,6 +73,7 @@ graph TB
         end
     end
 
+    User --> UC11
     User --> UC1
     User --> UC1a
     User --> UC1b
@@ -77,6 +85,14 @@ graph TB
     User --> UC8
     User -.-> UC9
     User -.-> UC10
+
+    Admin --> UC11
+    Admin --> UC12
+    Admin -.->|"bypasses ownership,<br/>writes audit row"| UC1
+
+    UC1 -.->|requires| UC11
+    UC3 -.->|requires| UC11
+    UC12 -.->|includes| AUDIT
 
     UC1a -.->|includes| BP1
     UC1b -.->|includes| BP1
@@ -101,6 +117,10 @@ graph TB
 ```
 
 Dashed elements are **Phase 8 (planned)**. Note that UC-10 *extends* UC-3 rather than replacing it: multi-hop Q&A is the same conversation surface with a different retrieval mode underneath, not a separate feature.
+
+**Administrator is a role, not a separate actor class.** Every admin is also an end user with their own notebooks, and the diagram shows this: `Admin` participates in UC-11 exactly like `User`, and reaches UC-1 through the same route a user does — the only difference is that the ownership check is bypassed and an audit row is written. There is no admin-only copy of any notebook use case, because there is no admin-only code path through them.
+
+Every use case except UC-11 has an implicit precondition: the caller is authenticated. Only the three where it changes the flow — UC-1, UC-3, and UC-12 — draw the edge, to keep the diagram readable.
 
 ### 2.2 Use Case Relationships
 
@@ -544,6 +564,90 @@ graph LR
 | 10d | Graph traversal exceeds latency budget (default 800ms) | Cancel the traversal task, proceed with whatever vector candidates exist |
 
 **Note on grounding:** graph retrieval contributes *chunks*, never raw triples, into the prompt. Steps 14–18 are therefore byte-for-byte the UC-3 flow, and citation verification applies to graph-sourced claims with no special handling. A relation the LLM extracted but cannot be traced to a chunk never reaches the prompt.
+
+---
+
+### 3.11 UC-11: Sign In with a Social Account
+
+| Field | Value |
+|---|---|
+| **ID** | UC-11 |
+| **Name** | Sign In with a Social Account |
+| **Actor** | End User (an Administrator signs in identically) |
+| **Priority** | High |
+| **Preconditions** | None — this is the only use case with no authentication precondition |
+| **Postconditions** | The browser holds a valid Firebase ID token; a `users` row exists for the caller |
+| **Trigger** | User opens the app unauthenticated, or a request returns `AUTH_MISSING_TOKEN` |
+
+**Main Flow:**
+
+| Step | Actor | System |
+|---|---|---|
+| 1 | User clicks "Continue with Google" | |
+| 2 | | Frontend calls the Firebase SDK; a provider popup opens. **The API is not involved** |
+| 3 | User authorizes with the provider | |
+| 4 | | Firebase returns an ID token (RS256, ≤1h) and a refresh token to the browser |
+| 5 | | Frontend calls `GET /me` with `Authorization: Bearer <token>` |
+| 6 | | API verifies the signature against cached public keys — no network call — then `iss`, `aud`, `exp` |
+| 7 | | `SELECT` users by `firebase_uid` |
+| 8 | | **First sign-in only:** INSERT a `users` row. Role is `admin` if the email is in `bootstrap_admin_emails`, else `user` |
+| 9 | | Check `is_active`; refresh `display_name` and `photo_url` from the token |
+| 10 | | Return 200 with profile, role, and notebook count |
+| 11 | | Frontend stores nothing but the SDK's own session; it renders admin chrome only if `role == "admin"` |
+
+**Alternative Flows:**
+
+| ID | Condition | Flow |
+|---|---|---|
+| 11a | User cancels the provider popup | No request is made. The sign-in screen stays; nothing is logged server-side because nothing reached the server |
+| 11b | Token expired mid-session | 401 `AUTH_TOKEN_EXPIRED` → SDK refreshes silently → **retry the original request once**. The user sees nothing |
+| 11c | Signature invalid, wrong `aud`, or wrong `iss` | 401 `AUTH_INVALID_TOKEN` → clear the SDK session and return to sign-in. Not retried |
+| 11d | `is_active = false` | 403 `AUTH_ACCOUNT_DISABLED` → terminal message. Not retried, and the SDK session is left intact so support can identify the account |
+| 11e | Two first requests race | `INSERT … ON CONFLICT (firebase_uid) DO UPDATE` — one user row, no integrity error |
+| 11f | Same email, second provider (GitHub after Google) | Firebase links to the same `sub`; `auth_providers` gains an entry. It is the same WorkbookLM user, and their notebooks are all there |
+
+**Note on what is absent:** there is no server-side step between 1 and 5. No login endpoint is called, no password is transmitted, no OAuth redirect is handled by this application, and no session is created. Step 6 is the first time the API learns that any of this happened. Distinguishing 11b from 11c is what keeps this design from signing users out every hour.
+
+---
+
+### 3.12 UC-12: Administer Users & Roles
+
+| Field | Value |
+|---|---|
+| **ID** | UC-12 |
+| **Name** | Administer Users & Roles |
+| **Actor** | Administrator |
+| **Priority** | Medium |
+| **Preconditions** | Caller is authenticated and `role == "admin"` |
+| **Postconditions** | The target user's role or active status is changed; an `admin_actions` row records it |
+| **Trigger** | Admin opens the admin console |
+
+**Main Flow:**
+
+| Step | Actor | System |
+|---|---|---|
+| 1 | Admin opens `/admin` | |
+| 2 | | `require_admin` verifies the token and the role; a non-admin gets 403 `AUTH_FORBIDDEN` |
+| 3 | | `GET /admin/users` — list with notebook counts and spend totals |
+| 4 | Admin selects a user, sets role to `admin` | |
+| 5 | | `PATCH /admin/users/{id}` — reject self-modification (409), reject demoting the last active admin (409) |
+| 6 | | UPDATE `users.role` inside a transaction |
+| 7 | | INSERT `admin_actions`: `change_role`, `detail_json: {"from":"user","to":"admin"}` |
+| 8 | | Return 200 with the updated user |
+| 9 | | The target's **next request** sees the new role — no token refresh required |
+
+**Alternative Flows:**
+
+| ID | Condition | Flow |
+|---|---|---|
+| 12a | Admin deactivates a user | Set `is_active = false` + audit row. Effective on the target's next request; their existing token keeps its signature but stops being accepted |
+| 12b | Admin tries to demote or deactivate themselves | 409 `ADMIN_SELF_MODIFICATION` |
+| 12c | Admin demotes the last active admin | 409 `ADMIN_LAST_ACTIVE` — the system refuses to leave itself unadministered |
+| 12d | Admin opens another user's notebook | Served normally (ownership bypassed) **and** an `admin_actions` row is written: `read_notebook`, with `target_owner_id` |
+| 12e | Admin opens one of their **own** notebooks | Ordinary user action. **No audit row** — a log that records routine work stops being read |
+| 12f | Admin reviews the audit log | `GET /admin/audit`, filterable by admin and target. There is no route that deletes a row, and `admin_user_id` is `ON DELETE RESTRICT` |
+
+**Note on scope:** an admin can read any user's sources and conversations. This is stated rather than fenced off because the alternative does not survive contact with support work — diagnosing a failed ingestion means reading the source, and an admin who can delete a notebook can already destroy its contents. The audit trail is what makes that reach accountable, and 12e is what keeps the trail worth reading.
 
 ---
 
@@ -1109,6 +1213,60 @@ sequenceDiagram
 
 ---
 
+### 5.8 Authenticated Request & Admin Bypass (UC-11, UC-12)
+
+Every sequence in this section is preceded by the exchange below. It is drawn once here rather than repeated in each diagram.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser<br/>(Firebase SDK)
+    participant FB as Firebase Auth
+    participant API as FastAPI<br/>api/auth.py
+    participant V as IdentityVerifier
+    participant PG as PostgreSQL
+
+    Note over B,FB: Sign-in — the API is not involved
+    B->>FB: signInWithPopup(GoogleAuthProvider)
+    FB-->>B: ID token (RS256, ≤1h) + refresh token
+
+    Note over B,PG: Every subsequent request
+    B->>API: GET /notebooks/{id}<br/>Authorization: Bearer <token>
+    API->>V: verify(token)
+    V->>V: check signature vs cached public keys<br/>(no network call), iss, aud, exp
+    V-->>API: VerifiedIdentity(sub, email, ...)
+
+    API->>PG: SELECT * FROM users WHERE firebase_uid = sub
+    alt unknown sub — first ever request
+        PG-->>API: no row
+        API->>PG: INSERT users ON CONFLICT DO UPDATE<br/>role = admin if email in bootstrap_admin_emails
+        PG-->>API: user
+    else known
+        PG-->>API: user(role, is_active)
+    end
+
+    alt is_active = false
+        API-->>B: 403 AUTH_ACCOUNT_DISABLED
+    end
+
+    API->>PG: SELECT * FROM notebooks WHERE id = :id
+    alt notebook.user_id == user.id
+        API-->>B: 200 NotebookDetail
+    else user.role == 'admin'
+        API->>PG: INSERT admin_actions(read_notebook, target_owner_id)
+        API-->>B: 200 NotebookDetail
+    else
+        API-->>B: 404 NOTEBOOK_NOT_FOUND
+    end
+```
+
+**The three branches at the bottom are the whole authorization model.** Owner is served; admin is served and recorded; everyone else is told the notebook does not exist. There is no fourth case, and no route handler re-implements this — it is one dependency, `owned_notebook`.
+
+**Why the last branch is 404 and not 403:** a `403` would confirm the notebook exists, turning a UUID probe into an enumeration oracle. `403` appears exactly twice in this diagram, both times where there is nothing left to leak — a disabled account already knows its own state.
+
+**Token expiry is not drawn** because it is not a failure. A `401 AUTH_TOKEN_EXPIRED` sends the SDK to refresh and the frontend replays the request once; the user sees nothing. It is a distinct code from `AUTH_INVALID_TOKEN` precisely so the frontend can tell "refresh and continue" from "you are signed out."
+
+---
+
 ## 6. Activity Diagrams
 
 ### 6.1 Full Ingestion Process (Worker)
@@ -1622,7 +1780,52 @@ classDiagram
         +list_sessions(notebook_id) list~ChatSession~
         +get_messages(session_id) list~ChatMessage~
     }
+
+    class IdentityVerifier {
+        <<interface>>
+        +verify(token) VerifiedIdentity
+    }
+
+    class FirebaseIdentityVerifier {
+        -str project_id
+        -CertCache cert_cache
+        +verify(token) VerifiedIdentity
+        -_check_claims(payload) void
+    }
+
+    class DevIdentityVerifier {
+        +verify(token) VerifiedIdentity
+    }
+
+    IdentityVerifier <|.. FirebaseIdentityVerifier
+    IdentityVerifier <|.. DevIdentityVerifier
+
+    class AuthDependencies {
+        +current_user(request, db) User
+        +require_admin(user) User
+        +owned_notebook(id, user, db) Notebook
+        -_provision(db, identity) User
+        -_audit(db, admin, action, target) void
+    }
+
+    AuthDependencies --> IdentityVerifier
+    NotebookRouter --> AuthDependencies
+    SourceRouter --> AuthDependencies
+    ChatRouter --> AuthDependencies
+    AdminRouter --> AuthDependencies
+
+    class AdminRouter {
+        +list_users(query) list~AdminUser~
+        +update_user(id, request) AdminUser
+        +list_notebooks(query) list~AdminNotebook~
+        +usage(group_by, window) AdminUsageReport
+        +audit(query) list~AdminAction~
+    }
 ```
+
+`IdentityVerifier` sits beside `ObjectStorageProtocol` in this diagram on purpose: both are structural protocols with a cloud implementation and a local one, and in both cases the local implementation exists so tests need no account, no credentials, and no network.
+
+`AuthDependencies` is the one class every router depends on, and the arrows only point one way. Nothing in it knows what a notebook is *for*, and nothing in a router knows what a role is — which is what keeps a permission rule from being restated, slightly differently, in each of the four routers.
 
 ### 7.4 Graph Layer *(Phase 8 — planned)*
 
@@ -1791,6 +1994,10 @@ classDiagram
 
 ```mermaid
 erDiagram
+    USER ||--o{ NOTEBOOK : owns
+    USER ||--o{ LLM_CALL : "spend by"
+    USER ||--o{ ADMIN_ACTION : "performed"
+    USER ||--o{ ADMIN_ACTION : "targeted by"
     NOTEBOOK ||--o{ SOURCE : contains
     NOTEBOOK ||--o{ CHAT_SESSION : has
     SOURCE ||--o{ INGESTION_JOB : triggers
@@ -1800,8 +2007,34 @@ erDiagram
     CHAT_MESSAGE ||--o{ LLM_CALL : "produced by"
     INGESTION_JOB ||--o{ LLM_CALL : "produced by"
 
+    USER {
+        uuid id PK
+        varchar firebase_uid UK "Firebase sub claim"
+        varchar email UK
+        varchar display_name
+        varchar photo_url
+        jsonb auth_providers "google.com, github.com — observability only"
+        enum role "user | admin"
+        bool is_active "immediate local kill switch"
+        timestamp last_seen_at "throttled write"
+        timestamp created_at
+        timestamp updated_at
+    }
+
+    ADMIN_ACTION {
+        uuid id PK
+        uuid admin_user_id FK "NOT NULL, ON DELETE RESTRICT"
+        varchar action "read_notebook | delete_notebook | change_role | ..."
+        varchar target_type "user | notebook | source | chat_session"
+        uuid target_id "deliberately NOT a FK"
+        uuid target_owner_id FK "nullable, SET NULL"
+        jsonb detail_json
+        timestamp created_at
+    }
+
     NOTEBOOK {
         uuid id PK
+        uuid user_id FK "NOT NULL — the only ownership column"
         varchar name
         text description
         bool graph_enabled "P8, default false"
@@ -1873,6 +2106,7 @@ erDiagram
 
     LLM_CALL {
         uuid id PK
+        uuid user_id FK "nullable, SET NULL"
         uuid notebook_id FK "nullable, SET NULL"
         uuid message_id FK "nullable"
         uuid job_id FK "nullable"
@@ -1892,7 +2126,11 @@ erDiagram
     }
 ```
 
-All three foreign keys on `LLM_CALL` are nullable, and that is the point: a call made by the eval harness has no notebook, a query-rewrite call has no message yet when it happens, and a worker call has no message at all. The row records the spend regardless; the links are context where context exists. `notebook_id` is `ON DELETE SET NULL` rather than cascade — deleting a notebook must not erase the money already spent on it.
+**`USER` is the only table with no parent.** Everything a person can own hangs off `NOTEBOOK.user_id`, and nothing else in the schema carries an owner — `SOURCE`, `CHAT_SESSION`, `INGESTION_JOB` and the Phase 8 graph are all reached through a notebook, so they inherit its ownership rather than restating it. That is why authentication added one foreign key instead of one per table.
+
+`ADMIN_ACTION` points at `USER` twice, for the two questions the log is asked: *what did this admin do* and *who had their data touched*. The two edges have deliberately different delete behavior. `admin_user_id` is `ON DELETE RESTRICT`, so an account cannot be deleted out of its own trail; `target_owner_id` is `ON DELETE SET NULL`, so a departing user can be erased without destroying the record that they were once accessed. `target_id` is not a foreign key at all — the most important row in an audit log is often the one describing something that no longer exists.
+
+All four foreign keys on `LLM_CALL` are nullable, and that is the point: a call made by the eval harness has no notebook, a query-rewrite call has no message yet when it happens, and a worker call has no message at all. The row records the spend regardless; the links are context where context exists. `notebook_id` is `ON DELETE SET NULL` rather than cascade — deleting a notebook must not erase the money already spent on it.
 
 `GRAPH_JOB` intentionally mirrors `INGESTION_JOB` field for field. The two job types have identical lifecycles, so they share retry semantics, status enums, and observability code — only the task function differs.
 
@@ -2307,7 +2545,9 @@ Maps use cases to components, API endpoints, and data stores.
 
 | Use Case | API Endpoint | RAG Module | DB Tables | Qdrant | Object Storage | Neo4j *(P8)* |
 |---|---|---|---|---|---|---|
-| UC-1: Notebook CRUD | /notebooks | — | notebooks | create/drop collection | — | create/detach-delete `:Notebook` |
+| UC-11: Sign In | /me | — | users (JIT insert) | — | — | — |
+| UC-12: Administer Users | /admin/users, /admin/notebooks, /admin/usage, /admin/audit | — | users, admin_actions, llm_calls | — | — | — |
+| UC-1: Notebook CRUD | /notebooks | — | notebooks (owned) | create/drop collection | — | create/detach-delete `:Notebook` |
 | UC-1a: Upload Source | /sources (POST multipart) | IngestionService | sources, ingestion_jobs | upsert points | write original | — |
 | UC-1b: Submit URL | /sources (POST JSON) | IngestionService | sources, ingestion_jobs | upsert points | write fetched content | — |
 | UC-2: Deep Search | /deep-search | — | — | — | — | — |
@@ -2319,6 +2559,8 @@ Maps use cases to components, API endpoints, and data stores.
 | **BP-3: Build Graph** *(P8)* | /graph/build (POST), /graph/status (GET) | GraphExtractor, EntityResolver, CommunityBuilder | sources.graph_status, graph_jobs, notebooks.graph_enabled | scroll points (read chunk text) | — | MERGE nodes + edges, GDS Leiden |
 | **UC-9: Explore Graph** *(P8)* | /graph (GET), /graph/entities/{id} (GET) | GraphStore | — | — | — | neighborhood traversal |
 | **UC-10: Multi-Hop Q&A** *(P8)* | /chat (POST SSE, `retrieval_mode`) | RetrievalPipeline + GraphRetriever, GenerationService | chat_sessions, chat_messages | search points | — | k-hop traversal, community read |
+
+Two things this table makes visible. The RAG Module column is empty for both auth use cases — `src/rag/` is untouched by authentication, which is the dependency rule holding under a genuinely cross-cutting feature. And every row below UC-12 is reached through `owned_notebook`, so the ownership check appears once in the system rather than once per row.
 
 ---
 

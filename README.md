@@ -86,6 +86,7 @@ New here? Start with [high-level-architecture.md](docs/high-level-architecture.m
 | Layer | Choice | Rationale |
 |---|---|---|
 | API | FastAPI | Async-native, SSE, dependency injection, generated OpenAPI |
+| Auth | Firebase Authentication | Social sign-in without building it. No password stored, no OAuth callback implemented, no login endpoint — the API verifies a signed token against cached public keys and reads the role from its own database |
 | Orchestration | LangGraph | Named nodes and conditional edges for the multi-step retrieval flow |
 | Vector store | Qdrant | Native hybrid dense + sparse search with payload filtering |
 | Relational | PostgreSQL + SQLAlchemy (async) | Durable state: notebooks, sources, job lifecycle, chat history |
@@ -108,8 +109,8 @@ Target structure — directories appear as their phase lands.
 ```
 src/
 ├── config.py       Pydantic Settings — the only place env vars are read
-├── models/         SQLAlchemy ORM: Notebook, Source, IngestionJob, Chat*
-├── services/       Thin infra wrappers: database · storage · queue
+├── models/         SQLAlchemy ORM: User, AdminAction, Notebook, Source, IngestionJob, Chat*
+├── services/       Thin infra wrappers: database · storage · queue · identity
 ├── rag/            ◆ THE ENGINE — zero web-framework imports
 │   ├── ingestion/    loaders (PDF · web · text) · chunkers
 │   ├── retrieval/    rewrite → hybrid search → fuse → rerank
@@ -118,6 +119,7 @@ src/
 │   └── schemas.py    Pydantic I/O boundary
 ├── workers/        ARQ tasks — the only place rag/ meets infrastructure
 └── api/            Thin route handlers + DI wiring
+    └── auth.py       Every permission decision in the system, in one file
 
 eval/               Measurement harness — imports rag/ directly, no server
 scripts/            CLI ingestion and query — imports rag/ directly
@@ -140,6 +142,7 @@ docs/               Design documents
 | 5 | Eval framework: dataset, metrics, comparison tooling | ⬜ Planned |
 | 6 | Audio overview | ⬜ Stretch |
 | 7 | Polish, deployment, writeup | ⬜ Planned |
+| 7a | Auth: Firebase social sign-in, `user`/`admin` roles, notebook ownership, admin console + audit log | ⬜ Planned |
 | 8 | Knowledge graph (Neo4j): extraction, communities, graph retrieval, multi-hop eval | ⬜ Future |
 | 9 | Human-in-the-loop: feedback capture (9a, folds into Phase 5), promotion pipeline (9b), review queue (9c) | ⬜ Future |
 
