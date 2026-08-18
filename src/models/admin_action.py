@@ -4,11 +4,18 @@ import enum
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, Enum, ForeignKey, Index, func
+from sqlalchemy import CheckConstraint, DateTime, Enum, ForeignKey, Index, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from models.base import Base
 from models.user import JSON_LIST, enum_values
+
+
+def enum_check_clause(column: str, enum_class: type[enum.Enum]) -> str:
+    """SQL text for a `<column> IN (...)` CHECK clause, built from an enum's values so
+    the enum stays the single source of truth for the vocabulary a migration bakes in."""
+    values = ", ".join(f"'{value}'" for value in enum_values(enum_class))
+    return f"{column} IN ({values})"
 
 
 class AdminActionType(enum.StrEnum):
@@ -54,30 +61,33 @@ class AdminAction(Base):
     admin_user_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
-    # native_enum=False renders VARCHAR + CHECK rather than a Postgres ENUM type:
-    # adding a value to an audit vocabulary should be an ordinary migration, not an
-    # ALTER TYPE that cannot run inside a transaction. create_constraint=True is what
-    # actually emits the CHECK — native_enum=False alone just picks VARCHAR storage
-    # and leaves the column willing to accept any string.
+    # native_enum=False renders VARCHAR rather than a Postgres ENUM type: adding a
+    # value to an audit vocabulary should be an ordinary migration, not an ALTER TYPE
+    # that cannot run inside a transaction. create_constraint=False here because the
+    # CHECK that enforces the vocabulary is declared explicitly below, in
+    # __table_args__ — a constraint the type synthesizes itself is "type-bound" and
+    # invisible to Alembic's autogenerate diff (SQLAlchemy #3260), which makes every
+    # future `alembic revision --autogenerate` propose dropping it forever. An
+    # explicit CheckConstraint emits the identical DDL and stays visible.
     action: Mapped[AdminActionType] = mapped_column(
         Enum(
             AdminActionType,
-            name="admin_action_type",
+            name="admin_action_type_enum",
             native_enum=False,
             length=64,
             values_callable=enum_values,
-            create_constraint=True,
+            create_constraint=False,
         ),
         nullable=False,
     )
     target_type: Mapped[AdminActionTarget] = mapped_column(
         Enum(
             AdminActionTarget,
-            name="admin_action_target",
+            name="admin_action_target_enum",
             native_enum=False,
             length=32,
             values_callable=enum_values,
-            create_constraint=True,
+            create_constraint=False,
         ),
         nullable=False,
     )
@@ -101,5 +111,11 @@ class AdminAction(Base):
             "target_type",
             "target_id",
             created_at.desc(),
+        ),
+        CheckConstraint(
+            enum_check_clause("action", AdminActionType), name="admin_action_type"
+        ),
+        CheckConstraint(
+            enum_check_clause("target_type", AdminActionTarget), name="admin_action_target"
         ),
     )
