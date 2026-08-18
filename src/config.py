@@ -4,7 +4,7 @@ from functools import lru_cache
 from typing import Literal
 from urllib.parse import quote_plus
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -100,6 +100,44 @@ class LLMSettings(BaseModel):
     _api_key_blank = field_validator("api_key", mode="before")(_blank_to_none)
 
 
+class AuthSettings(BaseModel):
+    """Identity is delegated to Firebase; permission is decided here.
+
+    `enabled = False` runs every request as a synthetic local user, so
+    `docker compose up` yields a working system with no Firebase project. That
+    local user is an admin — a single-user local stack with no administrator
+    cannot reach /admin/* to look at itself. Both it and `provider = "dev"` are
+    refused when the environment is production; see Settings._reject_dev_auth_in_production.
+    """
+
+    enabled: bool = True
+    provider: Literal["firebase", "dev"] = "firebase"
+    firebase_project_id: str | None = None
+    firebase_credentials_path: str | None = None
+    bootstrap_admin_emails: list[str] = Field(default_factory=list)
+    last_seen_throttle_seconds: int = 300
+    admin_audit_enabled: bool = True
+
+    _project_id_blank = field_validator("firebase_project_id", mode="before")(_blank_to_none)
+    _credentials_blank = field_validator("firebase_credentials_path", mode="before")(
+        _blank_to_none
+    )
+
+    @field_validator("bootstrap_admin_emails", mode="before")
+    @classmethod
+    def _split_and_normalize(cls, value: object) -> object:
+        """Accept "a@x.com, b@y.com" as well as a JSON list — a .env holds strings.
+
+        Lowercased because this list is compared against a token's email claim, and
+        a promotion to admin must not turn on the caller's shift key.
+        """
+        if isinstance(value, str):
+            value = [part for part in value.split(",")]
+        if isinstance(value, list):
+            return [str(item).strip().lower() for item in value if str(item).strip()]
+        return value
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=(".env", ".env.local"),
@@ -121,6 +159,34 @@ class Settings(BaseSettings):
     embedding: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
     llm: LLMSettings = Field(default_factory=LLMSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
+    auth: AuthSettings = Field(default_factory=AuthSettings)
+
+    @model_validator(mode="after")
+    def _reject_dev_auth_in_production(self) -> "Settings":
+        """A verifier that accepts `dev:someone@example.com` as proof of identity is a
+        development tool. The process reading the config is the only place that can
+        keep it out of production, so it refuses to boot rather than trusting a
+        deployment checklist."""
+        if self.environment != "prod":
+            return self
+        if not self.auth.enabled:
+            raise ValueError("auth cannot be disabled when environment is 'prod'")
+        if self.auth.provider == "dev":
+            raise ValueError("auth provider 'dev' cannot be used when environment is 'prod'")
+        return self
+
+    @model_validator(mode="after")
+    def _firebase_needs_a_project_id(self) -> "Settings":
+        """`aud` and `iss` are both checked against the project id. Without one there
+        is nothing to verify a token against, and every request would 401 at runtime
+        instead of failing here at startup."""
+        if (
+            self.auth.enabled
+            and self.auth.provider == "firebase"
+            and not self.auth.firebase_project_id
+        ):
+            raise ValueError("auth.firebase_project_id is required when provider is 'firebase'")
+        return self
 
 
 @lru_cache
