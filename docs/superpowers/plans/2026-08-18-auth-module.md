@@ -8,6 +8,24 @@
 
 **Tech Stack:** Python 3.13, FastAPI, SQLAlchemy 2.0 async + asyncpg, Alembic, pydantic-settings, `firebase-admin` SDK, pytest + pytest-asyncio, aiosqlite (unit tests only).
 
+## Running the tests
+
+Every per-file test command in this plan is written as:
+
+```bash
+cd src && uv run pytest -c pyproject.toml ../tests/path/to/test.py -v
+```
+
+The `-c pyproject.toml` is required, not decoration. Passing a path outside
+`src/` makes pytest derive its rootdir from that path's ancestry, land on the
+repo root, find no test config there, and silently drop the `pythonpath = ["."]`
+setting — so the test file fails to collect with `ModuleNotFoundError: No module
+named 'config'`. Naming the config file pins the rootdir back to `src/`.
+
+`make test` from the repo root is unaffected and runs the whole suite.
+
+---
+
 ## Global Constraints
 
 - Every command runs from `src/` — that is where `pyproject.toml` and the uv venv live. `make test`, `make lint`, `make migrate` already do the `cd` for you.
@@ -172,7 +190,7 @@ def test_dev_provider_needs_no_project_id() -> None:
 
 - [ ] **Step 3: Run the test to verify it fails**
 
-Run: `cd src && uv run pytest ../tests/unit/test_config_auth.py -v`
+Run: `cd src && uv run pytest -c pyproject.toml ../tests/unit/test_config_auth.py -v`
 Expected: FAIL — `ImportError: cannot import name 'AuthSettings' from 'config'`
 
 - [ ] **Step 4: Implement `AuthSettings`**
@@ -260,7 +278,7 @@ And add the two validators to `Settings`:
 
 - [ ] **Step 5: Run the test to verify it passes**
 
-Run: `cd src && uv run pytest ../tests/unit/test_config_auth.py -v`
+Run: `cd src && uv run pytest -c pyproject.toml ../tests/unit/test_config_auth.py -v`
 Expected: PASS, 7 tests
 
 - [ ] **Step 6: Keep the existing suite bootable**
@@ -293,7 +311,7 @@ ENVEOF
 Verify: `cd src && uv run python -c "from config import get_settings; print(get_settings().auth)"`
 Expected: prints the settings, no exception.
 
-Then confirm nothing regressed: `cd src && uv run pytest ../tests/integration/test_health.py -v`
+Then confirm nothing regressed: `cd src && uv run pytest -c pyproject.toml ../tests/integration/test_health.py -v`
 Expected: PASS (or skip if a dependency is down) — never a ValidationError.
 
 - [ ] **Step 7: Document the settings in `.env.example`**
@@ -514,7 +532,7 @@ async def test_target_id_is_not_a_foreign_key(session: AsyncSession) -> None:
 
 - [ ] **Step 3: Run the test to verify it fails**
 
-Run: `cd src && uv run pytest ../tests/unit/models/test_user.py -v`
+Run: `cd src && uv run pytest -c pyproject.toml ../tests/unit/models/test_user.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'models.user'`
 
 - [ ] **Step 4: Add `TimestampMixin` to `src/models/base.py`**
@@ -749,7 +767,7 @@ __all__ = [
 
 - [ ] **Step 8: Run the tests to verify they pass**
 
-Run: `cd src && uv run pytest ../tests/unit/models/test_user.py -v`
+Run: `cd src && uv run pytest -c pyproject.toml ../tests/unit/models/test_user.py -v`
 Expected: PASS, 7 tests
 
 - [ ] **Step 9: Lint and commit**
@@ -891,7 +909,7 @@ async def test_admin_actions_target_id_has_no_foreign_key(database) -> None:
 
 ```bash
 make migrate
-cd src && uv run pytest ../tests/integration/test_auth_migration.py -v
+cd src && uv run pytest -c pyproject.toml ../tests/integration/test_auth_migration.py -v
 ```
 Expected: PASS, 3 tests
 
@@ -1111,7 +1129,7 @@ def test_the_dev_provider_selects_the_dev_verifier() -> None:
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `cd src && uv run pytest ../tests/unit/services/test_identity.py -v`
+Run: `cd src && uv run pytest -c pyproject.toml ../tests/unit/services/test_identity.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'services.identity'`
 
 - [ ] **Step 3: Implement `src/services/identity.py`**
@@ -1310,7 +1328,7 @@ def build_identity_verifier(settings: Settings) -> IdentityVerifier | None:
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `cd src && uv run pytest ../tests/unit/services/test_identity.py -v`
+Run: `cd src && uv run pytest -c pyproject.toml ../tests/unit/services/test_identity.py -v`
 Expected: PASS, 16 tests
 
 - [ ] **Step 5: Lint and commit**
@@ -1380,7 +1398,7 @@ async def test_an_api_error_becomes_its_status_and_envelope(client: AsyncClient)
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `cd src && uv run pytest ../tests/unit/api/test_errors.py -v`
+Run: `cd src && uv run pytest -c pyproject.toml ../tests/unit/api/test_errors.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'api.errors'`
 
 - [ ] **Step 3: Implement `src/api/errors.py`**
@@ -1461,7 +1479,7 @@ and inside `create_app`, immediately after `app.state.settings = resolved`:
 
 - [ ] **Step 5: Run the test to verify it passes**
 
-Run: `cd src && uv run pytest ../tests/unit/api/test_errors.py -v`
+Run: `cd src && uv run pytest -c pyproject.toml ../tests/unit/api/test_errors.py -v`
 Expected: PASS, 1 test
 
 - [ ] **Step 6: Lint and commit**
@@ -1837,7 +1855,7 @@ Note: `from conftest import ...` works because `pyproject.toml` sets `pythonpath
 
 - [ ] **Step 3: Run the test to verify it fails**
 
-Run: `cd src && uv run pytest ../tests/unit/api/test_auth_dependencies.py -v`
+Run: `cd src && uv run pytest -c pyproject.toml ../tests/unit/api/test_auth_dependencies.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'api.auth'`
 
 - [ ] **Step 4: Add the session and verifier dependencies**
@@ -2188,7 +2206,7 @@ add below `app.include_router(health.router)`:
 
 - [ ] **Step 9: Run the tests to verify they pass**
 
-Run: `cd src && uv run pytest ../tests/unit -v`
+Run: `cd src && uv run pytest -c pyproject.toml ../tests/unit -v`
 Expected: PASS — every test, including all of `test_auth_dependencies.py`.
 
 - [ ] **Step 10: Lint and commit**
@@ -2442,7 +2460,7 @@ async def test_a_plain_user_cannot_read_the_audit_log(client: AsyncClient) -> No
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `cd src && uv run pytest ../tests/unit/api/test_admin_routes.py -v`
+Run: `cd src && uv run pytest -c pyproject.toml ../tests/unit/api/test_admin_routes.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'api.routes.admin'`
 
 - [ ] **Step 3: Implement `src/api/routes/admin.py`**
@@ -2670,7 +2688,7 @@ and add below `app.include_router(me.router)`:
 
 - [ ] **Step 5: Run the whole auth suite**
 
-Run: `cd src && uv run pytest ../tests/unit -v`
+Run: `cd src && uv run pytest -c pyproject.toml ../tests/unit -v`
 Expected: PASS — every test in `test_config_auth.py`, `test_user.py`, `test_identity.py`, `test_errors.py`, `test_auth_dependencies.py` and `test_admin_routes.py`
 
 - [ ] **Step 6: Lint and commit**
@@ -2842,7 +2860,7 @@ async def test_an_admin_with_a_trail_cannot_be_deleted(database) -> None:
 
 ```bash
 make up && make migrate
-cd src && uv run pytest ../tests/integration/test_auth_postgres.py -v
+cd src && uv run pytest -c pyproject.toml ../tests/integration/test_auth_postgres.py -v
 ```
 Expected: PASS, 4 tests
 
