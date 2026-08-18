@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from api.dependencies import managed_clients
+from api.errors import register_error_handlers
 from api.routes import health
 from config import Settings, get_settings
 from rag.retrieval.vector_store import VectorStore
@@ -74,5 +75,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # lifespan() runs after this returns but needs the settings then — the clients
     # themselves are built there so a second run of the same app object gets fresh ones.
     app.state.settings = resolved
+    register_error_handlers(app)
     app.include_router(health.router)
     return app

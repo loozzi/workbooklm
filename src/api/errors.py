@@ -1,0 +1,57 @@
+# /src/api/errors.py
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+# Auth error codes. A client branches on these, not on the status: 401 with
+# AUTH_TOKEN_EXPIRED means refresh the token and retry once, 401 with
+# AUTH_INVALID_TOKEN means sign out. Collapsing the two produces an application
+# that logs its users out every hour.
+AUTH_MISSING_TOKEN = "AUTH_MISSING_TOKEN"
+AUTH_INVALID_TOKEN = "AUTH_INVALID_TOKEN"
+AUTH_TOKEN_EXPIRED = "AUTH_TOKEN_EXPIRED"
+AUTH_ACCOUNT_DISABLED = "AUTH_ACCOUNT_DISABLED"
+AUTH_FORBIDDEN = "AUTH_FORBIDDEN"
+
+USER_NOT_FOUND = "USER_NOT_FOUND"
+ADMIN_SELF_MODIFICATION = "ADMIN_SELF_MODIFICATION"
+ADMIN_LAST_ACTIVE = "ADMIN_LAST_ACTIVE"
+
+
+class ErrorDetail(BaseModel):
+    code: str
+    message: str
+
+
+class ErrorResponse(BaseModel):
+    """The shape of every 4xx this API returns. Declared as a model so it appears in
+    the OpenAPI schema rather than only in a handler."""
+
+    error: ErrorDetail
+
+
+class ApiError(Exception):
+    """An error with a machine-readable code, raised anywhere and rendered once.
+
+    Raised instead of HTTPException because HTTPException's body is `{"detail": ...}`
+    — a human-readable string with no stable code for a client to branch on.
+    """
+
+    def __init__(self, status_code: int, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+
+
+async def api_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, ApiError)
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=ErrorResponse(error=ErrorDetail(code=exc.code, message=exc.message)).model_dump(),
+    )
+
+
+def register_error_handlers(app: FastAPI) -> None:
+    app.add_exception_handler(ApiError, api_error_handler)
