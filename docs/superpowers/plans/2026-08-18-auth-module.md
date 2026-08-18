@@ -33,6 +33,14 @@ named 'config'`. Naming the config file pins the rootdir back to `src/`.
 - Every new model MUST be imported in `src/models/__init__.py`. Alembic autogenerate only sees what is registered on `Base.metadata`; a model nobody imports reads as "drop this table".
 - Every file starts with a `# /src/path/to/file.py` style path comment, matching the existing files.
 - **`src/rag/` gets no changes of any kind.** The dependency rule holds: the engine never learns there is a web server, a database, or a user.
+- CHECK constraints on enum-backed columns must be declared **explicitly** in
+  `__table_args__`, never via `Enum(create_constraint=True)`. Alembic's
+  `all_table_check_constraints` filters out type-bound constraints on the metadata
+  side (`alembic/util/sqla_compat.py:527`) while the reflected database side still
+  reports them, so a type-bound CHECK makes every future `alembic revision
+  --autogenerate` propose a spurious `DROP CONSTRAINT` — forever. An explicit
+  `CheckConstraint` emits identical DDL and stays visible to autogenerate. Build its
+  IN-clause from the Python enum so the enum remains the single source of truth.
 - Enum columns render their **values** (`'user'`, `'admin'`), never their Python names. Always pass `values_callable=lambda enum: [member.value for member in enum]`.
 - Models must run on both PostgreSQL and SQLite. Use `sa.JSON().with_variant(JSONB(), "postgresql")` for JSON columns and `sqlalchemy.Uuid` (the default for `Mapped[uuid.UUID]`) for UUIDs. Unit tests use in-memory SQLite so the suite needs no Docker.
 - Tests never reach the network. `DevIdentityVerifier` is what makes that true.
