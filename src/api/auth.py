@@ -1,0 +1,220 @@
+# /src/api/auth.py
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from typing import Annotated
+
+from fastapi import Depends, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from api.dependencies import SessionDep, SettingsDep, VerifierDep
+from api.errors import (
+    AUTH_ACCOUNT_DISABLED,
+    AUTH_FORBIDDEN,
+    AUTH_INVALID_TOKEN,
+    AUTH_MISSING_TOKEN,
+    AUTH_TOKEN_EXPIRED,
+    ApiError,
+)
+from config import Settings
+from models.admin_action import AdminAction, AdminActionTarget, AdminActionType
+from models.user import User, UserRole
+from services.identity import ExpiredTokenError, IdentityError, VerifiedIdentity
+
+# auto_error=False so a missing or non-bearer header arrives here as None and gets
+# our own code, rather than FastAPI's bare {"detail": "Not authenticated"}.
+_bearer = HTTPBearer(auto_error=False, description="Firebase ID token")
+
+# Who every request is when auth.enabled is False. An admin, because a single-user
+# local stack with no administrator cannot reach /admin/* to look at itself, and
+# this configuration is refused outright in production.
+LOCAL_IDENTITY = VerifiedIdentity(
+    provider_uid="local:dev",
+    email="local@workbooklm.dev",
+    display_name="Local Developer",
+    providers=["local"],
+)
+
+
+async def current_user(
+    request: Request,
+    settings: SettingsDep,
+    session: SessionDep,
+    verifier: VerifierDep,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)] = None,
+) -> User:
+    """Verify the token, load or provision the user, reject if disabled.
+
+    Cached on request.state so a route depending on both this and something built
+    from it resolves the user once.
+    """
+    cached = getattr(request.state, "user", None)
+    if cached is not None:
+        return cached
+
+    if not settings.auth.enabled:
+        identity = LOCAL_IDENTITY
+    else:
+        if credentials is None or not credentials.credentials:
+            raise ApiError(401, AUTH_MISSING_TOKEN, "This endpoint requires a bearer token.")
+        if verifier is None:  # pragma: no cover — config validation prevents it
+            raise ApiError(401, AUTH_INVALID_TOKEN, "No identity verifier is configured.")
+        try:
+            identity = await verifier.verify(credentials.credentials)
+        except ExpiredTokenError as exc:
+            # Its own code, not AUTH_INVALID_TOKEN: the client should refresh through
+            # the SDK and retry once rather than signing the user out.
+            raise ApiError(401, AUTH_TOKEN_EXPIRED, "The token has expired.") from exc
+        except IdentityError as exc:
+            raise ApiError(401, AUTH_INVALID_TOKEN, "The token could not be verified.") from exc
+
+    user = await _load_or_provision(session, identity, settings)
+
+    if not user.is_active:
+        # 403, not 401: the token is fine and refreshing it will not help. This is
+        # the local kill switch, and it takes effect on the very next request.
+        raise ApiError(403, AUTH_ACCOUNT_DISABLED, "This account has been disabled.")
+
+    await _touch_last_seen(session, user, settings.auth.last_seen_throttle_seconds)
+    request.state.user = user
+    return user
+
+
+CurrentUser = Annotated[User, Depends(current_user)]
+
+
+async def require_admin(user: CurrentUser) -> User:
+    if user.role is not UserRole.ADMIN:
+        raise ApiError(403, AUTH_FORBIDDEN, "This endpoint requires an administrator.")
+    return user
+
+
+AdminUser = Annotated[User, Depends(require_admin)]
+
+
+async def record_admin_action(
+    session: AsyncSession,
+    settings: Settings,
+    *,
+    admin: User,
+    action: AdminActionType,
+    target_type: AdminActionTarget,
+    target_id: uuid.UUID,
+    target_owner_id: uuid.UUID | None = None,
+    detail: dict | None = None,
+) -> AdminAction | None:
+    """Write the audit row that pays for admin's reach — or decline to.
+
+    Returns None, and writes nothing, when the admin is acting on their own data: a
+    log that records ordinary work stops being read, and a log nobody reads is not a
+    control. Flushes but does not commit; the caller's transaction decides.
+    """
+    if not settings.auth.admin_audit_enabled:
+        return None
+    if target_owner_id is not None and target_owner_id == admin.id:
+        return None
+
+    row = AdminAction(
+        admin_user_id=admin.id,
+        action=action,
+        target_type=target_type,
+        target_id=target_id,
+        target_owner_id=target_owner_id,
+        detail_json=detail,
+    )
+    session.add(row)
+    await session.flush()
+    return row
+
+
+# ── internals ─────────────────────────────────────────────────────────────────
+
+
+async def _select_by_uid(session: AsyncSession, provider_uid: str) -> User | None:
+    return await session.scalar(select(User).where(User.firebase_uid == provider_uid))
+
+
+async def _load_or_provision(
+    session: AsyncSession, identity: VerifiedIdentity, settings: Settings
+) -> User:
+    """There is no registration endpoint — a user comes into existence here."""
+    user = await _select_by_uid(session, identity.provider_uid)
+    if user is None:
+        user = await _provision(session, identity, settings)
+    elif _refresh_profile(user, identity):
+        await session.commit()
+    return user
+
+
+async def _provision(
+    session: AsyncSession, identity: VerifiedIdentity, settings: Settings
+) -> User:
+    """Insert, and treat a unique violation as "someone else got there first".
+
+    Two concurrent first requests from the same new user must produce one row, not
+    an integrity error the second caller sees as a 500.
+    """
+    session.add(
+        User(
+            firebase_uid=identity.provider_uid,
+            email=identity.email,
+            display_name=identity.display_name,
+            photo_url=identity.photo_url,
+            auth_providers=identity.providers,
+            # How the first administrator exists without a seed script. Also admin
+            # when auth is switched off entirely: the synthetic LOCAL_IDENTITY is
+            # never in bootstrap_admin_emails, and a single-user local stack with no
+            # administrator could never reach /admin/* to look at itself.
+            role=(
+                UserRole.ADMIN
+                if (
+                    identity.email in settings.auth.bootstrap_admin_emails
+                    or not settings.auth.enabled
+                )
+                else UserRole.USER
+            ),
+        )
+    )
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+
+    user = await _select_by_uid(session, identity.provider_uid)
+    if user is None:
+        raise ApiError(
+            401, AUTH_INVALID_TOKEN, "This identity could not be provisioned."
+        )
+    return user
+
+
+def _refresh_profile(user: User, identity: VerifiedIdentity) -> bool:
+    """Mirror the provider's profile fields. True if anything actually changed —
+    an unconditional write would make every request a write."""
+    changed = False
+    for field, value in (
+        ("display_name", identity.display_name),
+        ("photo_url", identity.photo_url),
+        ("auth_providers", identity.providers),
+    ):
+        if value and getattr(user, field) != value:
+            setattr(user, field, value)
+            changed = True
+    return changed
+
+
+async def _touch_last_seen(session: AsyncSession, user: User, throttle_seconds: int) -> None:
+    """Throttled so an SSE chat does not turn every request into a write."""
+    now = datetime.now(UTC)
+    if user.last_seen_at is not None:
+        last_seen = user.last_seen_at
+        if last_seen.tzinfo is None:
+            # SQLite hands back naive datetimes; Postgres does not.
+            last_seen = last_seen.replace(tzinfo=UTC)
+        if now - last_seen < timedelta(seconds=throttle_seconds):
+            return
+    user.last_seen_at = now
+    await session.commit()

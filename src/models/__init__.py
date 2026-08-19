@@ -6,6 +6,16 @@ registered on Base.metadata by import time, and a table missing from metadata re
 as "drop this table" in the generated migration.
 """
 
-from models.base import Base
+from models.admin_action import AdminAction, AdminActionTarget, AdminActionType
+from models.base import Base, TimestampMixin
+from models.user import User, UserRole
 
-__all__ = ["Base"]
+__all__ = [
+    "AdminAction",
+    "AdminActionTarget",
+    "AdminActionType",
+    "Base",
+    "TimestampMixin",
+    "User",
+    "UserRole",
+]

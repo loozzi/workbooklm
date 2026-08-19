@@ -1,7 +1,9 @@
 # /src/models/base.py
 
-from sqlalchemy import MetaData
-from sqlalchemy.orm import DeclarativeBase
+from datetime import datetime
+
+from sqlalchemy import DateTime, MetaData, func
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 # Constraint naming convention. Without one, Postgres invents the names of indexes
 # and constraints itself, autogenerate emits None where a name belongs, and a
@@ -25,3 +27,22 @@ class Base(DeclarativeBase):
     """
 
     metadata = MetaData(naming_convention=NAMING_CONVENTION)
+
+
+class TimestampMixin:
+    """created_at / updated_at, defaulted by the database rather than by Python.
+
+    server_default means a row inserted by a migration or by hand gets the columns
+    too, and every row's timestamp comes from one clock — the database's — instead of
+    from whichever machine happened to run the insert.
+    """
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )

@@ -7,10 +7,12 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from api.dependencies import managed_clients
-from api.routes import health
+from api.errors import register_error_handlers
+from api.routes import health, me
 from config import Settings, get_settings
 from rag.retrieval.vector_store import VectorStore
 from services.database import Database
+from services.identity import build_identity_verifier
 from services.storage import ObjectStorage
 
 logger = logging.getLogger(__name__)
@@ -74,5 +76,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # lifespan() runs after this returns but needs the settings then — the clients
     # themselves are built there so a second run of the same app object gets fresh ones.
     app.state.settings = resolved
+    register_error_handlers(app)
+    # Built here rather than in lifespan: it opens no connection and holds no
+    # socket, and constructing it is where a missing Firebase project id turns into
+    # a refusal to boot instead of a 401 on every request.
+    app.state.identity_verifier = build_identity_verifier(resolved)
     app.include_router(health.router)
+    app.include_router(me.router)
     return app

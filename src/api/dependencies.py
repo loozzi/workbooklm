@@ -1,10 +1,13 @@
 # /src/api/dependencies.py
 
+from collections.abc import AsyncIterator
 from typing import Annotated, Protocol, runtime_checkable
 
 from fastapi import Depends, Request
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import Settings
+from services.identity import IdentityVerifier
 
 
 @runtime_checkable
@@ -57,4 +60,21 @@ def get_storage(request: Request):
     return request.app.state.storage
 
 
+async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
+    """One session per request, closed when the request ends.
+
+    Committing is the caller's job — Database holds no business logic and neither
+    does this.
+    """
+    async with request.app.state.database.session() as session:
+        yield session
+
+
+def get_identity_verifier(request: Request) -> IdentityVerifier | None:
+    """None when auth is switched off — there is no token to verify."""
+    return request.app.state.identity_verifier
+
+
 SettingsDep = Annotated[Settings, Depends(get_settings_from_state)]
+SessionDep = Annotated[AsyncSession, Depends(get_session)]
+VerifierDep = Annotated[IdentityVerifier | None, Depends(get_identity_verifier)]
