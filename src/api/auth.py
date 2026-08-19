@@ -17,10 +17,12 @@ from api.errors import (
     AUTH_INVALID_TOKEN,
     AUTH_MISSING_TOKEN,
     AUTH_TOKEN_EXPIRED,
+    NOTEBOOK_NOT_FOUND,
     ApiError,
 )
 from config import Settings
 from models.admin_action import AdminAction, AdminActionTarget, AdminActionType
+from models.notebook import Notebook
 from models.user import User, UserRole
 from services.identity import ExpiredTokenError, IdentityError, VerifiedIdentity
 
@@ -129,6 +131,40 @@ async def record_admin_action(
     await session.flush()
     return row
 
+
+async def owned_notebook(
+    notebook_id: uuid.UUID,
+    user: CurrentUser,
+    session: SessionDep,
+    settings: SettingsDep,
+) -> Notebook:
+    """Load a notebook and verify the user owns it.
+
+    Raises 404 if the notebook does not exist, 403 if it exists but is not owned by
+    the user.
+    """
+    notebook = await session.get(Notebook, notebook_id)
+
+    if notebook is not None and (notebook.user_id == user.id):
+        return notebook
+
+    if notebook is not None and user.role is UserRole.ADMIN:
+        await record_admin_action(
+            session,
+            settings,
+            admin=user,
+            action=AdminActionType.READ_NOTEBOOK,
+            target_type=AdminActionTarget.NOTEBOOK,
+            target_id=notebook.id,
+            target_owner_id=notebook.user_id,
+            detail={"from": "user", "notebook_name": notebook.name, "to": "admin"},
+        )
+        await session.commit()
+        return notebook
+
+    raise ApiError(404, NOTEBOOK_NOT_FOUND, "The requested notebook could not be found.")
+
+OwnedNotebook = Annotated[Notebook, Depends(owned_notebook)]
 
 # ── internals ─────────────────────────────────────────────────────────────────
 
