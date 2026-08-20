@@ -1,10 +1,22 @@
 # /src/repo/notebooks.py
+"""Notebook persistence: queries and paging, nothing else.
+
+Two responsibilities are deliberately *not* here:
+
+- **Who may see what.** The scope arrives as a Select built by `api.auth`, so both
+  halves of ownership — "may I open this one" and "which ones are mine" — stay in
+  the one file that a reader greps when sharing lands.
+- **Committing.** Every method flushes; the handler commits. That is what lets a
+  delete and its audit row land in a single transaction, and it keeps a failure
+  after the write from leaving a committed change behind a 500.
+"""
 
 import uuid
-from typing import Annotated
+from collections.abc import Mapping, Sequence
+from typing import Annotated, Any
 
 from fastapi import Depends
-from sqlalchemy import func, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import SessionDep
@@ -12,67 +24,70 @@ from models.notebook import Notebook
 
 
 class NotebookRepository:
-    """Repository for managing notebooks."""
+    """Reads and writes notebooks on one caller-owned session."""
 
     def __init__(self, db_session: AsyncSession) -> None:
         self.db_session = db_session
 
-    async def get_notebooks_by_user(self, user_id: uuid.UUID, limit=None, offset=None):
-        """Retrieve all notebooks owned by a specific user."""
-        query = select(Notebook).filter_by(user_id=user_id).order_by(Notebook.updated_at.desc())
-        if limit is not None:
-            query = query.limit(limit)
-        if offset is not None:
-            query = query.offset(offset)
+    async def list_page(
+        self, scope: Select[tuple[Notebook]], *, limit: int, offset: int
+    ) -> Sequence[Notebook]:
+        """One page of `scope`, newest first.
+
+        The id is a tiebreak, not decoration: `updated_at` alone leaves rows written
+        in the same clock tick in an undefined order, and LIMIT/OFFSET over an
+        unstable sort returns some rows twice and skips others entirely. The sort
+        also matches ix_notebooks_user_id_updated_at, so this stays an index scan.
+        """
+        query = (
+            scope.order_by(Notebook.updated_at.desc(), Notebook.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
         result = await self.db_session.execute(query)
         return result.scalars().all()
 
-    async def count(self, user_id):
-        """Count the number of notebooks owned by a specific user."""
-        query = select(func.count()).where(
-            Notebook.user_id == user_id
-        )
+    async def count(self, scope: Select[tuple[Notebook]]) -> int:
+        """How many rows `scope` matches, ignoring paging.
 
+        Counted over the scope as a subquery rather than by rebuilding the filter, so
+        the total can never disagree with the page it describes.
+        """
+        query = select(func.count()).select_from(scope.order_by(None).subquery())
         result = await self.db_session.execute(query)
-
         return result.scalar_one()
 
-    async def create_notebook(self, user_id, name, description=None):
-        """Create a new notebook for a user."""
-        new_notebook = Notebook(user_id=user_id, name=name, description=description)
-        self.db_session.add(new_notebook)
-        await self.db_session.commit()
-        return new_notebook
-
-    async def get_notebook_by_id(self, notebook_id):
-        """Retrieve a notebook by its ID."""
-        query = select(Notebook).filter_by(id=notebook_id)
-        # TODO: Join with other tables to get additional details
-        result = await self.db_session.execute(query)
-        return result.scalars().first()
-
-    async def update_notebook(self, notebook_id, name=None, description=None):
-        """Update a notebook by its ID."""
-        notebook = await self.get_notebook_by_id(notebook_id)
-        if not notebook:
-            return None
-        if name is not None:
-            notebook.name = name
-
-        notebook.description = description
-
-        await self.db_session.commit()
-        await self.db_session.refresh(notebook)
+    async def create(
+        self, *, user_id: uuid.UUID, name: str, description: str | None
+    ) -> Notebook:
+        """Insert a notebook. The caller commits."""
+        notebook = Notebook(user_id=user_id, name=name, description=description)
+        self.db_session.add(notebook)
+        # Flush, not commit: the INSERT goes out now — which is what brings the
+        # server-side created_at/updated_at back — but the transaction stays open.
+        await self.db_session.flush()
         return notebook
 
-    async def delete_notebook(self, notebook_id):
-        """Delete a notebook by its ID."""
-        notebook = await self.get_notebook_by_id(notebook_id)
-        if not notebook:
-            return None
+    async def update(self, notebook: Notebook, changes: Mapping[str, Any]) -> Notebook:
+        """Apply `changes` to an already-loaded notebook. The caller commits.
+
+        Takes a mapping rather than keyword arguments so that "field absent" and
+        "field set to null" stay distinguishable: the handler builds it with
+        `exclude_unset=True`, and a key that is not in it is not touched.
+        """
+        for field, value in changes.items():
+            setattr(notebook, field, value)
+        await self.db_session.flush()
+        return notebook
+
+    async def delete(self, notebook: Notebook) -> None:
+        """Delete an already-loaded notebook. The caller commits.
+
+        Takes the object rather than an id because `OwnedNotebook` has already loaded
+        it — re-fetching would be a second query for a row we are holding.
+        """
         await self.db_session.delete(notebook)
-        await self.db_session.commit()
-        return notebook
+        await self.db_session.flush()
 
 
 def get_notebook_repository(session: SessionDep) -> NotebookRepository:
