@@ -3,9 +3,10 @@
 from collections.abc import AsyncIterator
 from typing import Annotated, Protocol, runtime_checkable
 
-from fastapi import Depends, Request
+from fastapi import Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from common.pagination import PageParams
 from config import Settings
 from services.identity import IdentityVerifier
 
@@ -37,6 +38,20 @@ MANAGED_CLIENTS: dict[str, str] = {
 def managed_clients(app) -> dict[str, ManagedClient]:
     """The live clients held by the running app, keyed by their health-check name."""
     return {name: getattr(app.state, attr) for name, attr in MANAGED_CLIENTS.items()}
+
+
+def get_pagination_params(
+    page: Annotated[int, Query(ge=1, description="The page number (1-based).")] = 1,
+    page_size: Annotated[int, Query(
+        ge=1, 
+        le=100, 
+        description="The number of items per page.")] = 10,
+) -> PageParams:
+    """The pagination parameters the caller requested, or the defaults."""
+    return PageParams(
+        page=page,
+        page_size=page_size,
+    )
 
 
 def get_settings_from_state(request: Request) -> Settings:
@@ -75,6 +90,7 @@ def get_identity_verifier(request: Request) -> IdentityVerifier | None:
     return request.app.state.identity_verifier
 
 
+PageParamsDep = Annotated[PageParams, Depends(get_pagination_params)]
 SettingsDep = Annotated[Settings, Depends(get_settings_from_state)]
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 VerifierDep = Annotated[IdentityVerifier | None, Depends(get_identity_verifier)]
