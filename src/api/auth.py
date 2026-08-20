@@ -6,7 +6,7 @@ from typing import Annotated
 
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
+from sqlalchemy import Select, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -164,7 +164,24 @@ async def owned_notebook(
 
     raise ApiError(404, NOTEBOOK_NOT_FOUND, "The requested notebook could not be found.")
 
+
 OwnedNotebook = Annotated[Notebook, Depends(owned_notebook)]
+
+
+def visible_notebooks(user: User) -> Select[tuple[Notebook]]:
+    """The notebooks `user` may see, as a statement for the caller to execute.
+
+    The list-side twin of `owned_notebook`. Ownership has two halves — "may I open
+    this one" and "which ones are mine" — and they have to agree: when sharing lands,
+    this becomes a join against the membership table on the same day `owned_notebook`
+    starts consulting it. Written at the call site instead, the second half is found
+    by memory rather than by grep, and the feature ships listing only owned rows.
+
+    Returns a Select rather than rows so paging and execution stay in the repository
+    while the decision stays here.
+    """
+    return select(Notebook).where(Notebook.user_id == user.id)
+
 
 # ── internals ─────────────────────────────────────────────────────────────────
 
