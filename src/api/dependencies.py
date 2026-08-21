@@ -9,6 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from common.pagination import PageParams
 from config import Settings
 from services.identity import IdentityVerifier
+from rag.retrieval.vector_store import VectorStore
+from services.storage import ObjectStorage
 
 
 @runtime_checkable
@@ -63,15 +65,15 @@ def get_settings_from_state(request: Request) -> Settings:
     return request.app.state.settings
 
 
-def get_database(request: Request):
+def get_database(request: Request) -> AsyncSession:
     return request.app.state.database
 
 
-def get_vector_store(request: Request):
+def get_vector_store(request: Request) -> VectorStore:
     return request.app.state.vector_store
 
 
-def get_storage(request: Request):
+def get_storage(request: Request) -> ObjectStorage:
     return request.app.state.storage
 
 
@@ -93,4 +95,6 @@ def get_identity_verifier(request: Request) -> IdentityVerifier | None:
 PageParamsDep = Annotated[PageParams, Depends(get_pagination_params)]
 SettingsDep = Annotated[Settings, Depends(get_settings_from_state)]
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
+StorageDep = Annotated[ObjectStorage, Depends(get_storage)]
+VectorStoreDep = Annotated[VectorStore, Depends(get_vector_store)]
 VerifierDep = Annotated[IdentityVerifier | None, Depends(get_identity_verifier)]
