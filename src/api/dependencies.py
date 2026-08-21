@@ -8,8 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.pagination import PageParams
 from config import Settings
-from services.identity import IdentityVerifier
 from rag.retrieval.vector_store import VectorStore
+from services.identity import IdentityVerifier
 from services.storage import ObjectStorage
 
 

@@ -69,9 +69,24 @@ class SourceRepository:
         result = await self.db_session.execute(query)
         return result.scalar_one()
 
-    async def find_by_content_hash(self, content_hash: str) -> Source | None:
+    async def is_duplicated(
+            self, 
+            notebook_id: uuid.UUID, 
+            content_hash: str
+        ) -> bool:
+        """Return True if a source with the same content hash already exists for the notebook."""
+        query = select(func.count()).select_from(
+            select(Source.id)
+            .where(Source.notebook_id == notebook_id, Source.content_hash == content_hash)
+            .order_by(None)
+            .subquery()
+        )
+        result = await self.db_session.execute(query)
+        return result.scalar_one() > 0
+
+    async def find_by_content_hash(self, notebook_id: uuid.UUID, content_hash: str) -> Source | None:
         """Return the source with the given content hash, or None if not found."""
-        query = select(Source).where(Source.content_hash == content_hash)
+        query = select(Source).where(Source.notebook_id == notebook_id, Source.content_hash == content_hash)
         result = await self.db_session.execute(query)
         return result.scalar_one_or_none()
 
