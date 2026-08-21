@@ -7,8 +7,7 @@ from datetime import datetime
 from sqlalchemy import CheckConstraint, DateTime, Enum, ForeignKey, Index, func
 from sqlalchemy.orm import Mapped, mapped_column
 
-from models.base import Base
-from models.user import JSON_LIST, enum_values
+from models.base import JSON_LIST, Base, enum_values
 
 
 def enum_check_clause(column: str, enum_class: type[enum.Enum]) -> str:
