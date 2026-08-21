@@ -138,6 +138,16 @@ class AuthSettings(BaseModel):
         return value
 
 
+class IngestionSettings(BaseModel):
+    """
+    Settings for the ingestion of source documents into the system. These settings
+    control the maximum file size and the maximum number of sources that can be
+    ingested into a single notebook.
+    """
+    max_file_size_mb: int = 50
+    max_sources_per_notebook: int = 50
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=(".env", ".env.local"),
@@ -160,6 +170,7 @@ class Settings(BaseSettings):
     llm: LLMSettings = Field(default_factory=LLMSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
     auth: AuthSettings = Field(default_factory=AuthSettings)
+    ingestion: IngestionSettings = Field(default_factory=IngestionSettings)
 
     @model_validator(mode="after")
     def _reject_dev_auth_in_production(self) -> "Settings":
