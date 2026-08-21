@@ -48,6 +48,22 @@ class SourceRepository:
         result = await self.db_session.execute(query)
         return result.scalars().all()
 
+    async def get_by_id(
+        self, scope: Select[tuple[Source]], source_id: uuid.UUID
+    ) -> Source | None:
+        """Return the source with the given ID, or None if not found or not visible.
+
+        The `scope` is a Select that already filters to the caller's notebook(s).
+        """
+        query = scope.where(Source.id == source_id)
+        result = await self.db_session.execute(query)
+        return result.scalar_one_or_none()
+
+    async def delete(self, source: Source, session: AsyncSession) -> None:
+        """Delete a source. The caller commits."""
+        await session.delete(source)
+        await session.flush()
+
     async def count(self, scope: Select[tuple[Source]]) -> int:
         """How many rows `scope` matches, ignoring paging.
 
@@ -84,9 +100,15 @@ class SourceRepository:
         result = await self.db_session.execute(query)
         return result.scalar_one() > 0
 
-    async def find_by_content_hash(self, notebook_id: uuid.UUID, content_hash: str) -> Source | None:
+    async def find_by_content_hash(
+            self, notebook_id: uuid.UUID, 
+            content_hash: str
+        ) -> Source | None:
         """Return the source with the given content hash, or None if not found."""
-        query = select(Source).where(Source.notebook_id == notebook_id, Source.content_hash == content_hash)
+        query = select(Source).where(
+            Source.notebook_id == notebook_id, 
+            Source.content_hash == content_hash
+        )
         result = await self.db_session.execute(query)
         return result.scalar_one_or_none()
 

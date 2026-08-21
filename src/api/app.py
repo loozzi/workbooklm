@@ -8,7 +8,7 @@ from fastapi import FastAPI
 
 from api.dependencies import managed_clients
 from api.errors import register_error_handlers
-from api.routes import health, me, notebooks
+from api.routes import health, me, notebooks, sources
 from config import Settings, get_settings
 from rag.retrieval.vector_store import VectorStore
 from services.database import Database
@@ -84,4 +84,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(health.router)
     app.include_router(me.router)
     app.include_router(notebooks.router)
+    app.include_router(sources.router)
     return app

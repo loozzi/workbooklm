@@ -23,6 +23,7 @@ from api.errors import (
 from config import Settings
 from models.admin_action import AdminAction, AdminActionTarget, AdminActionType
 from models.notebook import Notebook
+from models.source import Source
 from models.user import User, UserRole
 from services.identity import ExpiredTokenError, IdentityError, VerifiedIdentity
 
@@ -181,6 +182,18 @@ def visible_notebooks(user: User) -> Select[tuple[Notebook]]:
     while the decision stays here.
     """
     return select(Notebook).where(Notebook.user_id == user.id)
+
+
+def visible_sources(user: User) -> Select[tuple[Source]]:
+    """The sources `user` may see, as a statement for the caller to execute.
+
+    `Source` carries no owner column of its own (D18) — it is scoped by
+    `notebook_id` — so ownership is a join against `Notebook`, kept here rather
+    than in `repo.sources` per the no-user_id-comparison-outside-auth rule.
+    """
+    return select(Source).join(Notebook, Notebook.id == Source.notebook_id).where(
+        Notebook.user_id == user.id
+    )
 
 
 # ── internals ─────────────────────────────────────────────────────────────────
