@@ -144,8 +144,26 @@ class IngestionSettings(BaseModel):
     control the maximum file size and the maximum number of sources that can be
     ingested into a single notebook.
     """
+
     max_file_size_mb: int = 50
     max_sources_per_notebook: int = 50
+
+    # Which SourceType codes an *upload* may produce. This narrows what the code
+    # already supports; it cannot widen it. The formats themselves — and the map
+    # from a filename to one of them — live beside SourceType in models/source.py,
+    # because accepting an extension is only meaningful if a loader exists to read
+    # it, and that is a fact about the code rather than a knob for an operator.
+    #
+    # "web" is absent by construction: it is produced by URL submission, never by an
+    # upload.
+    allowed_source_types: list[str] = Field(default_factory=lambda: ["pdf", "text"])
+
+    @property
+    def max_file_size_bytes(self) -> int:
+        """The limit as the handler needs it. Configured in megabytes because that is
+        the unit an operator thinks in; compared in bytes because that is the unit a
+        request arrives in."""
+        return self.max_file_size_mb * 1024 * 1024
 
 
 class Settings(BaseSettings):
