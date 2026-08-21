@@ -1,16 +1,28 @@
 # /src/api/routes/sources.py
 
+import hashlib
 import uuid
 from datetime import datetime
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, UploadFile, status
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict
 
-from api.auth import CurrentUser, visible_sources
-from api.dependencies import SessionDep, StorageDep
-from api.errors import SOURCE_NOT_FOUND, ApiError, ErrorResponse
+from api.auth import CurrentUser, OwnedNotebook, visible_sources
+from api.dependencies import SessionDep, SettingsDep, StorageDep
+from api.errors import (
+    SOURCE_DUPLICATE,
+    SOURCE_LIMIT_REACHED,
+    SOURCE_NOT_FOUND,
+    SOURCE_TOO_LARGE,
+    SOURCE_UNSUPPORTED_TYPE,
+    SOURCE_UPLOAD_FAILED,
+    ApiError,
+    ErrorResponse,
+)
+from models.source import SourceStatus, source_type_for_filename
 from repo.sources import SourceDep
+from services.storage import ObjectStorage
 
 router = APIRouter(tags=["sources"])
 
@@ -29,6 +41,122 @@ class SourceResponse(BaseModel):
 
     created_at: datetime
     updated_at: datetime
+
+
+class SourceUploadResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    source_id: uuid.UUID
+    status: SourceStatus
+
+
+@router.post(
+    "/notebooks/{notebook_id}/sources",
+    response_model=SourceUploadResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+        status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
+        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+        status.HTTP_409_CONFLICT: {"model": ErrorResponse},
+        status.HTTP_411_LENGTH_REQUIRED: {"model": ErrorResponse},
+        status.HTTP_413_CONTENT_TOO_LARGE: {"model": ErrorResponse},
+        status.HTTP_422_UNPROCESSABLE_CONTENT: {"model": ErrorResponse},
+    },
+)
+async def upload_source(
+    file: UploadFile,
+    notebook: OwnedNotebook,
+    source_repo: SourceDep,
+    session: SessionDep,
+    settings: SettingsDep,
+    storage: StorageDep,
+) -> SourceUploadResponse:
+    """Validate and store an upload to a notebook owned by the current user.
+
+    This endpoint is a placeholder for Phase 3, when uploads will be validated and
+    processed before being committed to the notebook. For now, it simply returns the
+    notebook details.
+    """
+    file_size = None
+    if file.size is None:
+        file_size = len(await file.read())
+        await file.seek(0)  # Reset the file pointer after reading
+    else:
+        file_size = int(file.size)
+
+    if file_size > settings.ingestion.max_file_size_bytes:
+        raise ApiError(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            code=SOURCE_TOO_LARGE,
+            message=(
+                "Uploaded file exceeds the maximum allowed size of "
+                f"{settings.ingestion.max_file_size_mb} MB."
+            ),
+        )
+
+    # From the filename, not from file.content_type: the header is client-supplied
+    # and unverifiable. One lookup answers both "is this supported?" and "which
+    # loader reads it?", so the two can never disagree.
+    source_type = source_type_for_filename(file.filename)
+    if source_type is None or source_type.value not in settings.ingestion.allowed_source_types:
+        raise ApiError(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            code=SOURCE_UNSUPPORTED_TYPE,
+            message=f"Uploaded file '{file.filename}' is not a supported format.",
+        )
+
+    content_hash = hashlib.sha256(await file.read()).hexdigest()
+    await file.seek(0)
+    is_duplicated = await source_repo.is_duplicated(notebook.id, content_hash)
+    if is_duplicated:
+        raise ApiError(
+            status_code=status.HTTP_409_CONFLICT,
+            code=SOURCE_DUPLICATE,
+            message="A source with the same content already exists in this notebook.",
+        )
+
+    limit_reached = await source_repo.count_for_notebook(notebook.id) \
+                            >= settings.ingestion.max_sources_per_notebook
+    if limit_reached:
+        raise ApiError(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            code=SOURCE_LIMIT_REACHED,
+            message="The notebook has reached its source limit.",
+        )
+
+    try:
+        source_id = uuid.uuid4()
+        storage_key = ObjectStorage.key_for(notebook.id, source_id, file.filename)
+        await storage.put(storage_key, await file.read(), content_type=file.content_type)
+
+        source = await source_repo.create_pending(
+            source_id=source_id,
+            notebook_id=notebook.id,
+            filename=file.filename,
+            source_type=source_type,
+            content_hash=content_hash,
+            file_size_bytes=int(file_size),
+            storage_key=storage_key,
+        )
+
+        await session.commit()
+    except Exception as e:
+        await storage.delete(storage_key)
+
+        raise ApiError(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            code=SOURCE_UPLOAD_FAILED,
+            message="Failed to upload the source file.",
+            details={"error": str(e)},
+        ) from e
+
+    # TODO: In Phase 3, enqueue the source for processing here, and return a 202 Accepted
+
+    return SourceUploadResponse(
+        source_id=source.id,
+        status=source.status,
+    )
 
 
 @router.get(
