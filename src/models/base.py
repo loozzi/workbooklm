@@ -30,6 +30,18 @@ def enum_values(enum_class: type[enum.Enum]) -> list[str]:
     return [member.value for member in enum_class]
 
 
+def enum_check_clause(column: str, enum_class: type[enum.Enum]) -> str:
+    """SQL text for a `<column> IN (...)` CHECK clause, built from an enum's values so
+    the enum stays the single source of truth for the vocabulary a migration bakes in.
+
+    Lives here rather than beside its first caller because a hand-typed copy of the
+    vocabulary drifts the moment the enum changes, and every model that constrains an
+    enum column needs the same guarantee.
+    """
+    values = ", ".join(f"'{value}'" for value in enum_values(enum_class))
+    return f"{column} IN ({values})"
+
+
 class Base(DeclarativeBase):
     """The declarative base every ORM model inherits from.
 

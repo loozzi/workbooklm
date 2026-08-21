@@ -7,14 +7,7 @@ from datetime import datetime
 from sqlalchemy import CheckConstraint, DateTime, Enum, ForeignKey, Index, func
 from sqlalchemy.orm import Mapped, mapped_column
 
-from models.base import JSON_LIST, Base, enum_values
-
-
-def enum_check_clause(column: str, enum_class: type[enum.Enum]) -> str:
-    """SQL text for a `<column> IN (...)` CHECK clause, built from an enum's values so
-    the enum stays the single source of truth for the vocabulary a migration bakes in."""
-    values = ", ".join(f"'{value}'" for value in enum_values(enum_class))
-    return f"{column} IN ({values})"
+from models.base import JSON_LIST, Base, enum_check_clause, enum_values
 
 
 class AdminActionType(enum.StrEnum):
