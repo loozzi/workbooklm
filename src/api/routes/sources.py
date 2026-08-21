@@ -20,6 +20,7 @@ from api.errors import (
     ApiError,
     ErrorResponse,
 )
+from common.pagination import Page
 from models.source import SourceStatus, source_type_for_filename
 from repo.sources import SourceDep
 from services.storage import ObjectStorage
@@ -156,6 +157,29 @@ async def upload_source(
     return SourceUploadResponse(
         source_id=source.id,
         status=source.status,
+    )
+
+
+@router.get(
+    "/notebooks/{notebook_id}/sources",
+    response_model=Page[SourceResponse],
+    responses={
+        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+        status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
+        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+    },
+)
+async def list_sources(
+    notebook: OwnedNotebook,
+    source_repo: SourceDep,
+):
+    """List the sources for a notebook owned by the current user."""
+    sources = await source_repo.list_for_notebook(notebook.id)
+    return Page[SourceResponse](
+        items=[SourceResponse.model_validate(source) for source in sources],
+        total=len(sources),
+        page=1,
+        page_size=len(sources),
     )
 
 

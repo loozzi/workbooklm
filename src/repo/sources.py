@@ -21,6 +21,7 @@ from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import SessionDep
+from models.notebook import Notebook
 from models.source import Source, SourceStatus
 
 
@@ -58,6 +59,17 @@ class SourceRepository:
         query = scope.where(Source.id == source_id)
         result = await self.db_session.execute(query)
         return result.scalar_one_or_none()
+
+    async def list_for_notebook(self, notebook_id: uuid.UUID) -> Sequence[Source]:
+        """Return all sources for a notebook, newest first."""
+        query = (
+            select(Source)
+            .join(Notebook, Notebook.id == Source.notebook_id)
+            .where(Notebook.id == notebook_id)
+            .order_by(Source.updated_at.desc(), Source.id.desc())
+        )
+        result = await self.db_session.execute(query)
+        return result.scalars().all()
 
     async def delete(self, source: Source, session: AsyncSession) -> None:
         """Delete a source. The caller commits."""
