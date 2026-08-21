@@ -1,5 +1,7 @@
 # /src/api/errors.py
 
+from typing import Any
+
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -20,10 +22,18 @@ ADMIN_LAST_ACTIVE = "ADMIN_LAST_ACTIVE"
 
 NOTEBOOK_NOT_FOUND = "NOTEBOOK_NOT_FOUND"
 
+SOURCE_NOT_FOUND = "SOURCE_NOT_FOUND"
+SOURCE_TOO_LARGE = "SOURCE_TOO_LARGE"
+SOURCE_UNSUPPORTED_TYPE = "SOURCE_UNSUPPORTED_TYPE"
+SOURCE_LIMIT_REACHED = "SOURCE_LIMIT_REACHED"
+SOURCE_DUPLICATE = "SOURCE_DUPLICATE"
+SOURCE_UNAVAILABLE = "SOURCE_UNAVAILABLE"
+
 
 class ErrorDetail(BaseModel):
     code: str
     message: str
+    details: dict[str, Any] | None = None 
 
 
 class ErrorResponse(BaseModel):
@@ -40,18 +50,27 @@ class ApiError(Exception):
     — a human-readable string with no stable code for a client to branch on.
     """
 
-    def __init__(self, status_code: int, code: str, message: str) -> None:
+    def __init__(
+            self, 
+            status_code: int, 
+            code: str, 
+            message: str, 
+            details: dict[str, Any] | None = None
+        ) -> None:
         super().__init__(f"{code}: {message}")
         self.status_code = status_code
         self.code = code
         self.message = message
+        self.details = details
 
 
 async def api_error_handler(request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, ApiError)
     return JSONResponse(
         status_code=exc.status_code,
-        content=ErrorResponse(error=ErrorDetail(code=exc.code, message=exc.message)).model_dump(),
+        content=ErrorResponse(
+            error=ErrorDetail(code=exc.code, message=exc.message, details=exc.details)
+        ).model_dump(),
     )
 
 
