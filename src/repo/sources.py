@@ -1,0 +1,112 @@
+# /src/repo/sources.py
+"""
+Repository for Source objects.
+
+Two responsibilities are deliberately *not* here:
+
+- **Who may see what.** The scope arrives as a Select built by `api.auth`, so both
+  halves of ownership — "may I open this one" and "which ones are mine" — stay in
+  the one file that a reader greps when sharing lands.
+- **Committing.** Every method flushes; the handler commits. That is what lets a
+  delete and its audit row land in a single transaction, and it keeps a failure
+  after the write from leaving a committed change behind a 500.
+"""
+
+import uuid
+from collections.abc import Sequence
+from typing import Annotated
+
+from fastapi import Depends
+from sqlalchemy import Select, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from api.dependencies import SessionDep
+from models.source import Source, SourceStatus
+
+
+class SourceRepository:
+    """Reads and writes sources on one caller-owned session."""
+
+    def __init__(self, db_session: AsyncSession) -> None:
+        self.db_session = db_session
+
+    async def list_page(
+        self, scope: Select[tuple[Source]], *, limit: int, offset: int
+    ) -> Sequence[Source]:
+        """One page of `scope`, newest first.
+
+        The id is a tiebreak, not decoration: `updated_at` alone leaves rows written
+        in the same clock tick in an undefined order, and LIMIT/OFFSET over an
+        unstable sort returns some rows twice and skips others entirely. The sort
+        also matches ix_sources_notebook_id_updated_at, so this stays an index scan.
+        """
+        query = (
+            scope.order_by(Source.updated_at.desc(), Source.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        result = await self.db_session.execute(query)
+        return result.scalars().all()
+
+    async def count(self, scope: Select[tuple[Source]]) -> int:
+        """How many rows `scope` matches, ignoring paging.
+
+        Counted over the scope as a subquery rather than by rebuilding the filter, so
+        the total can never disagree with the page it describes.
+        """
+        query = select(func.count()).select_from(scope.order_by(None).subquery())
+        result = await self.db_session.execute(query)
+        return result.scalar_one()
+
+    async def count_for_notebook(self, notebook_id: uuid.UUID) -> int:
+        """How many sources belong to a notebook, ignoring paging."""
+        query = select(func.count()).select_from(
+            select(Source.id)
+            .where(Source.notebook_id == notebook_id)
+            .order_by(None)
+            .subquery()
+        )
+        result = await self.db_session.execute(query)
+        return result.scalar_one()
+
+    async def find_by_content_hash(self, content_hash: str) -> Source | None:
+        """Return the source with the given content hash, or None if not found."""
+        query = select(Source).where(Source.content_hash == content_hash)
+        result = await self.db_session.execute(query)
+        return result.scalar_one_or_none()
+
+    async def create_pending(
+            self, 
+            *, 
+            source_id: uuid.UUID, 
+            notebook_id: uuid.UUID, 
+            filename: str, 
+            source_type: str, 
+            content_hash: str, 
+            file_size_bytes: int, 
+            storage_key: str
+        ) -> Source:
+        """Insert a source in PENDING status. The caller commits."""
+        source = Source(
+            id=source_id,
+            notebook_id=notebook_id,
+            filename=filename,
+            source_type=source_type,
+            content_hash=content_hash,
+            file_size_bytes=file_size_bytes,
+            storage_key=storage_key,
+            status=SourceStatus.PENDING,
+        )
+        self.db_session.add(source)
+        # Flush, not commit: the INSERT goes out now — which is what brings the
+        # server-side created_at/updated_at back — but the transaction stays open.
+        await self.db_session.flush()
+        return source
+
+
+def get_source_repository(session: SessionDep) -> SourceRepository:
+    """A dependency that yields a SourceRepository on the caller's session."""
+    return SourceRepository(session)
+
+
+SourceDep = Annotated[SourceRepository, Depends(get_source_repository)]
