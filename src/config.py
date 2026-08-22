@@ -38,6 +38,10 @@ class QueueSettings(BaseModel):
     db: int = 0
     password: str | None = None
 
+    max_tries: int = 3
+    retry_delay_seconds: int = 5
+    job_timeout_seconds: int = 20
+
     @property
     def dsn(self) -> str:
         credentials = f":{quote_plus(self.password)}@" if self.password else ""

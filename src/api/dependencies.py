@@ -10,6 +10,7 @@ from common.pagination import PageParams
 from config import Settings
 from rag.retrieval.vector_store import VectorStore
 from services.identity import IdentityVerifier
+from services.queue import QueueClient
 from services.storage import ObjectStorage
 
 
@@ -33,6 +34,7 @@ class ManagedClient(Protocol):
 MANAGED_CLIENTS: dict[str, str] = {
     "postgres": "database",
     "qdrant": "vector_store",
+    "queue": "queue",
     "storage": "storage",
 }
 
@@ -76,6 +78,8 @@ def get_vector_store(request: Request) -> VectorStore:
 def get_storage(request: Request) -> ObjectStorage:
     return request.app.state.storage
 
+def get_queue(request: Request) -> QueueClient:
+    return request.app.state.queue
 
 async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
     """One session per request, closed when the request ends.
@@ -93,6 +97,7 @@ def get_identity_verifier(request: Request) -> IdentityVerifier | None:
 
 
 PageParamsDep = Annotated[PageParams, Depends(get_pagination_params)]
+QueueDep = Annotated[QueueClient, Depends(get_queue)]
 SettingsDep = Annotated[Settings, Depends(get_settings_from_state)]
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 StorageDep = Annotated[ObjectStorage, Depends(get_storage)]

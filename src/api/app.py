@@ -13,6 +13,7 @@ from config import Settings, get_settings
 from rag.retrieval.vector_store import VectorStore
 from services.database import Database
 from services.identity import build_identity_verifier
+from services.queue import QueueClient
 from services.storage import ObjectStorage
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,7 @@ def _build_clients(app: FastAPI, settings: Settings) -> None:
         collection_prefix=settings.qdrant.collection_prefix,
     )
     app.state.storage = ObjectStorage(settings.storage)
+    app.state.queue = QueueClient(settings.queue)
 
 
 @asynccontextmanager
