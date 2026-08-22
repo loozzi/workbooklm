@@ -6,11 +6,11 @@ import uuid
 import structlog
 from arq import Retry
 
-from config import Settings
+from config import get_settings
 from models.source import SourceStatus, SourceType
 from repo.sources import SourceRepository
 
-settings = Settings()
+settings = get_settings()
 
 log = structlog.get_logger(__name__)
 
