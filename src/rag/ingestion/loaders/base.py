@@ -19,7 +19,7 @@ class LoaderProtocol(Protocol):
     nothing. The worker runs loaders in a thread when it needs to yield.
     """
 
-    def load(self, file_path: Path, metadata: SourceMetadata) -> LoadedDocument:
+    def load(self, file_path: Path, metadata: SourceMetadata, *args, **kwargs) -> LoadedDocument:
         """Parse the file at `file_path` into a LoadedDocument.
 
         `file_path` is a local path: the caller has already downloaded the object
@@ -28,5 +28,17 @@ class LoaderProtocol(Protocol):
 
         Raises:
             LoaderError: The file cannot be parsed. Never an HTTP exception.
+        """
+        ...
+
+    def fetch(self, url: str, metadata: SourceMetadata, *args, **kwargs) -> LoadedDocument:
+        """Fetch the file at `url` and parse it into a LoadedDocument.
+
+        A loader that implements this method is responsible for downloading the file
+        from the URL, parsing it, and returning a LoadedDocument. This is used for
+        source types that are not local files, such as web pages or APIs.
+
+        Raises:
+            LoaderError: The file cannot be fetched or parsed. Never an HTTP exception.
         """
         ...

@@ -1,7 +1,8 @@
 # /src/rag/ingestion/chunkers/base.py
 
 
-from typing import AsyncIterator, Protocol
+from collections.abc import AsyncIterator
+from typing import Protocol
 
 from src.rag.schemas import LoadedDocument
 

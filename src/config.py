@@ -168,6 +168,12 @@ class IngestionSettings(BaseModel):
     # upload.
     allowed_source_types: list[str] = Field(default_factory=lambda: ["pdf", "text"])
 
+    fetch_method: Literal["crawl4ai", "jina", "manual"] = "manual"
+    jina_api_key: str | None = None
+    fetch_timeout_seconds: int = 15
+    max_fetch_size_mb: int = 10
+    max_fetch_redirects: int = 5
+    
     @property
     def max_file_size_bytes(self) -> int:
         """The limit as the handler needs it. Configured in megabytes because that is
