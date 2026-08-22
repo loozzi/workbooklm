@@ -4,9 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-WorkbookLM — a NotebookLM-style RAG system. Phase 1 of 9 (see the roadmap in [README.md](README.md)):
-infrastructure, config, storage, migrations, auth and `/health` are implemented; most of `src/rag/`,
-`eval/` and `scripts/` are empty placeholder files waiting on later phases. An empty file there is a
+WorkbookLM — a NotebookLM-style RAG system. Phase 1 of 7, with 8–9 as future work (see the roadmap
+in [README.md](README.md)): infrastructure, config, storage, migrations, auth, `/health`, notebooks
+and the sources API are implemented, and ingestion is being written now on `feature/ingestion` —
+`rag/ingestion/` has the loader protocol and the PDF/text/web loaders. `rag/retrieval/`,
+`rag/generation/`, `eval/` and `scripts/` are still empty placeholder files. An empty file there is a
 planned module, not a bug.
 
 ## Commands
@@ -94,16 +96,30 @@ These are rules, not preferences (`docs/software-architecture.md` §10):
 - `src/api/errors.py` — every 4xx is `{"error": {"code", "message"}}` via `ApiError`, never
   `HTTPException`. Clients branch on the code (`AUTH_TOKEN_EXPIRED` → refresh and retry;
   `AUTH_INVALID_TOKEN` → sign out), so add a constant rather than reusing a near-match.
+- `src/models/source.py` — `SourceType`, `EXTENSION_TO_SOURCE_TYPE` (whose keys *are* the set of
+  uploadable formats) and `SourceStatus`, whose terminal success state is `processed`; `completed`
+  belongs to jobs, and keeping the two words apart is what makes a log line unambiguous. Uploads and
+  URLs share this one table: a web source's `filename` is the URL, its `content_hash` is the SHA-256
+  of the **normalized URL** rather than of any content, and its `storage_key` is reserved at submit
+  and written by the worker after the fetch. `POST /notebooks/{id}/add-url` is the submission path
+  (architecture.md D22–D24 has the reasoning; `/sources` stays multipart-only).
 - `src/services/identity.py` — the word "Firebase" stays in this file. `DevIdentityVerifier` accepts
   `dev:<email>` (and `dev-expired:<email>` to test the refresh path), which is what keeps the suite
   and CLIs free of a network and a Firebase project.
 
 ### Interfaces are `typing.Protocol`
 
-`LoaderProtocol`, `ChunkerProtocol`, `RerankerProtocol`, `ObjectStorageProtocol`, `IdentityVerifier`,
-`UsageSink`. Structural, not ABCs — implementations inherit nothing and test doubles are any object
-with the right shape. Adding a source type, chunker, reranker or identity provider means an
-implementation plus a line in the selector/`dependencies.py`, never a branch in a route handler.
+Written today: `LoaderProtocol` (`rag/ingestion/loaders/base.py`), `ChunkerProtocol`
+(`rag/ingestion/chunkers/base.py`), `IdentityVerifier` (`services/identity.py`). `RerankerProtocol`
+and `UsageSink` are specified in the docs but not written yet. There is **no** `ObjectStorageProtocol`
+— object storage is one concrete boto3 class (`services/storage.py`), because MinIO and S3 differ by
+an endpoint setting rather than by behavior.
+
+Structural, not ABCs — a test double is any object with the right shape. Naming the protocol as a
+base class (as `PdfLoader` does) is allowed and makes an unimplemented method fail at instantiation,
+but nothing depends on it, and it does not check that your signature still matches. Adding a source
+type, chunker, reranker or identity provider means an implementation plus a line in the
+selector/`dependencies.py`, never a branch in a route handler.
 
 ## Database
 
@@ -123,7 +139,9 @@ implementation plus a line in the selector/`dependencies.py`, never a branch in 
 - Every file starts with a `# /path/from/repo/root.py` comment.
 - Comments explain *why*, especially why an alternative was rejected. Match that density — this
   codebase is unusually commented on purpose.
-- ruff: line length 100, py313, `E,F,I,UP,B,SIM`, first-party `api config eval models rag services`.
+- ruff: line length 100, py313, `E,F,I,UP,B,SIM`, first-party
+  `api common config eval models rag repo services` (`workers` is missing from that list in
+  `ruff.toml`, so its imports currently sort as third-party).
 - Commits: Conventional Commits with a scope — `feat(auth):`, `fix(auth):`, `docs:`. Work happens on
   `feature/*` branches merged to `main` by PR.
 - Plans and specs from the superpowers workflow live in `docs/superpowers/plans/` and
