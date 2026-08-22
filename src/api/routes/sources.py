@@ -9,7 +9,7 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict
 
 from api.auth import CurrentUser, OwnedNotebook, visible_sources
-from api.dependencies import SessionDep, SettingsDep, StorageDep
+from api.dependencies import QueueDep, SessionDep, SettingsDep, StorageDep
 from api.errors import (
     SOURCE_DUPLICATE,
     SOURCE_LIMIT_REACHED,
@@ -72,6 +72,7 @@ async def upload_source(
     session: SessionDep,
     settings: SettingsDep,
     storage: StorageDep,
+    queue: QueueDep,
 ) -> SourceUploadResponse:
     """Validate and store an upload to a notebook owned by the current user.
 
@@ -152,8 +153,8 @@ async def upload_source(
             details={"error": str(e)},
         ) from e
 
-    # TODO: In Phase 3, enqueue the source for processing here, and return a 202 Accepted
-
+    await queue.enqueue_job(func_name="ingest_source", source_id=str(source.id))
+    
     return SourceUploadResponse(
         source_id=source.id,
         status=source.status,

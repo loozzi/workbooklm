@@ -22,6 +22,11 @@ class QueueClient:
     def dsn(self) -> str:
         return self._settings.dsn
 
+    @classmethod
+    def get_redis_settings(cls, settings: QueueSettings) -> RedisSettings:
+        """Return the RedisSettings used to connect to the Redis server."""
+        return RedisSettings.from_dsn(settings.dsn)
+
     async def connect(self) -> None:
         """Connect to the Redis server. Calling it again is a no-op."""
         # The ARQ worker connects lazily on first use, so we don't need to do anything here.

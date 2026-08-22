@@ -60,6 +60,12 @@ class SourceRepository:
         result = await self.db_session.execute(query)
         return result.scalar_one_or_none()
 
+    async def get_source_by_id(self, source_id: uuid.UUID) -> Source | None:
+        """Return the source with the given ID, or None if not found."""
+        query = select(Source).where(Source.id == source_id)
+        result = await self.db_session.execute(query)
+        return result.scalar_one_or_none()
+
     async def list_for_notebook(self, notebook_id: uuid.UUID) -> Sequence[Source]:
         """Return all sources for a notebook, newest first."""
         query = (
@@ -151,6 +157,14 @@ class SourceRepository:
         # server-side created_at/updated_at back — but the transaction stays open.
         await self.db_session.flush()
         return source
+
+    async def set_status(
+        self, source: Source, status: SourceStatus, *, error_message: str | None = None
+    ) -> None:
+        """Change a source's status. The caller commits."""
+        source.status = status
+        source.error_message = error_message
+        await self.db_session.flush()
 
 
 def get_source_repository(session: SessionDep) -> SourceRepository:
