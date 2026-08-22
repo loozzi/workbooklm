@@ -144,4 +144,14 @@ class Source(TimestampMixin, Base):
         # the duplicate check.
         UniqueConstraint("notebook_id", "content_hash", name="notebook_content_hash"),
         Index("ix_sources_notebook_id_status", "notebook_id", "status"),
+        # The source list's sort, not decoration. Every listing is
+        # `WHERE notebook_id = ? ORDER BY updated_at DESC, id DESC` under
+        # LIMIT/OFFSET, and without this the database sorts the whole notebook
+        # on every page. `id` is in the index because it is the tiebreak: an
+        # index that stops at updated_at leaves rows written in the same clock
+        # tick unordered, which is what makes an OFFSET page repeat one row and
+        # skip another. Stored ascending even though the query reads descending
+        # — both keys are reversed together, so Postgres and SQLite walk this
+        # index backwards rather than needing a DESC copy of it.
+        Index("ix_sources_notebook_id_updated_at", "notebook_id", "updated_at", "id"),
     )
