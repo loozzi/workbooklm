@@ -66,6 +66,17 @@ def _shared_processors() -> list[Processor]:
     ]
 
 
+def _drop_uvicorn_color_message(_logger: object, _name: str, event_dict: dict) -> dict:
+    """uvicorn attaches an ANSI-coloured duplicate of its own message as `extra`.
+
+    ExtraAdder faithfully surfaces it, so every uvicorn startup line ends up carrying
+    a second copy of itself full of escape codes. Dropped here rather than by
+    dropping ExtraAdder, which is how a library's *genuine* context reaches the log.
+    """
+    event_dict.pop("color_message", None)
+    return event_dict
+
+
 def _renderer(settings: Settings) -> Processor:
     """Resolve `format` — including "auto", which is the only value that needs to
     read `environment`, and the reason this lives here instead of on LoggingSettings.
@@ -114,7 +125,11 @@ def configure_logging(settings: Settings, *, force: bool = False) -> None:
     formatter = structlog.stdlib.ProcessorFormatter(
         # ExtraAdder surfaces logger.info(..., extra={...}) from a library as real
         # keys; without it that context is silently discarded at the renderer.
-        foreign_pre_chain=[structlog.stdlib.ExtraAdder(), *shared],
+        foreign_pre_chain=[
+            structlog.stdlib.ExtraAdder(),
+            _drop_uvicorn_color_message,
+            *shared,
+        ],
         processors=[
             structlog.stdlib.ProcessorFormatter.remove_processors_meta,
             _renderer(settings),
@@ -136,5 +151,10 @@ def configure_logging(settings: Settings, *, force: bool = False) -> None:
 
     for name, level in settings.logging.library_levels.items():
         logging.getLogger(name).setLevel(level)
+
+    # warnings.warn() writes to stderr on its own, outside logging entirely — a
+    # qdrant version-mismatch warning would be the one unstructured line in an
+    # otherwise JSON stream. This routes them through the py.warnings logger instead.
+    logging.captureWarnings(True)
 
     _configured = True

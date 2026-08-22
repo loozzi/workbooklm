@@ -17,6 +17,7 @@ def main() -> None:
         host=settings.api_host,
         port=settings.api_port,
         reload=settings.debug,
+        log_config=None,
     )
 
 

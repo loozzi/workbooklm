@@ -2,9 +2,12 @@
 
 from typing import Any
 
+import structlog
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+
+log = structlog.get_logger(__name__)
 
 # Auth error codes. A client branches on these, not on the status: 401 with
 # AUTH_TOKEN_EXPIRED means refresh the token and retry once, 401 with
@@ -68,6 +71,11 @@ class ApiError(Exception):
 
 async def api_error_handler(request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, ApiError)
+    # info, not warning: a 404 or a 401 is the API working as designed, and a level
+    # that shouts about ordinary client mistakes trains people to filter it out. The
+    # code is a key rather than prose so "how often is AUTH_TOKEN_EXPIRED raised" is
+    # a query. request_id, method and path come from the request-context middleware.
+    log.info("api.error", code=exc.code, status_code=exc.status_code)
     return JSONResponse(
         status_code=exc.status_code,
         content=ErrorResponse(
