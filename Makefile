@@ -73,6 +73,9 @@ api: ## Run the API with reload: make api port=8080 host=0.0.0.0
 	cd src && WORKBOOKLM_API_HOST=$(or $(host),$(API_HOST)) WORKBOOKLM_API_PORT=$(or $(port),$(API_PORT)) \
 		uv run python main.py
 
+worker: ## Run the ingestion worker: make worker port=8080 host=
+	cd src && uv run arq workers.settings.WorkerSettings
+
 clean: ## Delete caches (__pycache__, .pytest_cache, .ruff_cache)
 	@find . -path ./src/.venv -prune -o -name __pycache__ -type d -print0 \
 		| xargs -0 -r rm -rf
