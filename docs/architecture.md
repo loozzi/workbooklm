@@ -280,11 +280,11 @@ The audit trail that pays for admin's reach (D19). One row per action an admin t
 | source_type | ENUM('pdf','web','text') | NOT NULL | Determines loader + chunker selection. Stored as VARCHAR + CHECK rather than a native PostgreSQL enum, so the same DDL renders on the in-memory SQLite the unit suite runs on; the CHECK clause is generated from the Python enum (`enum_check_clause`) rather than hand-typed, because a literal `IN (...)` list is a copy of the vocabulary that nothing keeps in sync |
 | content_hash | VARCHAR(64) | NOT NULL | SHA-256. Of the **file bytes** for an upload; of the **normalized URL** for a web source (§6.2, D23) |
 | file_size_bytes | BIGINT | NOT NULL, ≥ 0 | Checked against `ingestion.max_file_size_mb` on upload. `0` at submit time for a web source — nothing has been fetched yet — and rewritten by the worker to the size of the archived page |
-| storage_key | VARCHAR(500) | NOT NULL | `{notebook_id}/{source_id}/{filename}` for an upload, written *before* the row is committed; `{notebook_id}/{source_id}/source.html` for a web source, reserved at submit and written by the worker after the fetch (§4.3) |
+| storage_key | VARCHAR(500) | NOT NULL | `{notebook_id}/{source_id}/{filename}` for an upload, written *before* the row is committed. For a web source the *directory* is fixed at submit and the leaf depends on what the fetch returned — `source.html` or `source.md` (§4.3, §5.1) — so the worker may correct this column when it writes the archive |
 | status | ENUM | NOT NULL, default 'pending' | See SourceStatus below |
 | error_message | TEXT | NULLABLE | Populated on failure |
 | chunk_count | INTEGER | NOT NULL, default 0, ≥ 0 | `0` until the worker finishes. NOT NULL because "not ingested yet" and "unknown" are the same fact here, and a nullable counter makes every reader handle a state that never means anything different |
-| metadata_json | JSONB | NULLABLE | Source-level facts worth keeping after the LoadedDocument is discarded. `page_count`, `title` for a PDF; `url`, `final_url`, `title`, `content_type`, `fetched_at`, `content_sha256` for a web source |
+| metadata_json | JSONB | NULLABLE | Source-level facts worth keeping after the LoadedDocument is discarded. `page_count`, `title` for a PDF; `url`, `final_url`, `title`, `content_type`, `fetch_method`, `fetched_at`, `content_sha256` for a web source |
 | created_at | TIMESTAMP(tz) | NOT NULL, default now() | |
 | updated_at | TIMESTAMP(tz) | NOT NULL, auto-update | |
 
@@ -427,16 +427,18 @@ bucket: workbooklm-uploads
 │   ├── {source_id}/
 │   │   └── {original_filename}        # Upload: the raw file, untouched
 │   ├── {source_id}/
-│   │   └── source.html                # Web source: the fetched page, unmodified
+│   │   └── source.html                # Web source (manual): the page, unmodified
+│   ├── {source_id}/
+│   │   └── source.md                  # Web source (jina / crawl4ai): Markdown, as returned
 │   └── ...
 ```
 
-Uploads keep their original filename for debuggability; the `{source_id}` directory prevents name collisions. Web sources use the fixed leaf `source.html` instead, because their `filename` is a URL — slashes, query strings and percent-escapes are not a path segment, and a key derived from one would be neither readable nor stable.
+Uploads keep their original filename for debuggability; the `{source_id}` directory prevents name collisions. Web sources use a fixed leaf instead, because their `filename` is a URL — slashes, query strings and percent-escapes are not a path segment, and a key derived from one would be neither readable nor stable. Which leaf depends on the fetch method (§5.1): `source.html` when the bytes are HTML, `source.md` when the reader already returned Markdown. The extension is not decoration — it is what tells a later reader, and the presigned download, what the archived bytes actually are.
 
 Two writes, two orders, one rule — *the bytes exist before anything points at them*:
 
 - **Upload:** object first, row second. A failure in between leaves an invisible orphan blob rather than a visible row pointing at nothing.
-- **Web source:** the row is committed with a `storage_key` that has no object behind it yet, and the worker writes it after the fetch. The gap is real and bounded by the job: while `status` is `pending` or `processing`, `GET /sources/{id}/download` has nothing to sign and answers `409` rather than a presigned URL to a 404.
+- **Web source:** the row is committed with a `storage_key` that has no object behind it yet, and the worker writes it after the fetch — correcting the leaf first if the method returned Markdown. The gap is real and bounded by the job: while `status` is `pending` or `processing`, `GET /sources/{id}/download` has nothing to sign and answers `409` rather than a presigned URL to a 404, which is also why rewriting the key in that window is safe.
 
 The bucket structure mirrors the relational hierarchy, so deleting a notebook is a single `delete_prefix({notebook_id}/)`.
 
@@ -524,28 +526,42 @@ class LoaderProtocol(Protocol):
 | Loader | Library | Key Behavior |
 |---|---|---|
 | PdfLoader | PyMuPDF (fitz) | Extracts text block-by-block preserving reading order. Detects headings via font size heuristics. Extracts tables as structured objects. Tracks page numbers per block. Falls back to OCR (Tesseract via pytesseract) for scanned pages with low text density. |
-| WebLoader | httpx + trafilatura | `fetch()` retrieves the page (below); `load()` runs trafilatura over the archived HTML — strips nav, footer, ads and cookie banners, preserves the `<h1>`–`<h6>` hierarchy as heading blocks, and reads `<title>`, meta description and canonical URL into the LoadedDocument. |
+| WebLoader | httpx + trafilatura, optionally Jina Reader or Crawl4AI | `fetch()` retrieves the page through one of three methods (below); `load()` parses whatever was archived — trafilatura over HTML (strips nav, footer, ads and cookie banners, keeps the `<h1>`–`<h6>` hierarchy), or the heading structure directly when the method already returned Markdown. |
 | TextLoader | chardet + built-in | Detects encoding via chardet. Normalizes line endings. Splits on double newlines as paragraph boundaries. |
 
 #### Fetching a web source
 
-`WebLoader` is the only loader whose input does not exist when the job starts. It owns the retrieval as well as the parse (D24):
+`WebLoader` is the only loader whose input does not exist when the job starts. It owns the retrieval as well as the parse (D24), and retrieval has **three interchangeable methods** (D25) because "read this page" is not one problem:
+
+| Method | How | Costs | Use it when |
+|---|---|---|---|
+| `manual` *(default)* | httpx GET → raw HTML → trafilatura | None. No third party, no browser, ~200ms | The page ships its content in the HTML. Most articles, docs and papers |
+| `crawl4ai` | Headless Chromium renders the page, returns cleaned Markdown | A browser per fetch: seconds, hundreds of MB of RAM, a much larger local attack surface | The HTML is an empty shell and the text arrives by JavaScript |
+| `jina` | GET `https://r.jina.ai/{url}` → Markdown | **The URL and the page content pass through a third party.** Network dependency, rate limits, possibly a key | Rendering is needed but running a browser is not wanted — and the content is not sensitive |
 
 ```python
-class FetchedPage(BaseModel):
-    """What one HTTP GET produced. Lives in rag/schemas.py, like every other
-    type that crosses the rag/ boundary."""
+class WebLoaderMethod(enum.StrEnum):
+    MANUAL = "manual"
+    CRAWL4AI = "crawl4ai"
+    JINA = "jina"
 
-    url: str                  # the FINAL url, after redirects — what was actually read
-    content: bytes            # the raw response body, archived unmodified
-    content_type: str | None
+
+class FetchedPage(BaseModel):
+    """What one fetch produced, by whichever method. Lives in rag/schemas.py,
+    like every other type that crosses the rag/ boundary."""
+
+    url: str                      # the FINAL url, after redirects — what was actually read
+    content: bytes                # exactly what came back, archived unmodified
+    content_type: str | None      # "text/html" | "text/markdown" — decides how load() parses
+    method: WebLoaderMethod       # which one produced this, recorded on the source
 
 
 class WebLoader:
-    def fetch(self, url: str) -> FetchedPage:
-        """GET the page with httpx. Synchronous, like every loader method (§5.1).
+    def fetch(self, url: str, method: WebLoaderMethod | None = None) -> FetchedPage:
+        """Retrieve the page. `method` defaults to ingestion.fetch_method.
 
-        Raises LoaderError — never an HTTP exception — for:
+        Every method, not just `manual`, raises LoaderError — never an HTTP
+        exception — for:
           - a scheme other than http/https
           - a host resolving to a loopback, link-local, private or reserved
             address, re-checked on every redirect hop (a block that only
@@ -554,16 +570,24 @@ class WebLoader:
           - a body exceeding ingestion.max_fetch_size_mb, enforced while
             streaming rather than from Content-Length, which is a claim
           - more than ingestion.max_fetch_redirects hops
-          - a non-2xx status, or a content type that is not HTML or text
+          - a non-2xx status, or a content type that is neither HTML nor text
         """
 
     def load(self, file_path: Path, metadata: SourceMetadata) -> LoadedDocument:
-        """Parse the ARCHIVED page. LoaderProtocol's signature, unchanged."""
+        """Parse the ARCHIVED page. LoaderProtocol's signature, unchanged.
+
+        Branches on what is in the file, not on how it got there: HTML goes
+        through trafilatura; Markdown is parsed for its heading structure
+        directly, because a reader that already produced `## Heading` has done
+        the work trafilatura would be guessing at.
+        """
 ```
 
-The split is what keeps a re-ingest honest. The worker writes `content` to the source's `storage_key` before parsing, so `load()` always reads a file that is already durable; re-running ingestion reproduces the page as it was on the day it was added, instead of silently substituting a page that has since changed. It is also the only reason `GET /sources/{id}/download` can return anything for a web source.
+**Three methods, one archive.** The worker writes `content` to object storage before parsing, whatever produced it, so `load()` always reads a durable file and a re-ingest reproduces the page as it was on the day it was added rather than silently substituting a page that has since changed. It is also the only reason `GET /sources/{id}/download` can return anything for a web source. What differs is the leaf name: `source.html` for `manual`, `source.md` for a method that returned Markdown. The API reserves the `.html` default at submit; the worker corrects `storage_key` when it writes, which is safe because nothing can read the key while the source is still `pending` (§4.3). `metadata_json.fetch_method` records which method produced the archive — without it, "why does this source have no headings" is unanswerable six weeks later.
 
-`fetch()` performs network I/O from inside `rag/`, and that is allowed: the dependency rule (§3.1) forbids `fastapi` and `sqlalchemy` under `rag/`, not I/O. This class still touches no database, no object storage and no request context. Reading a document is what a loader is for — for a web page, where the document lives is the only thing that differs, and the rules that govern getting it (timeouts, redirect policy, size cap, address blocklist, user agent) belong beside the parser that depends on them rather than copied into every caller.
+**Choosing a method.** `ingestion.fetch_method` sets the default and the `method` argument overrides it per call. Automatic escalation — `manual` first, retry with the configured fallback when the extracted text comes back implausibly short for a page that returned 200 — is the intended behavior and is *(planned)*; until it lands, a JavaScript-only page fails visibly as a source with almost no chunks rather than quietly re-fetching.
+
+`fetch()` performs network I/O from inside `rag/`, and that is allowed: the dependency rule (§3.1) forbids `fastapi` and `sqlalchemy` under `rag/`, not I/O. This class still touches no database, no object storage and no request context. Reading a document is what a loader is for — for a web page, where the document lives is the only thing that differs, and the rules that govern getting it (timeouts, redirect policy, size cap, address blocklist, user agent) belong beside the parser that depends on them rather than copied into every caller. `crawl4ai` and the Jina client are **optional dependencies**: importing them lazily inside their branch keeps a worker that only ever uses `manual` from installing Chromium.
 
 #### ChunkerProtocol
 
@@ -1637,7 +1661,10 @@ A `dsn`/`url` is a computed property on the group that owns the parts, never a s
 | `max_file_size_mb` | 50 | Configured in MB because that is the unit an operator thinks in; compared in bytes through the `max_file_size_bytes` property, because that is the unit a request arrives in |
 | `max_sources_per_notebook` | 50 | |
 | `allowed_source_types` | `["pdf", "text"]` | Narrows what the code already supports; it cannot widen it. `"web"` is absent by construction — it is produced by URL submission, never by an upload |
-| `fetch_timeout_seconds` *(planned)* | 15 | Total budget for one page fetch |
+| `fetch_method` *(planned)* | `"manual"` | Default retrieval method: `manual` \| `crawl4ai` \| `jina` (§5.1). A per-call argument overrides it |
+| `jina_base_url` *(planned)* | `https://r.jina.ai/` | Only read when the method is `jina` |
+| `jina_api_key` *(planned)* | `None` | Blank means the anonymous tier and its rate limit |
+| `fetch_timeout_seconds` *(planned)* | 15 | Total budget for one page fetch. `crawl4ai` needs a larger one than `manual` — a browser render is seconds, not milliseconds |
 | `max_fetch_size_mb` *(planned)* | 10 | Response body cap for a web source |
 | `max_fetch_redirects` *(planned)* | 5 | |
 | `fetch_user_agent` *(planned)* | `WorkbookLM/1.0` | Honest identification. A site that blocks it is a fetch failure to report, not something to disguise |
@@ -1847,6 +1874,8 @@ tests/
 | Privilege lockout | Admins cannot demote themselves; the last active admin cannot be demoted (§6.2) | Unchanged |
 | File upload validation | Extension check + size limit (`ingestion.max_file_size_mb`, 50MB) + per-notebook source cap. The client's `Content-Type` is ignored | Add virus scanning (ClamAV), content sniffing that agrees with the extension |
 | Server-side request forgery | `POST /notebooks/{id}/add-url` is the one place a user makes the server fetch an address they chose. The API accepts only `http`/`https`; the fetch itself (`WebLoader.fetch`, §5.1) refuses loopback, link-local, private and reserved addresses, **re-checked on every redirect hop**, caps the body while streaming, and caps redirect count. It runs in the worker, not the API process | Egress allowlist or an outbound proxy if URL ingestion is ever opened to untrusted users |
+| Third-party page readers | `fetch_method = "jina"` sends the submitted URL to `r.jina.ai` and the page content comes back through it. That is data egress to a party who is not in any other part of this system, so it is a per-deployment choice with a default of `manual`, and it is recorded per source in `metadata_json.fetch_method` | Keep it off for anything private. If it is on, say so where users add sources — the URL they paste leaves the deployment |
+| Headless browser | `fetch_method = "crawl4ai"` runs Chromium on untrusted pages inside the worker: a renderer, a JS engine and whatever the page chooses to execute. The address blocklist also stops protecting on its own here, since script inside the page issues its own requests | Run the browser in its own container with no network route to internal services, not beside the worker |
 | SQL injection | Prevented by SQLAlchemy ORM | No raw SQL queries anywhere |
 | Cypher injection *(Phase 8)* | All Cypher uses parameterized queries (`$notebook_id`, `$entities`); no string interpolation of user input, including entity names | Same rule; additionally never expose a raw-Cypher endpoint to clients |
 | Graph data isolation *(Phase 8)* | Every node carries `notebook_id`; every query is scoped by it, and the notebook is ownership-checked before the query runs (D18) | Unchanged — `user_id` scoping in Cypher would duplicate a check already made upstream |
@@ -1941,7 +1970,7 @@ User uploads PDF via React UI
   └─ React: poll sees status "processed", updates source panel
 ```
 
-**A URL source (`POST /notebooks/{id}/add-url`) differs in exactly four places.** The route validates and normalizes the URL instead of a file, hashes that string instead of bytes, and writes the row with `file_size_bytes = 0` and a `storage_key` that has no object behind it yet. The worker then does the write the upload path did before the commit: `WebLoader.fetch(url)` → `storage.put(storage_key, page.content)` → update `file_size_bytes` and `metadata_json` → parse the archived file. Everything from `IngestionService.ingest()` onward — chunking, embedding, upsert, status, polling — is byte-for-byte the same code path.
+**A URL source (`POST /notebooks/{id}/add-url`) differs in exactly four places.** The route validates and normalizes the URL instead of a file, hashes that string instead of bytes, and writes the row with `file_size_bytes = 0` and a `storage_key` that has no object behind it yet. The worker then does the write the upload path did before the commit: `WebLoader.fetch(url, method)` → `storage.put(storage_key, page.content)` → update `storage_key`, `file_size_bytes` and `metadata_json` → parse the archived file. Everything from `IngestionService.ingest()` onward — chunking, embedding, upsert, status, polling — is byte-for-byte the same code path.
 
 ### 9.2 Question & Answer (Read Path)
 
@@ -2081,6 +2110,7 @@ Key architectural decisions and their rationale, for interview reference.
 | D22 | URL submission gets its own endpoint, `POST /notebooks/{id}/add-url` | One `POST /sources` branching on Content-Type (the original design); a `?type=url` flag on the same path | FastAPI derives the body parser from the handler signature — `file: UploadFile` *is* multipart. Serving JSON from the same path means reading the raw `Request` and dispatching by hand, which erases the generated OpenAPI schema for both halves and puts two validation paths in one function. The two endpoints share one service function, which is also what UC-2's bulk ingest calls, so the duplication is a route decorator and nothing else. |
 | D23 | A web source's `content_hash` is the SHA-256 of its **normalized URL**; duplicate *content* is accepted | Hash the fetched bytes (fetch inline at submit); insert first and re-hash after the fetch; no dedup at all for web sources | Deduplication has to answer at submit time, and the only thing the request carries is the URL. Hashing bytes means fetching inside the request — slow, third-party, and an SSRF surface in the API process. Re-hashing after the fetch means the worker discovers a unique-constraint violation on a row the user was already told was accepted, and then has to invent a status for it. So the accepted cost is named rather than hidden: the same article under two URLs, or a page that also exists as an uploaded PDF, is ingested twice and will be cited twice. In exchange, "I already added this link" — the duplicate a user actually means — is caught before anything is fetched. The fetched bytes are still hashed into `metadata_json.content_sha256`, so the duplication is at least visible to a later query. |
 | D24 | `WebLoader` owns the HTTP fetch (httpx); the worker owns the archive write | The worker fetches and hands the loader a file; the loader takes a URL string and parses lazily | The rules that govern retrieving a page — timeouts, redirect policy, size cap, private-address blocklist, user agent — are properties of reading a web page, and they belong beside the parser that depends on them rather than in the worker, where the next caller (`eval/`, a CLI backfill) would reimplement them slightly differently. httpx under `rag/` breaks nothing: §3.1 forbids `fastapi` and `sqlalchemy`, and the loader still touches no database and no object storage. Keeping `load(file_path, metadata)` unchanged is the other half — the worker archives the bytes first and parses the archive, so a re-ingest reproduces the original page instead of silently substituting whatever the URL serves today. |
+| D25 | Web retrieval is a **method** on `WebLoader` — `manual` (httpx), `crawl4ai` (headless browser), `jina` (third-party reader) — with `manual` as the default | One method only (httpx + trafilatura); always render with a browser; a separate `JinaLoader`/`Crawl4AILoader` class per method | The three differ in *how the bytes are obtained*, not in what a loaded document is, so a separate loader class per method would duplicate the URL validation, the address blocklist, the size cap and the archive contract three times, and `_select_loader` would have to branch on something that is not `source_type`. Keeping one loader and one enum also means the choice is recorded per source (`metadata_json.fetch_method`) instead of being implied by which class ran. `manual` is the default because it is the only one with no browser and no third party: `crawl4ai` costs a Chromium process per fetch and gives page JavaScript a renderer inside the worker, and `jina` sends the URL and the page content to someone else. Both are real capabilities for JavaScript-only pages, and both are opt-in for reasons that belong in §8.5 rather than in a default. |
 
 ---
 

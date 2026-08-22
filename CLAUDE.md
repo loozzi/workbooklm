@@ -103,6 +103,11 @@ These are rules, not preferences (`docs/software-architecture.md` §10):
   of the **normalized URL** rather than of any content, and its `storage_key` is reserved at submit
   and written by the worker after the fetch. `POST /notebooks/{id}/add-url` is the submission path
   (architecture.md D22–D24 has the reasoning; `/sources` stays multipart-only).
+- `src/rag/ingestion/loaders/web_loader.py` — `fetch()` has three interchangeable methods,
+  `manual` (httpx, the default) / `crawl4ai` (headless browser) / `jina` (third-party reader),
+  and `load()` parses whatever was archived. Adding a method is a branch in `fetch()` plus an
+  enum member, never a new loader class — the loader still returns one `LoadedDocument`, and
+  the guards (address blocklist, size cap, redirect cap) must apply to every method (D25).
 - `src/services/identity.py` — the word "Firebase" stays in this file. `DevIdentityVerifier` accepts
   `dev:<email>` (and `dev-expired:<email>` to test the refresh path), which is what keeps the suite
   and CLIs free of a network and a Firebase project.

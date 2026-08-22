@@ -291,9 +291,9 @@ Steps 8 and 9 are in that order deliberately: the bytes exist before any row poi
 
 | Step | System |
 |---|---|
-| W1 | `WebLoader.fetch(url)` — httpx GET with timeout, redirect cap, response-size cap, and refusal of loopback/private/link-local addresses on every hop |
-| W2 | PUT the raw page to `storage_key`; update `file_size_bytes`, `metadata_json` (`final_url`, `title`, `content_type`, `fetched_at`, `content_sha256`) |
-| W3 | `WebLoader.load(archived_file, metadata)` — trafilatura strips nav/footer/ads/cookie banners |
+| W1 | `WebLoader.fetch(url, method)` — one of three methods (D25), defaulting to `ingestion.fetch_method`: `manual` (httpx → HTML), `crawl4ai` (headless Chromium → Markdown), `jina` (`r.jina.ai` → Markdown). Every method enforces the same guards: timeout, redirect cap, response-size cap, and refusal of loopback/private/link-local addresses on every hop |
+| W2 | PUT what came back to object storage — leaf `source.html` or `source.md` depending on the method; update `storage_key`, `file_size_bytes`, `metadata_json` (`final_url`, `title`, `content_type`, `fetch_method`, `fetched_at`, `content_sha256`) |
+| W3 | `WebLoader.load(archived_file, metadata)` — trafilatura over HTML, or the Markdown's own headings when the reader already produced them |
 | W4 | RecursiveChunker → embed → upsert to Qdrant → status `processed` |
 
 **Alternative Flows:**
@@ -982,12 +982,12 @@ sequenceDiagram
     Q->>W: Dequeue ingest_source(source_id)
     W->>DB: UPDATE status → processing + COMMIT
 
-    W->>WEB: WebLoader.fetch(url) — httpx GET
-    Note over W,WEB: Refuse private/loopback addresses on every<br/>redirect hop; cap body size; cap redirects
+    W->>WEB: WebLoader.fetch(url, method)<br/>manual: httpx · crawl4ai: headless browser · jina: r.jina.ai
+    Note over W,WEB: Every method: refuse private/loopback addresses<br/>on every redirect hop; cap body size; cap redirects
     WEB-->>W: 200 text/html (final_url after redirects)
 
-    W->>OS: PUT {notebook_id}/{source_id}/source.html
-    W->>DB: UPDATE file_size_bytes, metadata_json<br/>(final_url, title, content_type, fetched_at)
+    W->>OS: PUT {notebook_id}/{source_id}/source.html|.md
+    W->>DB: UPDATE storage_key, file_size_bytes, metadata_json<br/>(final_url, title, content_type, fetch_method, fetched_at)
 
     W->>RAG: IngestionService.ingest(archived_file, metadata)
     RAG->>RAG: WebLoader.load() → trafilatura strips boilerplate
@@ -1395,13 +1395,19 @@ flowchart TD
     UPDATE_STATUS --> DETECT{source_type}
 
     DETECT -->|PDF / Text| DOWNLOAD[Download storage_key\nfrom object storage → /tmp]
-    DETECT -->|Web| FETCH[WebLoader.fetch url\nhttpx: timeout, redirect cap,\nsize cap, private-address refusal]
-    FETCH --> ARCHIVE[PUT raw page → storage_key\nUpdate file_size_bytes + metadata_json\nfinal_url, title, content_type, fetched_at]
+    DETECT -->|Web| METHOD{ingestion.fetch_method}
+    METHOD -->|manual| F_MANUAL[httpx GET → HTML]
+    METHOD -->|crawl4ai| F_C4A[Headless Chromium → Markdown]
+    METHOD -->|jina| F_JINA[GET r.jina.ai/url → Markdown]
+    F_MANUAL --> FETCH[Shared guards: timeout, redirect cap,\nsize cap, private-address refusal]
+    F_C4A --> FETCH
+    F_JINA --> FETCH
+    FETCH --> ARCHIVE[PUT bytes → source.html or source.md\nUpdate storage_key + file_size_bytes + metadata_json\nfinal_url, title, content_type, fetch_method, fetched_at]
     ARCHIVE --> DOWNLOAD
 
     DOWNLOAD --> SELECT_LOADER{Select loader}
     SELECT_LOADER -->|PDF| PDF_LOAD[PdfLoader.load]
-    SELECT_LOADER -->|Web| WEB_LOAD[WebLoader.load\ntrafilatura boilerplate strip]
+    SELECT_LOADER -->|Web| WEB_LOAD[WebLoader.load\nHTML → trafilatura\nMarkdown → its own headings]
     SELECT_LOADER -->|Text| TXT_LOAD[TextLoader.load\ndetect encoding]
 
     PDF_LOAD --> HAS_TABLES{Document has tables?}
@@ -1688,6 +1694,14 @@ classDiagram
         +str url
         +bytes content
         +str content_type
+        +WebLoaderMethod method
+    }
+
+    class WebLoaderMethod {
+        <<enumeration>>
+        MANUAL
+        CRAWL4AI
+        JINA
     }
 
     class ChunkConfig {
@@ -1760,9 +1774,14 @@ classDiagram
     }
 
     class WebLoader {
-        +fetch(url) FetchedPage
+        +fetch(url, method) FetchedPage
         +load(file_path, metadata) LoadedDocument
+        -_fetch_manual(url) FetchedPage
+        -_fetch_crawl4ai(url) FetchedPage
+        -_fetch_jina(url) FetchedPage
     }
+
+    WebLoader ..> WebLoaderMethod
 
     class TextLoader {
         +load(file_path, metadata) LoadedDocument
@@ -2700,6 +2719,8 @@ graph TB
 The API process and worker process are separate OS processes sharing no memory. They communicate exclusively through Redis (job queue) and PostgreSQL (state). This avoids GIL contention and lets them scale independently — multiple worker replicas can drain the queue faster without touching the API.
 
 Within each process, concurrency is async (asyncio). The API handles many concurrent HTTP requests on a single event loop. The worker runs up to `max_jobs` (default: 3) concurrent ingestion tasks. All external I/O (DB queries, Qdrant calls, Ollama requests, LLM API calls) uses async clients so the event loop is never blocked.
+
+**`crawl4ai` changes that arithmetic and is the reason it is not the default.** `max_jobs = 3` with the `manual` fetch method means three HTTP requests in flight; with `crawl4ai` it means up to three headless Chromium instances in the worker container, each of which costs hundreds of megabytes and seconds of CPU, and none of which the asyncio event loop can overlap the way it overlaps socket reads. A deployment that turns `crawl4ai` on should lower `max_jobs`, raise `job_timeout_seconds`, and give the browser its own container (architecture.md §8.5) — otherwise a batch of three JavaScript-heavy pages is enough to make the worker look hung.
 
 **Phase 8 addition — queue separation.** Graph jobs run on a *separate ARQ queue* consumed by the same worker process, with its own lower concurrency limit (default 2) and a longer timeout (1800s vs. 600s). The separation exists because the two workloads have opposite characteristics: ingestion is embedding-bound, bounded, and blocks a user who is watching a spinner; graph extraction is LLM-bound, unbounded in cost, and blocks nobody. A shared queue would let a batch of graph jobs delay the ingestion the user is actually waiting on. On the read path, `GraphRetriever` runs *concurrently* with `HybridSearch` under `asyncio.gather` with a traversal timeout, so graph latency is bounded by the vector path rather than added to it.
 
