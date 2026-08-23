@@ -190,3 +190,19 @@ class FetchedPage(BaseModel):
         what a Markdown archive is called.
         """
         return ".html" if (self.content_type or "").endswith("html") else ".md"
+
+
+class ChunkConfig(BaseModel):
+    """The rules a chunker obeys, injected rather than read from the environment.
+
+    `rag/` reads no settings of its own (CLAUDE.md, enforced constraint 2): the
+    worker maps `config.IngestionSettings` onto this and hands it over, which is
+    also what lets a test drive a 1-byte size cap without touching a .env file.
+    The defaults mirror `IngestionSettings` so `eval/` and a CLI backfill behave
+    like production without repeating the mapping.
+    """
+
+    chunk_size: int = 512
+    chunk_overlap: int = 64
+    min_chunk_size: int = 50
+    tokenizer: str = "cl100k_base"

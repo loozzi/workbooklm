@@ -173,6 +173,11 @@ class IngestionSettings(BaseModel):
     fetch_timeout_seconds: int = 15
     max_fetch_size_mb: int = 10
     max_fetch_redirects: int = 5
+
+    chunk_size: int = 512
+    chunk_overlap: int = 64
+    min_chunk_size: int = 50
+    tokenizer: str = "cl100k_base"
     
     @property
     def max_file_size_bytes(self) -> int:
