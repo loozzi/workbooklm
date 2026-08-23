@@ -118,3 +118,75 @@ class LoadedDocument(BaseModel):
         loader filters or a test constructs a document by hand.
         """
         return any(block.block_type is BlockType.TABLE for block in self.blocks)
+
+
+# ---------------------------------------------------------------------------
+# Web fetch I/O (architecture.md D24, D25)
+# ---------------------------------------------------------------------------
+
+
+class WebLoaderMethod(enum.StrEnum):
+    """How the bytes of a web page were obtained.
+
+    Here rather than in `web_loader.py` because `FetchedPage` carries one, and a
+    type that crosses the `rag/` boundary may not depend on the module that
+    happens to produce it. `config.IngestionSettings.fetch_method` mirrors these
+    values as a Literal — an operator sets a string, the engine works in this enum.
+    """
+
+    MANUAL = "manual"
+    CRAWL4AI = "crawl4ai"
+    JINA = "jina"
+
+
+class WebFetchConfig(BaseModel):
+    """The rules a fetch obeys, injected rather than read from the environment.
+
+    `rag/` reads no settings of its own (CLAUDE.md, enforced constraint 2): the
+    worker maps `config.IngestionSettings` onto this and hands it over, which is
+    also what lets a test drive a 1-byte size cap without touching a .env file.
+    The defaults mirror `IngestionSettings` so `eval/` and a CLI backfill behave
+    like production without repeating the mapping.
+    """
+
+    method: WebLoaderMethod = WebLoaderMethod.MANUAL
+    timeout_seconds: float = 15.0
+    max_size_mb: int = 10
+    max_redirects: int = 5
+    jina_api_key: str | None = None
+    # Sent on every request. A blank or browser-impersonating agent is what gets a
+    # crawler blocked; naming the tool is what lets an operator whose site we read
+    # find out who we are.
+    user_agent: str = "WorkbookLM/0.1 (+https://github.com/workbooklm)"
+
+    @property
+    def max_size_bytes(self) -> int:
+        return self.max_size_mb * 1024 * 1024
+
+
+class FetchedPage(BaseModel):
+    """What one fetch produced, by whichever method (D25).
+
+    The bytes are handed back unmodified so the worker can archive them before
+    anything parses them: `load()` then always reads a durable file, and a
+    re-ingest reproduces the page as it was on the day it was added rather than
+    silently substituting whatever the URL serves today.
+    """
+
+    # The FINAL url, after redirects — what was actually read, which is not
+    # necessarily what was submitted.
+    url: str
+    content: bytes
+    # "text/html" | "text/markdown" — decides how `load()` parses the archive, and
+    # therefore which leaf name the worker gives it (`source.html` / `source.md`).
+    content_type: str | None = None
+    method: WebLoaderMethod
+
+    @property
+    def suffix(self) -> str:
+        """The archive's file extension, which is the only thing `load()` needs.
+
+        Derived here rather than in the worker so the two cannot disagree about
+        what a Markdown archive is called.
+        """
+        return ".html" if (self.content_type or "").endswith("html") else ".md"

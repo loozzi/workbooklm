@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Protocol
 
-from rag.schemas import LoadedDocument, SourceMetadata
+from rag.schemas import FetchedPage, LoadedDocument, SourceMetadata
 
 
 class LoaderProtocol(Protocol):
@@ -31,14 +31,36 @@ class LoaderProtocol(Protocol):
         """
         ...
 
-    def fetch(self, url: str, metadata: SourceMetadata, *args, **kwargs) -> LoadedDocument:
-        """Fetch the file at `url` and parse it into a LoadedDocument.
 
-        A loader that implements this method is responsible for downloading the file
-        from the URL, parsing it, and returning a LoadedDocument. This is used for
-        source types that are not local files, such as web pages or APIs.
+
+class FetcherProtocol(Protocol):
+    """Retrieve a document that does not exist as a file when the job starts.
+
+    Separate from `LoaderProtocol` rather than a fourth method on it, because a PDF
+    and a text file have nothing to fetch: folding it in would force every loader to
+    carry a stub that raises, and `hasattr(loader, "fetch")` would stop meaning
+    anything. `WebLoader` implements both — it owns the retrieval as well as the
+    parse (D24) — and it is the only implementation today.
+
+    Async, unlike `load()`. Parsing is CPU-bound and an `async def` there would be a
+    lie that still blocks the event loop; a fetch is I/O the caller's loop genuinely
+    wants to yield on, and a headless-browser backend is async-only.
+
+    The caller archives `FetchedPage.content` to object storage and then calls
+    `load()` on the archived file. Fetching and parsing stay separate so a re-ingest
+    reproduces the document as it was retrieved, rather than silently substituting
+    whatever the URL serves that day.
+    """
+
+    async def fetch(self, url: str, *args, **kwargs) -> FetchedPage:
+        """Retrieve the bytes at `url`, unmodified, plus what is needed to parse them.
+
+        Implementations own the rules of retrieval — timeout, redirect policy, size
+        cap, private-address blocklist, user agent — because those are properties of
+        reading that kind of document, and a caller left to supply them would get
+        them slightly different every time.
 
         Raises:
-            LoaderError: The file cannot be fetched or parsed. Never an HTTP exception.
+            LoaderError: The document cannot be fetched. Never an HTTP exception.
         """
         ...
