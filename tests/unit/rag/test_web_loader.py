@@ -237,6 +237,16 @@ def test_an_html_archive_keeps_the_pages_heading_structure(tmp_path):
     assert any(b.block_type is BlockType.HEADING for b in document.blocks)
 
 
+def test_a_loaded_document_carries_the_url_it_was_actually_read_from(tmp_path):
+    """Without this, a web chunk's `url` has nothing correct to be set to."""
+    path = tmp_path / "source.html"
+    path.write_bytes(PAGE)
+
+    document = WebLoader().load(path, metadata("https://example.com/final"))
+
+    assert document.url == "https://example.com/final"
+
+
 def test_a_markdown_archive_is_parsed_directly(tmp_path):
     """A reader that already produced `## Heading` did the work trafilatura guesses at."""
     path = tmp_path / "source.md"

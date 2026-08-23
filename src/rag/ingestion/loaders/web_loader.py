@@ -336,6 +336,10 @@ class WebLoader(LoaderProtocol, FetcherProtocol):
             # No pages: a web page is one continuous document, and section_path is
             # what a citation points at instead.
             page_count=None,
+            # The URL actually read (after redirects) — threaded from metadata.url
+            # rather than re-derived, since it is already computed by fetch() and a
+            # web chunk's `url` has nothing correct to be set to without it.
+            url=metadata.url,
             warnings=[],
         )
 

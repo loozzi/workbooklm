@@ -38,9 +38,13 @@ class LoaderError(RAGError):
     """A source could not be parsed into blocks."""
 
 
-# `RAGError` lives here rather than in a `rag/exceptions.py` because `LoaderError` is
-# the only subtype that exists so far and a module holding one class is scaffolding
-# ahead of need. Split it out when ChunkerError/EmbeddingError/VectorStoreError land.
+class ChunkerError(RAGError):
+    """A chunk is missing a field its source_type requires (§9, chunk-metadata-contract.md)."""
+
+
+# `RAGError` lives here rather than in a `rag/exceptions.py` because splitting it out
+# for two subtypes is scaffolding ahead of need. Split it out when
+# EmbeddingError/VectorStoreError land too.
 
 
 # ---------------------------------------------------------------------------
@@ -105,6 +109,10 @@ class LoadedDocument(BaseModel):
     blocks: list[ContentBlock] = Field(default_factory=list)
     title: str | None = None
     page_count: int | None = None
+    # The URL actually read (after redirects), for web sources only. None for pdf/text.
+    # A chunker (or IngestionService, until one exists) copies this onto every chunk
+    # so a web chunk's `url` has something correct to be set to.
+    url: str | None = None
     # Degradations that did not justify failing the load — a page with no extractable
     # text, a table pass that gave up. The worker surfaces these; a silent partial
     # parse is the failure mode that gets noticed weeks later as a missing answer.
@@ -190,6 +198,37 @@ class FetchedPage(BaseModel):
         what a Markdown archive is called.
         """
         return ".html" if (self.content_type or "").endswith("html") else ".md"
+
+
+class Chunk(BaseModel):
+    """One chunker output, carrying the provenance a citation and a Qdrant point need.
+
+    `source_type` reuses `SourceMetadata`'s Literal, not a fresh string — one
+    vocabulary, not two that can drift.
+
+    `section_path` has no default of `[]`. A default that fills in silently is
+    exactly how "empty for half your chunks" happens invisibly — a chunker that
+    forgets to propagate it would produce valid, passing `Chunk` objects with
+    garbage citations. Making it required forces every construction site to
+    consciously decide what belongs there, even when the honest answer is an empty
+    list for a flat .txt file.
+
+    `page_number` and `url` default to `None` — they are genuinely absent for two of
+    the three source types, and `validate_chunk` (chunkers/base.py) is what enforces
+    they are present for the one each belongs to.
+
+    `chunk_index` is zero-based and always present: it is the second half of the
+    deterministic Qdrant point ID (D4, `UUID5(namespace, source_id + chunk_index)`),
+    so its type and presence matter beyond this chunk alone.
+    """
+
+    source_id: uuid.UUID
+    source_type: Literal["pdf", "web", "text"]
+    chunk_index: int
+    text: str
+    section_path: list[str]
+    page_number: int | None = None
+    url: str | None = None
 
 
 class ChunkConfig(BaseModel):
