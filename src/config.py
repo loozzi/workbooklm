@@ -95,6 +95,7 @@ class StorageSettings(BaseModel):
 class EmbeddingSettings(BaseModel):
     provider: Literal["openai", "ollama", "gemini"] = "ollama"
     base_url: str | None = "http://localhost:11434"
+    api_key: str | None = None
     model: str = "qwen3-embedding"
     dimensions: int = 1536
 
