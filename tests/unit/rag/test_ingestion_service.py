@@ -31,6 +31,30 @@ class StubChunker:
         return self._chunks
 
 
+DIMENSION = 4
+
+
+class StubEmbeddingService:
+    """An EmbeddingService double: returns a fixed-size vector per text."""
+
+    async def abatch_embed(self, texts: list[str], dimension: int) -> list[list[float]]:
+        return [[0.0] * dimension for _ in texts]
+
+
+class StubVectorStore:
+    """A VectorStore double: records calls instead of talking to Qdrant."""
+
+    def __init__(self) -> None:
+        self.ensured: list[tuple] = []
+        self.upserted: list[tuple] = []
+
+    async def ensure_collection(self, notebook_id, dense_size: int) -> None:
+        self.ensured.append((notebook_id, dense_size))
+
+    async def upsert_chunks(self, notebook_id, chunks, vectors) -> None:
+        self.upserted.append((notebook_id, chunks, vectors))
+
+
 def text_metadata(source_id: uuid.UUID) -> SourceMetadata:
     return SourceMetadata(source_id=source_id, source_type="text", filename="notes.txt")
 
@@ -46,7 +70,11 @@ def write(tmp_path: Path, name: str, content: bytes) -> Path:
 
 
 def service() -> IngestionService:
-    return IngestionService(embedding_service=None, vector_store=None)
+    return IngestionService(
+        embedding_service=StubEmbeddingService(),
+        vector_store=StubVectorStore(),
+        embedding_dimension=DIMENSION,
+    )
 
 
 async def test_ingest_returns_every_chunk_the_chunker_produces_once_validated(tmp_path):
@@ -58,7 +86,11 @@ async def test_ingest_returns_every_chunk_the_chunker_produces_once_validated(tm
     ]
 
     result = await service().ingest(
-        path, text_metadata(source_id), ChunkConfig(), chunker=StubChunker(chunks)
+        path,
+        text_metadata(source_id),
+        ChunkConfig(),
+        chunker=StubChunker(chunks),
+        notebook_id=uuid.uuid4(),
     )
 
     assert result == chunks
@@ -73,7 +105,11 @@ async def test_ingest_raises_chunker_error_on_the_first_invalid_chunk(tmp_path):
 
     with pytest.raises(ChunkerError, match="page_number"):
         await service().ingest(
-            path, text_metadata(source_id), ChunkConfig(), chunker=StubChunker([good, bad])
+            path,
+            text_metadata(source_id),
+            ChunkConfig(),
+            chunker=StubChunker([good, bad]),
+            notebook_id=uuid.uuid4(),
         )
 
 
@@ -88,7 +124,7 @@ async def test_a_web_chunk_missing_its_url_is_filled_in_from_the_document_before
     )
 
     (result,) = await service().ingest(
-        path, meta, ChunkConfig(), chunker=StubChunker([chunk])
+        path, meta, ChunkConfig(), chunker=StubChunker([chunk]), notebook_id=uuid.uuid4()
     )
 
     assert result.url == "https://example.com/final"

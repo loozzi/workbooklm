@@ -200,6 +200,13 @@ class FetchedPage(BaseModel):
         return ".html" if (self.content_type or "").endswith("html") else ".md"
 
 
+# A fixed, arbitrary UUID (generated once via uuid.uuid4()) used as the UUID5
+# namespace for Chunk.point_id. It only needs to be constant and stable, not
+# semantically tied to what it hashes — reusing uuid.NAMESPACE_URL would work
+# too, but borrows a "this is a URL" connotation for a value that isn't one.
+_CHUNK_POINT_ID_NAMESPACE = uuid.UUID("8cc2d933-9052-466d-82ea-534d34eead1e")
+
+
 class Chunk(BaseModel):
     """One chunker output, carrying the provenance a citation and a Qdrant point need.
 
@@ -229,6 +236,19 @@ class Chunk(BaseModel):
     section_path: list[str]
     page_number: int | None = None
     url: str | None = None
+
+    @property
+    def point_id(self) -> uuid.UUID:
+        """The deterministic Qdrant point ID (§4.2, D4).
+
+        The namespace is a constant so the same source_id + chunk_index always
+        produces the same point_id, which is what lets an upsert overwrite an
+        existing chunk instead of creating a duplicate.
+        """
+        return uuid.uuid5(
+            _CHUNK_POINT_ID_NAMESPACE,
+            f"{self.source_id}:{self.chunk_index}",
+        )
 
 
 class ChunkConfig(BaseModel):
