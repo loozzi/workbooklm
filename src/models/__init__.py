@@ -8,6 +8,7 @@ as "drop this table" in the generated migration.
 
 from models.admin_action import AdminAction, AdminActionTarget, AdminActionType
 from models.base import Base, TimestampMixin
+from models.ingestion_job import IngestionJob
 from models.notebook import Notebook
 from models.source import Source
 from models.user import User, UserRole
@@ -17,6 +18,7 @@ __all__ = [
     "AdminActionTarget",
     "AdminActionType",
     "Base",
+    "IngestionJob",
     "Notebook",
     "TimestampMixin",
     "Source",
