@@ -307,23 +307,24 @@ The audit trail that pays for admin's reach (D19). One row per action an admin t
 
 A dedicated `url` column would be NULL for two of the three source types and would still not hold more than one of these three.
 
-#### ingestion_jobs *(planned — not yet implemented)*
+#### ingestion_jobs
 
 | Column | Type | Constraints | Notes |
 |---|---|---|---|
 | id | UUID | PK, default uuid4 | |
-| source_id | UUID | FK → sources.id, NOT NULL | One row per ingestion attempt |
-| status | ENUM | NOT NULL, default 'queued' | See JobStatus below |
-| retry_count | INTEGER | NOT NULL, default 0 | Incremented on each retry |
+| source_id | UUID | FK → sources.id, NOT NULL, ON DELETE CASCADE | One row per ingestion **attempt**, not one row per source |
+| status | ENUM | NOT NULL | See JobStatus below |
+| retry_count | INTEGER | NOT NULL, default 0 | This attempt's ordinal (ARQ's `job_try` at the time), not a running total |
 | max_retries | INTEGER | NOT NULL, default 3 | |
-| error_message | TEXT | NULLABLE | Last error message |
+| error_message | TEXT | NULLABLE | This attempt's error, if any |
+| error_type | VARCHAR(64) | NULLABLE | Exception class name, e.g. `LoaderError` — same convention as `llm_calls.error_type` |
 | queued_at | TIMESTAMP(tz) | NOT NULL, default now() | |
 | started_at | TIMESTAMP(tz) | NULLABLE | Set when worker picks up job |
-| completed_at | TIMESTAMP(tz) | NULLABLE | Set on success or final failure |
+| completed_at | TIMESTAMP(tz) | NULLABLE | Set on success or this attempt's final failure |
 
 **JobStatus enum:** `queued` → `running` → `completed` | `failed` | `dead` (exceeded max_retries)
 
-**Not in the code yet, and the reason is worth stating.** Today the API enqueues straight to ARQ after committing the source row, and every fact this table would hold already exists somewhere: the attempt counter is ARQ's `job_try`, the retry schedule is `Retry(defer=...)`, and the outcome a user can see is `sources.status` + `sources.error_message`. The table earns its place when something needs *history across attempts* — how long each try took, what the first error was as opposed to the last, which sources were left `pending` because the enqueue failed after the commit (UC-1a E2). Until then it would be a second copy of state Redis already owns, kept in sync by hand.
+**Why this earns its place now (D26).** The reasoning above held as long as nothing needed history *across* attempts. That stopped being true once the error taxonomy work needed to tell a corrupt-PDF's first failure apart from its last: `job_try` and `sources.error_message` are both overwritten in place on every retry, so once a second attempt runs, what the first attempt's error was becomes unrecoverable. `ingestion_jobs` fixes that by giving every attempt its own row — `error_message`/`error_type` per attempt, queryable from Postgres for a future admin view — at the cost this table was deferred to avoid: a second copy of per-attempt state, written by hand instead of owned by Redis. That cost is worth paying because the thing being kept in sync is per-attempt *history*, which Redis discards the moment a job finishes; ARQ's `job_try` only ever describes the attempt in flight.
 
 #### chat_sessions
 
@@ -2111,6 +2112,7 @@ Key architectural decisions and their rationale, for interview reference.
 | D23 | A web source's `content_hash` is the SHA-256 of its **normalized URL**; duplicate *content* is accepted | Hash the fetched bytes (fetch inline at submit); insert first and re-hash after the fetch; no dedup at all for web sources | Deduplication has to answer at submit time, and the only thing the request carries is the URL. Hashing bytes means fetching inside the request — slow, third-party, and an SSRF surface in the API process. Re-hashing after the fetch means the worker discovers a unique-constraint violation on a row the user was already told was accepted, and then has to invent a status for it. So the accepted cost is named rather than hidden: the same article under two URLs, or a page that also exists as an uploaded PDF, is ingested twice and will be cited twice. In exchange, "I already added this link" — the duplicate a user actually means — is caught before anything is fetched. The fetched bytes are still hashed into `metadata_json.content_sha256`, so the duplication is at least visible to a later query. |
 | D24 | `WebLoader` owns the HTTP fetch (httpx); the worker owns the archive write | The worker fetches and hands the loader a file; the loader takes a URL string and parses lazily | The rules that govern retrieving a page — timeouts, redirect policy, size cap, private-address blocklist, user agent — are properties of reading a web page, and they belong beside the parser that depends on them rather than in the worker, where the next caller (`eval/`, a CLI backfill) would reimplement them slightly differently. httpx under `rag/` breaks nothing: §3.1 forbids `fastapi` and `sqlalchemy`, and the loader still touches no database and no object storage. Keeping `load(file_path, metadata)` unchanged is the other half — the worker archives the bytes first and parses the archive, so a re-ingest reproduces the original page instead of silently substituting whatever the URL serves today. |
 | D25 | Web retrieval is a **method** on `WebLoader` — `manual` (httpx), `crawl4ai` (headless browser), `jina` (third-party reader) — with `manual` as the default | One method only (httpx + trafilatura); always render with a browser; a separate `JinaLoader`/`Crawl4AILoader` class per method | The three differ in *how the bytes are obtained*, not in what a loaded document is, so a separate loader class per method would duplicate the URL validation, the address blocklist, the size cap and the archive contract three times, and `_select_loader` would have to branch on something that is not `source_type`. Keeping one loader and one enum also means the choice is recorded per source (`metadata_json.fetch_method`) instead of being implied by which class ran. `manual` is the default because it is the only one with no browser and no third party: `crawl4ai` costs a Chromium process per fetch and gives page JavaScript a renderer inside the worker, and `jina` sends the URL and the page content to someone else. Both are real capabilities for JavaScript-only pages, and both are opt-in for reasons that belong in §8.5 rather than in a default. |
+| D26 | Building `ingestion_jobs` now, reversing the original deferral | Keep extending `sources.status`/`sources.error_message`; increment `retry_count` in place on one row per source | The deferral (§4.1) assumed every fact the table would hold already existed in ARQ's `job_try` or on the `sources` row. That stopped holding once the error taxonomy needed per-attempt history: `job_try` only describes the attempt in flight, and `sources.error_message` is overwritten by each retry, so "what the first error was as opposed to the last" was unrecoverable the moment a second attempt ran. One row per *attempt* (not per source) makes `COUNT(*) WHERE source_id=?` the attempt count and `ORDER BY queued_at ASC LIMIT 1` the first error, for free. The duplication the original reasoning warned about is accepted because it is now history, not live state — Redis still owns the attempt in flight. |
 
 ---
 

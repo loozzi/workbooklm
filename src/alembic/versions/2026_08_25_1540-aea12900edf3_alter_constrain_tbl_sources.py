@@ -1,7 +1,7 @@
 """alter_constrain_tbl_sources
 
 Revision ID: aea12900edf3
-Revises: 49fc8815ccb9
+Revises: a46d4bfda199
 Create Date: 2026-08-25 15:40:55.585661
 
 """
@@ -13,7 +13,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = 'aea12900edf3'
-down_revision: Union[str, Sequence[str], None] = '49fc8815ccb9'
+down_revision: Union[str, Sequence[str], None] = 'a46d4bfda199'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
