@@ -7,9 +7,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 WorkbookLM — a NotebookLM-style RAG system. Phase 1 of 7, with 8–9 as future work (see the roadmap
 in [README.md](README.md)): infrastructure, config, storage, migrations, auth, `/health`, notebooks
 and the sources API are implemented, and ingestion is being written now on `feature/ingestion` —
-`rag/ingestion/` has the loader protocol and the PDF/text/web loaders. `rag/retrieval/`,
-`rag/generation/`, `eval/` and `scripts/` are still empty placeholder files. An empty file there is a
-planned module, not a bug.
+`rag/ingestion/` has the loader protocol, the PDF/text/web loaders, the baseline
+`RecursiveChunker`, and `IngestionService` wired end to end into `workers/ingestion_worker.py`.
+`rag/retrieval/` has `EmbeddingService` and `VectorStore`; the rest of it, plus `rag/generation/`,
+`eval/` and `scripts/`, are still empty placeholder files. An empty file there is a planned module,
+not a bug.
 
 ## Commands
 

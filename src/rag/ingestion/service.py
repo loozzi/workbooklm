@@ -1,16 +1,18 @@
 # /src/rag/ingestion/service.py
 
+import asyncio
 import uuid
 from pathlib import Path
 
 from rag.ingestion.chunkers.base import ChunkerProtocol, validate_chunk
+from rag.ingestion.chunkers.recursive import RecursiveChunker
 from rag.ingestion.loaders.base import LoaderProtocol
 from rag.ingestion.loaders.pdf_loader import PdfLoader
 from rag.ingestion.loaders.text_loader import TextLoader
 from rag.ingestion.loaders.web_loader import WebLoader
 from rag.retrieval.embeddings import EmbeddingService
 from rag.retrieval.vector_store import VectorStore
-from rag.schemas import Chunk, ChunkConfig, SourceMetadata
+from rag.schemas import Chunk, ChunkConfig, LoadedDocument, SourceMetadata
 
 
 class IngestionService:
@@ -42,21 +44,32 @@ class IngestionService:
             case unknown:
                 raise ValueError(f"No loader for source_type {unknown!r}")
 
+    def _select_chunker(self, source_type: str, document: LoadedDocument) -> ChunkerProtocol:
+        """Map a source_type to the chunker that splits it (architecture.md §5.1).
+
+        One branch, because one chunker exists. `document` is already a parameter
+        because the dispatch the architecture doc describes turns on it —
+        `pdf and document.has_tables` picks a table-aware composite — and taking it
+        now means the eventual widening is a new `case`, not a new signature every
+        caller has to follow.
+        """
+        return RecursiveChunker(source_type)  # type: ignore[arg-type]  # Literal, checked by SourceMetadata
+
     async def ingest(
         self,
         file_path: Path,
         source_metadata: SourceMetadata,
         chunk_config: ChunkConfig,
-        chunker: ChunkerProtocol,
         notebook_id: uuid.UUID,
+        chunker: ChunkerProtocol | None = None,
     ) -> list[Chunk]:
         """load -> chunk -> validate -> embed -> store.
 
-        `chunker` is a caller-supplied argument rather than an internal
-        `_select_chunker` (architecture.md §5.1's eventual shape): no concrete
-        `ChunkerProtocol` implementation exists yet
-        (chunk-metadata-contract.md), so there is nothing for a selector to
-        return today.
+        `chunker` stays an optional caller-supplied argument on top of
+        `_select_chunker`: a test double, and an `eval/` run comparing two chunkers
+        over the identical pipeline, both need to override the selection, and that
+        comparison is the entire reason the baseline chunker is deliberately dumb.
+        Production passes nothing and gets the selector's answer.
 
         `notebook_id` is a separate parameter rather than a `SourceMetadata` field:
         `SourceMetadata` is what a loader needs to read the file, and a loader never
@@ -76,9 +89,16 @@ class IngestionService:
         """
         # Load -> Chunk -> Validate -> Embed -> Store
         loader = self._select_loader(source_metadata.source_type)
-        document = loader.load(file_path, source_metadata)
+        # Both loading and chunking are synchronous by design (LoaderProtocol's
+        # docstring: "the worker runs loaders in a thread when it needs to yield").
+        # This is that thread. Without it, parsing a 200-page PDF blocks the worker's
+        # event loop for seconds and every other job on that worker stops dead —
+        # including the awaits that would otherwise be overlapping their embedding
+        # calls with this one.
+        document = await asyncio.to_thread(loader.load, file_path, source_metadata)
 
-        chunks = chunker.chunk(document, chunk_config)
+        chunker = chunker or self._select_chunker(source_metadata.source_type, document)
+        chunks = await asyncio.to_thread(chunker.chunk, document, chunk_config)
         for chunk in chunks:
             if chunk.source_type == "web" and chunk.url is None:
                 chunk.url = document.url

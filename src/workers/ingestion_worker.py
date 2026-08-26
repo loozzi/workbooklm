@@ -1,29 +1,52 @@
 # /src/workers/ingestion_worker.py
+"""The one place `rag/` meets infrastructure (CLAUDE.md, §3.1).
 
+Everything Postgres, object storage and ARQ is here; everything parse-, chunk- and
+embed-shaped is behind `IngestionService.ingest()`. The split is what lets
+`scripts/ingest_cli.py` and `eval/` run the identical engine with none of this.
+
+The three source types differ in exactly one thing — how a local file comes to
+exist. A PDF and a text file are already in object storage and get downloaded; a web
+source has nothing behind its `storage_key` yet and gets fetched, archived, and then
+read back from the archive (D24, architecture.md §9.1). From `ingest()` onward the
+three are byte-for-byte the same code path, which is why `_materialize` returns a
+path and metadata rather than each branch running its own pipeline.
+"""
+
+import tempfile
 import time
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 
 import structlog
 from arq import Retry
 
-from config import get_settings
+from config import Settings
 from models.ingestion_job import IngestionJob, IngestionJobStatus
-from models.source import SourceStatus, SourceType
-from rag.schemas import ChunkerError, LoaderError
+from models.source import Source, SourceStatus, SourceType
+from rag.ingestion.loaders.web_loader import WebLoader
+from rag.schemas import (
+    ChunkConfig,
+    ChunkerError,
+    LoaderError,
+    SourceMetadata,
+    WebFetchConfig,
+    WebLoaderMethod,
+)
 from repo.ingestion_job import IngestionJobRepository
 from repo.sources import SourceRepository
-
-settings = get_settings()
+from services.storage import ObjectStorage
 
 log = structlog.get_logger(__name__)
 
 
 async def ingest_source(ctx, source_id: str) -> None:
-    """Ingest a source into the system.
+    """Take one source from `pending` to `processed`, or to a readable failure.
 
-    This is a placeholder for the actual ingestion logic. It should fetch the source
-    data, process it, and store it in the appropriate storage or database.
+    Never leaves a source in `processing` (job-status-tracking.md §5): every path
+    out of the try block below writes a terminal state for the source, or leaves it
+    `processing` only because a retry of this same job is already scheduled.
     """
     # arq runs each job in its own task, and a task gets a *copy* of the context, so
     # what is bound below cannot escape into the next job. clear_contextvars() first
@@ -40,10 +63,14 @@ async def ingest_source(ctx, source_id: str) -> None:
 
     # Fetch the source from the repository
     database = ctx.get("database")
-    vector_store = ctx.get("vector_store")
     storage = ctx.get("storage")
+    ingestion_service = ctx.get("ingestion_service")
+    settings: Settings | None = ctx.get("settings")
 
-    if any(component is None for component in [database, vector_store, storage]):
+    if any(
+        component is None
+        for component in [database, storage, ingestion_service, settings]
+    ):
         log.error("ingest.context_incomplete")
         raise ValueError("One or more required components are not available in the context.")
     async with database.session() as db_session:
@@ -66,6 +93,7 @@ async def ingest_source(ctx, source_id: str) -> None:
                 source_id=source.id,
                 status=IngestionJobStatus.RUNNING,
                 retry_count=job_try,
+                max_retries=settings.queue.max_tries,
                 started_at=datetime.now(UTC),
             )
         )
@@ -73,30 +101,45 @@ async def ingest_source(ctx, source_id: str) -> None:
         await db_session.commit()
 
         try:
-            match source.source_type:
-                case SourceType.PDF:
-                    # TODO: Implement PDF ingestion logic
-                    pass
-                case SourceType.TEXT:
-                    # TODO: Implement text ingestion logic
-                    pass
-                case SourceType.WEB:
-                    # TODO: Implement web ingestion logic
-                    pass
-                case _:
-                    raise ValueError(f"Unsupported source type: {source.source_type}")
+            # A directory, not a NamedTemporaryFile: the leaf name carries the
+            # original extension, which is what TextLoader reads to tell a Markdown
+            # file from a log excerpt and what WebLoader reads to tell an HTML
+            # archive from a Markdown one. It is removed on every path out.
+            with tempfile.TemporaryDirectory(prefix="workbooklm-ingest-") as tmpdir:
+                file_path, metadata = await _materialize(
+                    source,
+                    directory=Path(tmpdir),
+                    storage=storage,
+                    source_repo=source_repo,
+                    settings=settings,
+                )
+                # The fetch above is the one write a web source makes before parsing;
+                # commit it separately so a parse failure still leaves the archive
+                # reachable for debugging rather than rolling it back into a row that
+                # points at an object nobody can find.
+                await db_session.commit()
 
+                chunks = await ingestion_service.ingest(
+                    file_path,
+                    metadata,
+                    _chunk_config(settings),
+                    notebook_id=source.notebook_id,
+                )
+
+            await source_repo.record_chunks(source, chunk_count=len(chunks))
             await source_repo.set_status(source, status=SourceStatus.PROCESSED)
             await ingestion_job_repo.finish(ingestion_job, status=IngestionJobStatus.COMPLETED)
             await db_session.commit()
             log.info(
                 "ingest.completed",
+                chunk_count=len(chunks),
                 duration_ms=round((time.perf_counter() - started) * 1000, 2),
             )
         except (LoaderError, ChunkerError) as e:
             # A parse failure that will fail identically on every retry — terminal
             # regardless of job_try, unlike the generic branch below (§4).
             log.error("ingest.failed", exc_info=True)
+            await db_session.rollback()
             await source_repo.set_status(source, status=SourceStatus.FAILED, error_message=str(e))
             await ingestion_job_repo.finish(
                 ingestion_job,
@@ -108,6 +151,10 @@ async def ingest_source(ctx, source_id: str) -> None:
 
         except Exception as e:
             max_tries = settings.queue.max_tries
+            # A failed statement leaves the session unusable until it is rolled back;
+            # without this, every write below would raise PendingRollbackError and the
+            # source would be left in `processing` — the one outcome §5 forbids.
+            await db_session.rollback()
             if job_try >= max_tries:
                 await source_repo.set_status(
                     source, status=SourceStatus.FAILED, error_message=str(e)
@@ -140,3 +187,109 @@ async def ingest_source(ctx, source_id: str) -> None:
                 exc_info=True,
             )
             raise Retry(defer=settings.queue.retry_delay_seconds * job_try) from e
+
+
+async def _materialize(
+    source: Source,
+    *,
+    directory: Path,
+    storage: ObjectStorage,
+    source_repo: SourceRepository,
+    settings: Settings,
+) -> tuple[Path, SourceMetadata]:
+    """Put the source's bytes on local disk and describe them to the loader.
+
+    The only place the three source types differ. Everything downstream — chunk,
+    validate, embed, upsert, status — is one code path.
+
+    Raises:
+        LoaderError: a web page could not be fetched. Terminal, like a parse failure:
+            a 404 or a blocked address answers the same way on every attempt.
+    """
+    match source.source_type:
+        case SourceType.PDF | SourceType.TEXT:
+            # The stored object's key ends in the user's own filename, but the key is
+            # not trusted as a path: `Path(...).name` is what keeps a filename
+            # carrying `../` from writing outside the temp directory.
+            file_path = directory / (Path(source.filename).name or "source")
+            await storage.download(source.storage_key, file_path)
+            return file_path, SourceMetadata(
+                source_id=source.id,
+                source_type=source.source_type.value,
+                filename=source.filename,
+            )
+
+        case SourceType.WEB:
+            # `filename` holds the normalized URL for a web source (D22-D24) — there
+            # is no file, and no Content-Type, at submission time.
+            url = source.filename
+            fetch_config = _fetch_config(settings)
+            page = await WebLoader(fetch_config).fetch(url)
+
+            # The leaf name comes from what the fetch produced, not from the `.html`
+            # the API reserved: `load()` branches on the suffix, and a Markdown
+            # archive named `.html` would be handed to trafilatura as if it were a
+            # page. FetchedPage.suffix owns that decision so the two cannot disagree.
+            storage_key = ObjectStorage.key_for(
+                source.notebook_id, source.id, f"source{page.suffix}"
+            )
+            await storage.put(storage_key, page.content, content_type=page.content_type)
+            await source_repo.record_archive(
+                source,
+                storage_key=storage_key,
+                file_size_bytes=len(page.content),
+                # Without `fetch_method`, "why does this source have no headings" is
+                # unanswerable six weeks later (architecture.md §5.1). `final_url` is
+                # recorded because a redirect means the page read is not the page
+                # submitted, and `filename` still holds what the user typed.
+                metadata={
+                    "fetch_method": page.method.value,
+                    "final_url": page.url,
+                    "content_type": page.content_type,
+                    "fetched_at": datetime.now(UTC).isoformat(),
+                },
+            )
+
+            file_path = directory / f"source{page.suffix}"
+            file_path.write_bytes(page.content)
+            return file_path, SourceMetadata(
+                source_id=source.id,
+                source_type=source.source_type.value,
+                filename=url,
+                # The URL actually READ, after redirects: it becomes every web chunk's
+                # `url`, and a citation pointing at the submitted URL would send a
+                # reader somewhere the quoted text does not appear.
+                url=page.url,
+            )
+
+        case unsupported:
+            # Unreachable while SourceType stays closed, and deliberately not a
+            # LoaderError: a source type with no branch here is a bug in this file,
+            # not content that failed to parse.
+            raise ValueError(f"Unsupported source type: {unsupported}")
+
+
+def _chunk_config(settings: Settings) -> ChunkConfig:
+    """`IngestionSettings` → the engine's own config object.
+
+    The mapping lives here rather than in `rag/`: constraint 2 is that `config.py` is
+    the single reader of the environment, and `ChunkConfig`'s docstring is the other
+    half of that contract — the engine is handed values, it never looks them up.
+    """
+    return ChunkConfig(
+        chunk_size=settings.ingestion.chunk_size,
+        chunk_overlap=settings.ingestion.chunk_overlap,
+        min_chunk_size=settings.ingestion.min_chunk_size,
+        tokenizer=settings.ingestion.tokenizer,
+    )
+
+
+def _fetch_config(settings: Settings) -> WebFetchConfig:
+    """`IngestionSettings` → `WebFetchConfig`, for the same reason as `_chunk_config`."""
+    return WebFetchConfig(
+        method=WebLoaderMethod(settings.ingestion.fetch_method),
+        timeout_seconds=settings.ingestion.fetch_timeout_seconds,
+        max_size_mb=settings.ingestion.max_fetch_size_mb,
+        max_redirects=settings.ingestion.max_fetch_redirects,
+        jina_api_key=settings.ingestion.jina_api_key,
+    )

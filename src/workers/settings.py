@@ -5,6 +5,8 @@ from arq import func
 
 from common.logging import configure_logging
 from config import Settings
+from rag.ingestion.service import IngestionService
+from rag.retrieval.embeddings import EmbeddingService
 from rag.retrieval.vector_store import VectorStore
 from services.database import Database
 from services.queue import QueueClient
@@ -33,13 +35,35 @@ async def startup(ctx):
         collection_prefix=settings.qdrant.collection_prefix,
     )
     storage = ObjectStorage(settings.storage)
+    # Loose constructor parameters, not a Settings object: `rag/` never imports
+    # `config` (constraint 2), so this mapping is the worker's job — and it is the
+    # one `scripts/ingest_cli.py` and `eval/` copy to prove they run the same engine.
+    embedding_service = EmbeddingService(
+        provider=settings.embedding.provider,
+        model=settings.embedding.model,
+        base_url=settings.embedding.base_url,
+        api_key=settings.embedding.api_key,
+    )
 
     await database.connect()
     await vector_store.connect()
     await storage.connect()
     ctx["database"] = database
-    ctx["vector_store"] = vector_store.client
-    ctx["storage"] = storage.client
+    # The wrappers, not `.client`: the job calls `storage.download()` and
+    # `vector_store.ensure_collection()`, which are methods of these classes and not
+    # of the boto3/qdrant clients they hold. Handing over the raw client also loses
+    # the one thing shutdown needs — the lifecycle these own.
+    ctx["vector_store"] = vector_store
+    ctx["storage"] = storage
+    ctx["settings"] = settings
+    # Built once per worker process rather than per job: constructing the embedder
+    # resolves a provider and opens an HTTP client, and doing that thousands of times
+    # is pure overhead for an object that holds no per-job state.
+    ctx["ingestion_service"] = IngestionService(
+        embedding_service=embedding_service,
+        vector_store=vector_store,
+        embedding_dimension=settings.embedding.dimensions,
+    )
 
     log.info("worker.started")
 
@@ -63,7 +87,7 @@ class WorkerSettings:
 
     functions = [
         func(
-            ingest_source, 
+            ingest_source,
             name="ingest_source",
             max_tries=settings.queue.max_tries,
             timeout=settings.queue.job_timeout_seconds

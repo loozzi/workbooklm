@@ -27,6 +27,10 @@ dependencies = [
     "qdrant-client>=1.12.0",
     "sqlalchemy[asyncio]>=2.0.52",
     "structlog>=25.4.0",
+    # Arrives transitively with langchain-openai, but the chunker imports it
+    # directly and counts its budget in its tokens — an undeclared dependency that
+    # disappears the day the embedding provider changes.
+    "tiktoken>=0.14.0",
     "trafilatura>=2.2.0",
     "uvicorn>=0.52.3",
 ]

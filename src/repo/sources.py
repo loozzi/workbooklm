@@ -166,6 +166,42 @@ class SourceRepository:
         source.error_message = error_message
         await self.db_session.flush()
 
+    async def record_archive(
+        self,
+        source: Source,
+        *,
+        storage_key: str,
+        file_size_bytes: int,
+        metadata: dict,
+    ) -> None:
+        """Point a web source at the page the worker just archived. The caller commits.
+
+        Only the URL path reaches this: `POST /notebooks/{id}/add-url` writes the row
+        with `file_size_bytes = 0` and a reserved `storage_key` that has no object
+        behind it, because the fetch happens in the worker (architecture.md §9.1).
+        Correcting the key here is safe precisely because nothing may read it while
+        the source is still `pending`/`processing`.
+        """
+        source.storage_key = storage_key
+        source.file_size_bytes = file_size_bytes
+        await self.merge_metadata(source, metadata)
+
+    async def record_chunks(self, source: Source, *, chunk_count: int) -> None:
+        """Record how many chunks a source produced. The caller commits."""
+        source.chunk_count = chunk_count
+        await self.db_session.flush()
+
+    async def merge_metadata(self, source: Source, metadata: dict) -> None:
+        """Merge keys into `metadata_json`. The caller commits.
+
+        Assigns a NEW dict rather than mutating the existing one: the column is a
+        plain JSON type, not `MutableDict`, so SQLAlchemy detects an assignment and
+        would never notice an in-place `update()` — the write would simply vanish at
+        flush time with no error anywhere.
+        """
+        source.metadata_json = {**(source.metadata_json or {}), **metadata}
+        await self.db_session.flush()
+
 
 def get_source_repository(session: SessionDep) -> SourceRepository:
     """A dependency that yields a SourceRepository on the caller's session."""
