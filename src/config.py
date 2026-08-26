@@ -46,7 +46,14 @@ class QueueSettings(BaseModel):
 
     max_tries: int = 3
     retry_delay_seconds: int = 5
-    job_timeout_seconds: int = 20
+    # Generous on purpose. An ingest is a download, a parse and a batch of embedding
+    # calls over a document that may be hundreds of pages, and ARQ enforces this by
+    # *cancelling* the task — which raises CancelledError, not Exception, so it walks
+    # straight past the worker's error taxonomy and leaves the source stuck in
+    # `processing` (the one outcome job-status-tracking.md §5 forbids). Until the
+    # reconciliation sweep for stalled sources exists, the timeout has to be longer
+    # than real work takes rather than a tripwire the happy path can hit.
+    job_timeout_seconds: int = 300
 
     @property
     def dsn(self) -> str:
