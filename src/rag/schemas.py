@@ -15,9 +15,9 @@ is the chunk payload in Qdrant (§4.2) and a few document-level facts written in
 
 import enum
 import uuid
-from typing import Literal
+from typing import Literal, TypedDict
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 # ---------------------------------------------------------------------------
 # Errors (architecture.md §9)
@@ -265,3 +265,162 @@ class ChunkConfig(BaseModel):
     chunk_overlap: int = 64
     min_chunk_size: int = 50
     tokenizer: str = "cl100k_base"
+
+
+# ---------------------------------------------------------------------------
+# Retrieval-Augmented Generation (RAG) engine I/O
+# ---------------------------------------------------------------------------
+
+
+class ScoredChunk(BaseModel):
+    """A chunk plus the score a retriever assigned it.
+
+    The engine never needs to do arithmetic on the scores, so a retriever can
+    return them in any range it wants. The engine only sorts and filters them,
+    so the only requirement is that the scores are comparable to each other.
+    """
+
+    chunk: Chunk
+    score: float
+
+    source: Literal['dense', 'sparse', 'rrf', 'rerank', 'graph']
+
+
+class RetrievalConfig(BaseModel):
+    """The rules a retriever obeys, injected rather than read from the environment.
+
+    `rag/` reads no settings of its own (CLAUDE.md, enforced constraint 2): the
+    worker maps `config.InferenceSettings` onto this and hands it over, which is
+    also what lets a test drive a 1-byte size cap without touching a .env file.
+    The defaults mirror `InferenceSettings` so `eval/` and a CLI backfill behave
+    like production without repeating the mapping.
+    """
+
+    retrieval_strategy: Literal["hyde", "multi-query", "none"] = "hyde"
+    multi_query_count: int = 3
+
+    dense_enabled: bool = True
+    dense_top_k: int = 10
+    sparse_enabled: bool = True
+    sparse_top_k: int = 10
+
+    fusion_strategy: Literal["rrf", "none"] = "rrf"
+    rrf_k: int = 60
+
+    rerank_strategy: Literal["cohere", "bge", "none"] = "none"
+    rerank_top_k: int = 5
+    rerank_threshold: float = 0.0
+
+    final_top_k: int = 10
+
+    @model_validator(mode="after")
+    def validate_vectors(self) -> "RetrievalConfig":
+        """Validate that the config is internally consistent.
+
+        The engine never needs to do arithmetic on the scores, so a retriever can
+        return them in any range it wants. The engine only sorts and filters them,
+        so the only requirement is that the scores are comparable to each other.
+        """
+        if self.dense_enabled and self.sparse_enabled and self.fusion_strategy == "none":
+            raise ValueError(
+                "fusion_strategy must be 'rrf' when both dense and sparse are enabled"
+            )
+
+        if not self.dense_enabled and not self.sparse_enabled:
+            raise ValueError("At least one of dense or sparse must be enabled")
+
+        if self.fusion_strategy == "rrf" and not all([self.dense_enabled, self.sparse_enabled]):
+            raise ValueError(
+                "fusion_strategy 'rrf' requires both dense and sparse to be enabled"
+            )
+        
+        return self
+
+    @model_validator(mode="after")
+    def validate_rerank(self) -> "RetrievalConfig":
+        """Validate that the rerank config is internally consistent.
+
+        The engine never needs to do arithmetic on the scores, so a retriever can
+        return them in any range it wants. The engine only sorts and filters them,
+        so the only requirement is that the scores are comparable to each other.
+        """
+        if self.rerank_strategy != "none":
+            if self.rerank_top_k <= 0:
+                raise ValueError("rerank_top_k must be greater than 0 when rerank is enabled")
+            if self.rerank_threshold < 0.0:
+                raise ValueError("rerank_threshold must be non-negative when rerank is enabled")
+        
+        return self
+
+    @model_validator(mode="after")
+    def validate_final_top_k(self) -> "RetrievalConfig":
+        """Validate that the final_top_k is internally consistent.
+
+        The engine never needs to do arithmetic on the scores, so a retriever can
+        return them in any range it wants. The engine only sorts and filters them,
+        so the only requirement is that the scores are comparable to each other.
+        """
+        if self.final_top_k <= 0:
+            raise ValueError("final_top_k must be greater than 0")
+
+        if self.final_top_k > self.rerank_top_k and self.rerank_strategy != "none":
+            raise ValueError("final_top_k must be less than or equal \
+                             to rerank_top_k when rerank is enabled")
+        
+        return self
+
+
+class StageTimings(BaseModel):
+    """The time each stage of a retrieval-augmented generation request took.
+
+    The engine measures these and returns them to the caller so they can be logged
+    and monitored. A caller can also use them to assert that a change did not
+    regress performance.
+    """
+
+    retrieval_strategy: float = 0.0
+    multi_query_count: float = 0.0
+    dense_enabled: float = 0.0
+    dense_top_k: float = 0.0
+    sparse_enabled: float = 0.0
+    sparse_top_k: float = 0.0
+    fusion_strategy: float = 0.0
+    rrf_k: float = 0.0
+    rerank_strategy: float = 0.0
+    rerank_top_k: float = 0.0
+    rerank_threshold: float = 0.0
+    final_top_k: float = 0.0
+
+
+class RetrievalState(TypedDict):
+    """The state a retriever returns to the engine, which the engine returns to the caller.
+
+    The engine never needs to do arithmetic on the scores, so a retriever can
+    return them in any range it wants. The engine only sorts and filters them,
+    so the only requirement is that the scores are comparable to each other.
+    """
+
+    original_query: str
+    notebook_id: uuid.UUID
+    rewritten_query: list[str]
+    search_results: list[ScoredChunk]
+    reranked_results: list[ScoredChunk]
+    final_results: list[ScoredChunk]
+    metadata_filter: dict | None
+    retrieval_config: RetrievalConfig
+
+
+class RetrievalResult(BaseModel):
+    """The result a retriever returns to the engine, which the engine returns to the caller.
+
+    The engine never needs to do arithmetic on the scores, so a retriever can
+    return them in any range it wants. The engine only sorts and filters them,
+    so the only requirement is that the scores are comparable to each other.
+    """
+
+    chunks: list[ScoredChunk]
+    original_query: str
+    rewritten_query: list[str]
+    config: RetrievalConfig
+    timings: StageTimings
+    candidate_count: int # The number of candidates retrieved before reranking and final filtering.
