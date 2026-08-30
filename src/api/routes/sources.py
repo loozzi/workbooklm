@@ -13,6 +13,7 @@ from api.dependencies import QueueDep, SessionDep, SettingsDep, StorageDep
 from api.errors import (
     SOURCE_DUPLICATE,
     SOURCE_LIMIT_REACHED,
+    SOURCE_NOT_FAILED,
     SOURCE_NOT_FOUND,
     SOURCE_TOO_LARGE,
     SOURCE_UNSUPPORTED_TYPE,
@@ -264,3 +265,52 @@ async def delete_source(
 
     await source_repo.delete(source, session)
     await session.commit()
+
+
+@router.post(
+    "/sources/{source_id}/retry",
+    response_model=SourceUploadResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
+        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+        status.HTTP_409_CONFLICT: {"model": ErrorResponse},
+    },
+)
+async def retry_source(
+    source_id: uuid.UUID,
+    current_user: CurrentUser,
+    source_repo: SourceDep,
+    session: SessionDep,
+    queue: QueueDep,
+) -> SourceUploadResponse:
+    """Re-enqueue ingestion for a source stuck in `failed`.
+
+    Only `failed` is retryable (design.md §4.1): the status moves back to `pending`,
+    mirroring the state a fresh upload starts in, so the worker's own pending ->
+    processing transition needs no special case for a retried source.
+    """
+    source = await source_repo.get_by_id(visible_sources(current_user), source_id)
+    if not source:
+        raise ApiError(
+            status_code=status.HTTP_404_NOT_FOUND,
+            code=SOURCE_NOT_FOUND,
+            message="Source not found",
+        )
+
+    if source.status != SourceStatus.FAILED:
+        raise ApiError(
+            status_code=status.HTTP_409_CONFLICT,
+            code=SOURCE_NOT_FAILED,
+            message="Only a source in the 'failed' status can be retried.",
+        )
+
+    await source_repo.set_status(source, SourceStatus.PENDING, error_message=None)
+    await session.commit()
+
+    await queue.enqueue_job(func_name="ingest_source", source_id=str(source.id))
+
+    return SourceUploadResponse(
+        source_id=source.id,
+        status=source.status,
+    )
