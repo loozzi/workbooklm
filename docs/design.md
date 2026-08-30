@@ -133,7 +133,7 @@ graph LR
     UC1a -->|includes| STORE[Store to Object Storage]
     UC1a -->|includes| ENQUEUE[Enqueue Ingestion Job]
 
-    UC1b[Submit URL] -->|includes| VAL_URL[Validate URL]
+    UC1b[Submit URL] -->|includes| VAL_URL[Validate + Normalize URL]
     UC1b -->|includes| DEDUP
     UC1b -->|includes| ENQUEUE
 
@@ -216,7 +216,7 @@ graph LR
 | **Name** | Upload Document Source |
 | **Actor** | End User |
 | **Priority** | High |
-| **Preconditions** | Notebook exists; source count < max_sources_per_notebook (20) |
+| **Preconditions** | Notebook exists; source count < `ingestion.max_sources_per_notebook` (50) |
 | **Postconditions** | Source record in PostgreSQL (status: pending); original file in object storage; ingestion job enqueued |
 | **Trigger** | User drags a file or clicks "Upload" in the source panel |
 
@@ -224,19 +224,21 @@ graph LR
 
 | Step | Actor | System |
 |---|---|---|
-| 1 | User selects or drags a file (PDF or TXT) | |
+| 1 | User selects or drags a file (PDF, TXT or MD) | |
 | 2 | | Frontend validates file extension client-side |
 | 3 | | POST /notebooks/{id}/sources (multipart) |
-| 4 | | Validate: file size ≤ 50MB, source_type supported, source count < 20 |
+| 4 | | Validate size ≤ `max_file_size_mb`, then extension → SourceType (never the client's Content-Type) |
 | 5 | | Compute SHA-256 content_hash from file bytes |
 | 6 | | Check (notebook_id, content_hash) uniqueness in PostgreSQL |
-| 7 | | Store file to object storage: `{notebook_id}/{source_id}/{filename}` |
-| 8 | | INSERT source record (status: "pending") |
-| 9 | | INSERT ingestion_job record (status: "queued") |
-| 10 | | Enqueue job to ARQ/Redis |
-| 11 | | Return 202 Accepted with source details |
+| 7 | | Check source count < `max_sources_per_notebook` |
+| 8 | | Store file to object storage: `{notebook_id}/{source_id}/{filename}` |
+| 9 | | INSERT source record (status: "pending"), COMMIT |
+| 10 | | Enqueue `ingest_source(source_id)` to ARQ/Redis |
+| 11 | | Return 202 Accepted `{ source_id, status }` |
 | 12 | | Frontend shows source in panel with "Pending" badge |
 | 13 | | Frontend begins polling GET /sources/{id} every 2 seconds |
+
+Steps 8 and 9 are in that order deliberately: the bytes exist before any row points at them, so a crash in between leaves an invisible orphan blob rather than a visible source pointing at nothing. An `ingestion_jobs` row is *not* written — that table is still planned (architecture.md §4.1); ARQ owns the attempt state and `sources.status` owns what the user sees.
 
 **Alternative Flows:**
 
@@ -245,7 +247,7 @@ graph LR
 | 1a | File exceeds 50MB | Return 413; frontend shows "File too large (max 50MB)" |
 | 1b | Unsupported file type | Return 422; frontend shows "Unsupported format" |
 | 1c | Duplicate content_hash | Return 409 Conflict with existing source_id; frontend shows "This document already exists in this notebook" |
-| 1d | Source count at limit | Return 422; frontend shows "Maximum 20 sources per notebook" |
+| 1d | Source count at limit | Return 422 `SOURCE_LIMIT_REACHED`; frontend shows "Maximum {max_sources_per_notebook} sources per notebook" |
 | 1e | Object storage unreachable | Return 503; log error; frontend shows retry option |
 
 **Exception Flows:**
@@ -265,8 +267,8 @@ graph LR
 | **Name** | Submit URL Source |
 | **Actor** | End User |
 | **Priority** | High |
-| **Preconditions** | Notebook exists; source count < 20 |
-| **Postconditions** | Source record created; URL fetch + ingestion job enqueued |
+| **Preconditions** | Notebook exists; source count < `ingestion.max_sources_per_notebook` (50) |
+| **Postconditions** | Source record created (`source_type = web`, status: pending); ingestion job enqueued. **Nothing has been fetched yet** |
 | **Trigger** | User pastes a URL and clicks "Add Source" |
 
 **Main Flow:**
@@ -275,22 +277,43 @@ graph LR
 |---|---|---|
 | 1 | User pastes a URL into the source input field | |
 | 2 | | Frontend validates URL format (basic regex) |
-| 3 | | POST /notebooks/{id}/sources with `{ url, source_type: "web" }` |
-| 4 | | Server-side validate: URL scheme is http/https, domain is reachable (HEAD request with 5s timeout) |
-| 5 | | Compute content_hash from normalized URL (strip fragments, trailing slashes) |
-| 6 | | Check (notebook_id, content_hash) uniqueness |
-| 7 | | INSERT source record (status: "pending", filename: URL) |
-| 8 | | INSERT ingestion_job record |
-| 9 | | Enqueue job (worker will fetch, parse, chunk, embed) |
-| 10 | | Return 202 Accepted |
+| 3 | | POST /notebooks/{id}/**add-url** with `{ "url": "https://..." }` |
+| 4 | | Validate: parses, has a host, scheme is http/https, ≤ 500 characters |
+| 5 | | Normalize the URL (architecture.md §6.2) and compute content_hash = SHA-256 of the normalized string |
+| 6 | | Check (notebook_id, content_hash) uniqueness — this is "is this **link** already here?", not "is this content already here" (D23) |
+| 7 | | Check source count < `max_sources_per_notebook` |
+| 8 | | INSERT source (status: "pending", source_type: "web", filename: the URL as submitted, file_size_bytes: 0, storage_key: `{notebook_id}/{source_id}/source.html`, metadata_json.url: the normalized URL), COMMIT |
+| 9 | | Enqueue `ingest_source(source_id)` to ARQ/Redis |
+| 10 | | Return 202 Accepted `{ source_id, status }` |
+| 11 | | Frontend shows the source with a "Pending" badge and polls GET /sources/{id} |
+
+**Then, in the worker** (UC-BP-1, §6.1) — everything the network is involved in happens here, never in the request:
+
+| Step | System |
+|---|---|
+| W1 | `WebLoader.fetch(url, method)` — one of three methods (D25), defaulting to `ingestion.fetch_method`: `manual` (httpx → HTML), `crawl4ai` (headless Chromium → Markdown), `jina` (`r.jina.ai` → Markdown). Every method enforces the same guards: timeout, redirect cap, response-size cap, and refusal of loopback/private/link-local addresses on every hop |
+| W2 | PUT what came back to object storage — leaf `source.html` or `source.md` depending on the method; update `storage_key`, `file_size_bytes`, `metadata_json` (`final_url`, `title`, `content_type`, `fetch_method`, `fetched_at`, `content_sha256`) |
+| W3 | `WebLoader.load(archived_file, metadata)` — trafilatura over HTML, or the Markdown's own headings when the reader already produced them |
+| W4 | RecursiveChunker → embed → upsert to Qdrant → status `processed` |
 
 **Alternative Flows:**
 
 | ID | Condition | Flow |
 |---|---|---|
-| 1a | Invalid URL format | Return 422 |
-| 1b | URL already exists in notebook | Return 409 Conflict |
-| 1c | HEAD request fails (unreachable) | Return 422 with "URL is not reachable"; user can retry later |
+| 1a | Invalid URL — unparseable, no host, wrong scheme, or > 500 chars | Return 422 `SOURCE_INVALID_URL` |
+| 1b | The same normalized URL is already in this notebook | Return 409 `SOURCE_DUPLICATE` with the existing source_id |
+| 1c | Source count at limit | Return 422 `SOURCE_LIMIT_REACHED` |
+| 1d | A *different* URL that serves the same content as an existing source | **Accepted.** Ingested as a second source. See D23 — dedup answers at submit time, when only the URL is known |
+| 1e | The page is unreachable, 404s, is too large, is not HTML, or resolves to a private address | The request already returned 202. The worker retries per `queue.max_tries`, then sets status `failed` with a human-readable `error_message`; the frontend shows a red badge and a retry option |
+
+**Exception Flows:**
+
+| ID | Condition | Flow |
+|---|---|---|
+| E1 | Queue enqueue fails after the commit | Source stays "pending" with no object behind its `storage_key`. Same recovery as UC-1a E2: a sweep re-enqueues sources left pending |
+| E2 | Worker fetched and stored the page, then died before finishing | The retry re-fetches and overwrites `storage_key`. The write is idempotent by key, and the vector upsert is idempotent by deterministic point ID (D4), so a partial run leaves no duplicate chunks |
+
+**Dropped from the original design:** a `HEAD` request with a 5s timeout in step 4 to check reachability. It put a third-party network call inside a request path, fetched the site twice, opened the SSRF surface in the API process rather than the worker, and still could not promise the page would be reachable a second later when the job ran. Reachability is reported the way every other ingestion failure is: `status = failed` plus `error_message`.
 
 ---
 
@@ -345,7 +368,7 @@ graph LR
 | **Name** | Grounded Q&A with Inline Citations |
 | **Actor** | End User |
 | **Priority** | Critical |
-| **Preconditions** | Notebook exists; at least 1 source with status "completed" |
+| **Preconditions** | Notebook exists; at least 1 source with status "processed" |
 | **Postconditions** | Answer stored in chat_messages with citations_json; no unverified claims in response |
 | **Trigger** | User types a question in the chat panel and presses Enter |
 
@@ -356,7 +379,7 @@ graph LR
 | 1 | User types a question | |
 | 2 | User presses Enter or clicks Send | |
 | 3 | | POST /notebooks/{id}/chat (SSE) |
-| 4 | | Validate notebook has ≥ 1 completed source |
+| 4 | | Validate notebook has ≥ 1 processed source |
 | 5 | | Create or resume chat_session |
 | 6 | | INSERT user message into chat_messages |
 | 7 | | **Query Rewrite:** Generate HyDE hypothetical document or multi-query expansion |
@@ -376,7 +399,7 @@ graph LR
 
 | ID | Condition | Flow |
 |---|---|---|
-| 3a | No completed sources | Return 422 "No sources have been processed yet. Please wait for ingestion to complete." |
+| 3a | No processed sources | Return 422 "No sources have been processed yet. Please wait for ingestion to complete." |
 | 3b | Retrieval returns 0 chunks | Generate answer stating "I couldn't find relevant information in your sources for this question." |
 | 3c | User provides session_id | Load previous chat_messages as context for multi-turn conversation |
 | 3d | Some citations fail verification | Include in response with `verified: false` and lower confidence; frontend renders these with a visual distinction (dimmed or warning icon) |
@@ -399,7 +422,7 @@ graph LR
 | **Name** | Auto-Generated Notebook Summary |
 | **Actor** | End User |
 | **Priority** | Medium |
-| **Preconditions** | Notebook has ≥ 1 completed source |
+| **Preconditions** | Notebook has ≥ 1 processed source |
 | **Postconditions** | Summary displayed with citation references |
 | **Trigger** | User clicks "Generate Summary" button |
 
@@ -433,7 +456,7 @@ graph LR
 | **Name** | Audio Overview |
 | **Actor** | End User |
 | **Priority** | Low (Stretch) |
-| **Preconditions** | Notebook has ≥ 1 completed source; TTS service available |
+| **Preconditions** | Notebook has ≥ 1 processed source; TTS service available |
 | **Postconditions** | Audio file generated and playable in browser |
 | **Trigger** | User clicks "Generate Audio Overview" |
 
@@ -661,31 +684,37 @@ graph LR
 
 ```mermaid
 stateDiagram-v2
-    [*] --> pending : Source created\n(upload accepted,\njob enqueued)
+    [*] --> pending : Source created\n(upload stored / URL accepted,\njob enqueued)
 
     pending --> processing : Worker picks up job
 
-    processing --> completed : Ingestion succeeds\n(chunks in Qdrant)
-    processing --> failed : Ingestion fails\n(error stored)
+    processing --> processed : Ingestion succeeds\n(chunks in Qdrant)
+    processing --> failed : Ingestion fails\n(all retries exhausted)
 
     failed --> pending : User clicks "Retry"\n(new job enqueued)
     failed --> [*] : User deletes source
 
-    completed --> [*] : User deletes source
+    processed --> [*] : User deletes source
 
     note right of pending
-        File is in object storage.
-        No chunks in Qdrant yet.
-        Frontend shows spinner.
+        Upload: the file is already
+        in object storage.
+        Web: nothing is fetched yet —
+        storage_key is reserved,
+        file_size_bytes is 0.
+        No chunks in Qdrant either way.
     end note
 
     note right of processing
         Worker is running:
-        load → chunk → embed → upsert.
-        Frontend shows progress.
+        (fetch →) load → chunk →
+        embed → upsert.
+        A retry stays in this state —
+        a source about to be retried
+        is not a failed source.
     end note
 
-    note right of completed
+    note right of processed
         Chunks searchable in Qdrant.
         chunk_count populated.
         Frontend shows green check.
@@ -693,12 +722,14 @@ stateDiagram-v2
 
     note right of failed
         error_message populated.
-        Original file still in storage.
-        Frontend shows red X + retry button.
+        Retries are exhausted.
+        Frontend shows red X + retry.
     end note
 ```
 
-### 4.2 Ingestion Job Status Lifecycle
+### 4.2 Ingestion Job Status Lifecycle *(planned — `ingestion_jobs` is not implemented)*
+
+Today this lifecycle exists only inside ARQ: `job_try` is the retry counter, `Retry(defer=...)` is the schedule, and the state a user can observe is `sources.status`. The diagram is what the table would record once there is a reason to keep history across attempts (architecture.md §4.1).
 
 ```mermaid
 stateDiagram-v2
@@ -793,7 +824,7 @@ stateDiagram-v2
     end note
 
     note right of failed
-        source.status stays "completed".
+        source.status stays "processed".
         Search unaffected.
         Graph tab shows partial coverage.
     end note
@@ -872,7 +903,7 @@ sequenceDiagram
     FE->>FE: Client-side validation (type, size)
     FE->>API: POST /notebooks/{id}/sources (multipart)
 
-    API->>API: Validate file size ≤ 50MB
+    API->>API: Validate size, extension → SourceType
     API->>API: Compute SHA-256 content_hash
     API->>DB: SELECT WHERE (notebook_id, content_hash)
     DB-->>API: No duplicate found
@@ -880,9 +911,8 @@ sequenceDiagram
     API->>OS: PUT {notebook_id}/{source_id}/{filename}
     OS-->>API: Stored OK
 
-    API->>DB: INSERT source (status: pending)
-    API->>DB: INSERT ingestion_job (status: queued)
-    API->>Q: Enqueue(source_id, notebook_id)
+    API->>DB: INSERT source (status: pending) + COMMIT
+    API->>Q: enqueue_job("ingest_source", source_id)
     API-->>FE: 202 Accepted { source_id, status: pending }
 
     FE->>User: Show source with "Pending" badge
@@ -894,9 +924,8 @@ sequenceDiagram
         API-->>FE: { status: pending }
     end
 
-    Q->>W: Dequeue job(source_id, notebook_id)
-    W->>DB: UPDATE source status → processing
-    W->>DB: UPDATE job status → running, started_at
+    Q->>W: Dequeue ingest_source(source_id)
+    W->>DB: SELECT source; UPDATE status → processing + COMMIT
 
     W->>OS: GET {notebook_id}/{source_id}/{filename}
     OS-->>W: File bytes → /tmp/
@@ -912,18 +941,61 @@ sequenceDiagram
 
     RAG-->>W: IngestionResult { chunk_count: 47 }
 
-    W->>DB: UPDATE source status → completed, chunk_count: 47
-    W->>DB: UPDATE job status → completed, completed_at
+    W->>DB: UPDATE source status → processed, chunk_count: 47
     W->>W: Delete temp file
 
     FE->>API: GET /sources/{source_id}
     API->>DB: SELECT source status
-    DB-->>API: status: completed
-    API-->>FE: { status: completed, chunk_count: 47 }
+    DB-->>API: status: processed
+    API-->>FE: { status: processed, chunk_count: 47 }
 
     FE->>User: Update badge to green ✓ (47 chunks)
 ```
 
+**URL submission (UC-1b) — only the first four steps differ.** The request never touches the network, and the write to object storage moves from the API to the worker:
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant FE as Frontend (React)
+    participant API as FastAPI
+    participant DB as PostgreSQL
+    participant Q as Redis/ARQ Queue
+    participant W as Async Worker
+    participant WEB as Target website
+    participant OS as Object Storage
+    participant RAG as RAG Engine
+
+    User->>FE: Paste https://example.com/article
+    FE->>API: POST /notebooks/{id}/add-url { url }
+
+    API->>API: Validate scheme/host/length; normalize URL
+    API->>API: content_hash = SHA-256(normalized URL)
+    API->>DB: SELECT WHERE (notebook_id, content_hash)
+    DB-->>API: No duplicate link found
+
+    Note over API: No fetch, no HEAD, no object written
+    API->>DB: INSERT source (web, pending, size 0,<br/>storage_key reserved) + COMMIT
+    API->>Q: enqueue_job("ingest_source", source_id)
+    API-->>FE: 202 Accepted { source_id, status: pending }
+
+    Q->>W: Dequeue ingest_source(source_id)
+    W->>DB: UPDATE status → processing + COMMIT
+
+    W->>WEB: WebLoader.fetch(url, method)<br/>manual: httpx · crawl4ai: headless browser · jina: r.jina.ai
+    Note over W,WEB: Every method: refuse private/loopback addresses<br/>on every redirect hop; cap body size; cap redirects
+    WEB-->>W: 200 text/html (final_url after redirects)
+
+    W->>OS: PUT {notebook_id}/{source_id}/source.html|.md
+    W->>DB: UPDATE storage_key, file_size_bytes, metadata_json<br/>(final_url, title, content_type, fetch_method, fetched_at)
+
+    W->>RAG: IngestionService.ingest(archived_file, metadata)
+    RAG->>RAG: WebLoader.load() → trafilatura strips boilerplate
+    RAG->>RAG: RecursiveChunker.chunk() → embed → upsert
+    RAG-->>W: IngestionResult { chunk_count: 12 }
+
+    W->>DB: UPDATE source status → processed, chunk_count: 12
+```
 ### 5.2 Ingestion Failure & Retry
 
 ```mermaid
@@ -955,7 +1027,7 @@ sequenceDiagram
     OL-->>RAG: Vectors OK
     RAG-->>W: IngestionResult { chunk_count: 47 }
 
-    W->>DB: UPDATE source → completed
+    W->>DB: UPDATE source → processed
     W->>DB: UPDATE job → completed
 ```
 
@@ -980,7 +1052,7 @@ sequenceDiagram
     User->>FE: Type question + press Enter
     FE->>API: POST /notebooks/{id}/chat (SSE)
 
-    API->>DB: Validate notebook has completed sources
+    API->>DB: Validate notebook has processed sources
     API->>DB: Load chat history (if session_id)
     API->>DB: INSERT user message
 
@@ -1100,7 +1172,7 @@ sequenceDiagram
     User->>FE: Click "Generate Summary"
     FE->>API: POST /notebooks/{id}/summary (SSE)
 
-    API->>DB: Get all completed sources for notebook
+    API->>DB: Get all processed sources for notebook
 
     Note over API: Map Phase
 
@@ -1142,7 +1214,7 @@ sequenceDiagram
     participant OL as Ollama
     participant N4J as Neo4j
 
-    Note over IW: Source has just reached status = completed
+    Note over IW: Source has just reached status = processed
 
     IW->>DB: SELECT notebooks.graph_enabled
     alt graph_enabled = false
@@ -1319,13 +1391,24 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    START([Worker dequeues job]) --> UPDATE_STATUS[Update source status → processing]
-    UPDATE_STATUS --> DOWNLOAD[Download file from object storage]
-    DOWNLOAD --> DETECT{Detect source type}
+    START([Worker dequeues ingest_source]) --> UPDATE_STATUS[Update source status → processing\nCOMMIT so the client sees it]
+    UPDATE_STATUS --> DETECT{source_type}
 
-    DETECT -->|PDF| PDF_LOAD[PdfLoader.load]
-    DETECT -->|Web| WEB_LOAD[WebLoader.load\nfetch + strip boilerplate]
-    DETECT -->|Text| TXT_LOAD[TextLoader.load\ndetect encoding]
+    DETECT -->|PDF / Text| DOWNLOAD[Download storage_key\nfrom object storage → /tmp]
+    DETECT -->|Web| METHOD{ingestion.fetch_method}
+    METHOD -->|manual| F_MANUAL[httpx GET → HTML]
+    METHOD -->|crawl4ai| F_C4A[Headless Chromium → Markdown]
+    METHOD -->|jina| F_JINA[GET r.jina.ai/url → Markdown]
+    F_MANUAL --> FETCH[Shared guards: timeout, redirect cap,\nsize cap, private-address refusal]
+    F_C4A --> FETCH
+    F_JINA --> FETCH
+    FETCH --> ARCHIVE[PUT bytes → source.html or source.md\nUpdate storage_key + file_size_bytes + metadata_json\nfinal_url, title, content_type, fetch_method, fetched_at]
+    ARCHIVE --> DOWNLOAD
+
+    DOWNLOAD --> SELECT_LOADER{Select loader}
+    SELECT_LOADER -->|PDF| PDF_LOAD[PdfLoader.load]
+    SELECT_LOADER -->|Web| WEB_LOAD[WebLoader.load\nHTML → trafilatura\nMarkdown → its own headings]
+    SELECT_LOADER -->|Text| TXT_LOAD[TextLoader.load\ndetect encoding]
 
     PDF_LOAD --> HAS_TABLES{Document has tables?}
     HAS_TABLES -->|Yes| COMPOSITE[CompositeChunker\nStructural + Table]
@@ -1334,7 +1417,7 @@ flowchart TD
     WEB_LOAD --> RECURSIVE[RecursiveChunker]
     TXT_LOAD --> RECURSIVE
 
-    COMPOSITE --> ENRICH[Metadata Enrichment\nsource_id, chunk_index,\nsection_path, page_number]
+    COMPOSITE --> ENRICH[Metadata Enrichment\nsource_id, chunk_index,\nsection_path, page_number, url]
     STRUCTURAL --> ENRICH
     RECURSIVE --> ENRICH
 
@@ -1345,24 +1428,24 @@ flowchart TD
     EMBED --> SPARSE[Generate sparse vectors\nBM25/IDF]
     SPARSE --> UPSERT[Upsert to Qdrant\nwith payload metadata]
 
-    UPSERT --> SUCCESS[Update source → completed\nSet chunk_count]
+    UPSERT --> SUCCESS[Update source → processed\nSet chunk_count]
     SUCCESS --> CLEANUP[Delete temp file]
     CLEANUP --> DONE([Job complete])
 
     DOWNLOAD -->|Error| FAIL_HANDLER
+    FETCH -->|Error| FAIL_HANDLER
     PDF_LOAD -->|Error| FAIL_HANDLER
     WEB_LOAD -->|Error| FAIL_HANDLER
     EMBED -->|Error| FAIL_HANDLER
     UPSERT -->|Error| FAIL_HANDLER
 
-    FAIL_HANDLER[Handle Failure] --> RETRY_CHECK{retry_count\n< max_retries?}
-    RETRY_CHECK -->|Yes| RETRY[Set status → failed\nARQ auto-retries\nwith backoff]
-    RETRY_CHECK -->|No| DEAD[Set status → failed\nJob marked dead\nStore error_message]
+    FAIL_HANDLER[Handle Failure] --> RETRY_CHECK{job_try\n< queue.max_tries?}
+    RETRY_CHECK -->|Yes| RETRY[Leave status = processing\nraise Retry defer = delay × job_try]
+    RETRY_CHECK -->|No| DEAD[Set status → failed\nStore error_message\nRe-raise]
 
     RETRY --> START
     DEAD --> DONE
 ```
-
 ### 6.2 Retrieval Pipeline Process
 
 ```mermaid
@@ -1488,7 +1571,7 @@ flowchart TD
 
     EXTRACT -->|Error| FAIL[graph_status → failed\nstore error_message]
     WRITE -->|Neo4j error| FAIL
-    FAIL --> NOTE[sources.status stays completed\nvector search unaffected]
+    FAIL --> NOTE[sources.status stays processed\nvector search unaffected]
     NOTE --> RETRY{retry_count\n< max_retries?}
     RETRY -->|Yes| BACKOFF[ARQ retries with backoff]
     RETRY -->|No| DEAD[Mark graph job dead\nsource excluded from graph]
@@ -1584,27 +1667,41 @@ classDiagram
     }
 
     class LoadedDocument {
-        +SourceMetadata metadata
-        +list~TextBlock~ blocks
-        +list~Table~ tables
-        +bool has_tables
+        +UUID source_id
+        +list~ContentBlock~ blocks
+        +str title
         +int page_count
+        +list~str~ warnings
+        +bool has_tables()
     }
 
-    class TextBlock {
+    class ContentBlock {
         +str text
-        +str block_type
-        +int heading_level
+        +BlockType block_type
         +int page_number
-        +int char_start
+        +list~str~ section_path
+        +int heading_level
     }
 
     class SourceMetadata {
-        +str source_id
+        +UUID source_id
         +str source_type
         +str filename
         +str url
-        +str content_hash
+    }
+
+    class FetchedPage {
+        +str url
+        +bytes content
+        +str content_type
+        +WebLoaderMethod method
+    }
+
+    class WebLoaderMethod {
+        <<enumeration>>
+        MANUAL
+        CRAWL4AI
+        JINA
     }
 
     class ChunkConfig {
@@ -1677,8 +1774,14 @@ classDiagram
     }
 
     class WebLoader {
+        +fetch(url, method) FetchedPage
         +load(file_path, metadata) LoadedDocument
+        -_fetch_manual(url) FetchedPage
+        -_fetch_crawl4ai(url) FetchedPage
+        -_fetch_jina(url) FetchedPage
     }
+
+    WebLoader ..> WebLoaderMethod
 
     class TextLoader {
         +load(file_path, metadata) LoadedDocument
@@ -1812,51 +1915,32 @@ classDiagram
 
 ```mermaid
 classDiagram
-    class ObjectStorageProtocol {
-        <<interface>>
-        +upload(key, data, content_type) str
-        +download(key) bytes
+    class ObjectStorage {
+        -StorageSettings settings
+        -BaseClient client
+        +connect() void
+        +close() void
+        +ping() bool
+        +key_for(notebook_id, source_id, filename)$ str
+        +prefix_for(notebook_id, source_id)$ str
+        +put(key, data, content_type) void
+        +get(key) bytes
+        +download(key, dest) void
+        +exists(key) bool
         +delete(key) void
-        +delete_prefix(prefix) void
+        +delete_prefix(prefix) int
+        +presigned_url(key) str
     }
 
-    class MinIOStorage {
-        -str endpoint
-        -str bucket
-        +upload(key, data, content_type) str
-        +download(key) bytes
-        +delete(key) void
-        +delete_prefix(prefix) void
-    }
-
-    class S3Storage {
-        -str bucket
-        -str region
-        +upload(key, data, content_type) str
-        +download(key) bytes
-        +delete(key) void
-        +delete_prefix(prefix) void
-    }
-
-    class FilesystemStorage {
-        -Path base_path
-        +upload(key, data, content_type) str
-        +download(key) bytes
-        +delete(key) void
-        +delete_prefix(prefix) void
-    }
-
-    ObjectStorageProtocol <|.. MinIOStorage
-    ObjectStorageProtocol <|.. S3Storage
-    ObjectStorageProtocol <|.. FilesystemStorage
+    note for ObjectStorage "One boto3 class, not three backends: MinIO and S3 speak the same protocol, so the difference is an endpoint setting rather than a subclass."
 
     class IngestionWorker {
-        +process_ingestion_job(ctx, source_id, notebook_id) void
-        -_update_source_status(db, source_id, status) void
+        +ingest_source(ctx, source_id) void
+        -_fetch_and_archive(storage, source) Path
         -_download_to_temp(storage, storage_key) Path
     }
 
-    IngestionWorker --> ObjectStorageProtocol
+    IngestionWorker --> ObjectStorage
     IngestionWorker --> IngestionService
 
     class NotebookRouter {
@@ -1867,12 +1951,13 @@ classDiagram
     }
 
     class SourceRouter {
-        +upload_source(notebook_id, file) Source
-        +submit_url(notebook_id, request) Source
-        +list_sources(notebook_id) list~Source~
-        +get_source(id) SourceDetail
+        +upload_source(notebook_id, file) SourceUploadResponse
+        +add_url(notebook_id, request) SourceUploadResponse
+        +list_sources(notebook_id) Page~SourceResponse~
+        +get_source(id) SourceResponse
+        +download_source(id) RedirectResponse
         +delete_source(id) void
-        +retry_source(id) Source
+        +retry_source(id) SourceUploadResponse
     }
 
     class ChatRouter {
@@ -2145,15 +2230,15 @@ erDiagram
     SOURCE {
         uuid id PK
         uuid notebook_id FK
-        varchar filename
+        varchar filename "upload: original name — web: the URL as submitted"
         enum source_type "pdf | web | text"
-        varchar content_hash
-        bigint file_size_bytes
-        varchar storage_key
-        enum status "pending | processing | completed | failed"
+        varchar content_hash "upload: SHA-256 of bytes — web: SHA-256 of normalized URL (D23)"
+        bigint file_size_bytes "web: 0 until the worker fetches"
+        varchar storage_key "web: {notebook_id}/{source_id}/source.html, written by the worker"
+        enum status "pending | processing | processed | failed"
         text error_message
-        int chunk_count
-        jsonb metadata_json
+        int chunk_count "NOT NULL, 0 until processed"
+        jsonb metadata_json "web: url, final_url, title, content_type, fetched_at, content_sha256"
         enum graph_status "P8: not_started | pending | processing | completed | failed"
         int entity_count "P8"
         timestamp created_at
@@ -2504,7 +2589,7 @@ flowchart TD
     TRANSIENT --> WHERE{Where did\nit occur?}
 
     WHERE -->|In worker| WORKER_RETRY{retry_count\n< max_retries?}
-    WORKER_RETRY -->|Yes| ARQ_RETRY[ARQ auto-retries\nwith exponential backoff\n30s → 60s → 120s]
+    WORKER_RETRY -->|Yes| ARQ_RETRY[Raise Retry with\ndefer = retry_delay_seconds × job_try\n5s → 10s → 15s]
     WORKER_RETRY -->|No| DEAD_JOB[Mark job: dead\nMark source: failed\nStore error_message]
     DEAD_JOB --> NOTIFY_USER[Frontend shows\nfailed badge\n+ retry button]
 
@@ -2635,6 +2720,8 @@ The API process and worker process are separate OS processes sharing no memory. 
 
 Within each process, concurrency is async (asyncio). The API handles many concurrent HTTP requests on a single event loop. The worker runs up to `max_jobs` (default: 3) concurrent ingestion tasks. All external I/O (DB queries, Qdrant calls, Ollama requests, LLM API calls) uses async clients so the event loop is never blocked.
 
+**`crawl4ai` changes that arithmetic and is the reason it is not the default.** `max_jobs = 3` with the `manual` fetch method means three HTTP requests in flight; with `crawl4ai` it means up to three headless Chromium instances in the worker container, each of which costs hundreds of megabytes and seconds of CPU, and none of which the asyncio event loop can overlap the way it overlaps socket reads. A deployment that turns `crawl4ai` on should lower `max_jobs`, raise `job_timeout_seconds`, and give the browser its own container (architecture.md §8.5) — otherwise a batch of three JavaScript-heavy pages is enough to make the worker look hung.
+
 **Phase 8 addition — queue separation.** Graph jobs run on a *separate ARQ queue* consumed by the same worker process, with its own lower concurrency limit (default 2) and a longer timeout (1800s vs. 600s). The separation exists because the two workloads have opposite characteristics: ingestion is embedding-bound, bounded, and blocks a user who is watching a spinner; graph extraction is LLM-bound, unbounded in cost, and blocks nobody. A shared queue would let a batch of graph jobs delay the ingestion the user is actually waiting on. On the read path, `GraphRetriever` runs *concurrently* with `HybridSearch` under `asyncio.gather` with a traversal timeout, so graph latency is bounded by the vector path rather than added to it.
 
 ---
@@ -2648,14 +2735,14 @@ Maps use cases to components, API endpoints, and data stores.
 | UC-11: Sign In | /me | — | users (JIT insert) | — | — | — |
 | UC-12: Administer Users | /admin/users, /admin/notebooks, /admin/usage, /admin/audit | — | users, admin_actions, llm_calls | — | — | — |
 | UC-1: Notebook CRUD | /notebooks | — | notebooks (owned) | create/drop collection | — | create/detach-delete `:Notebook` |
-| UC-1a: Upload Source | /sources (POST multipart) | IngestionService | sources, ingestion_jobs | upsert points | write original | — |
-| UC-1b: Submit URL | /sources (POST JSON) | IngestionService | sources, ingestion_jobs | upsert points | write fetched content | — |
+| UC-1a: Upload Source | /notebooks/{id}/sources (POST multipart) | IngestionService | sources | upsert points | write original before commit | — |
+| UC-1b: Submit URL | /notebooks/{id}/add-url (POST JSON) | IngestionService, WebLoader | sources | upsert points | worker writes the fetched page | — |
 | UC-2: Deep Search | /deep-search | — | — | — | — | — |
-| UC-2a: Ingest Results | /deep-search/ingest | IngestionService | sources, ingestion_jobs | upsert points | write fetched content | — |
+| UC-2a: Ingest Results | /deep-search/ingest | IngestionService, WebLoader | sources | upsert points | worker writes the fetched page | — |
 | UC-3: Grounded Q&A | /chat (POST SSE) | RetrievalPipeline, GenerationService | chat_sessions, chat_messages | search points | — | — |
 | UC-4: Summary | /summary (POST SSE) | GenerationService, Summarizer | — | scroll points | — | — |
 | UC-5: Audio | /audio (POST) | GenerationService, TTS | — | scroll points | write audio file | — |
-| UC-8: Delete Source | /sources/{id} (DELETE) | — | sources, ingestion_jobs | delete points | delete file | delete source subgraph |
+| UC-8: Delete Source | /sources/{id} (DELETE) | — | sources | delete points | delete file | delete source subgraph |
 | **BP-3: Build Graph** *(P8)* | /graph/build (POST), /graph/status (GET) | GraphExtractor, EntityResolver, CommunityBuilder | sources.graph_status, graph_jobs, notebooks.graph_enabled | scroll points (read chunk text) | — | MERGE nodes + edges, GDS Leiden |
 | **UC-9: Explore Graph** *(P8)* | /graph (GET), /graph/entities/{id} (GET) | GraphStore | — | — | — | neighborhood traversal |
 | **HITL-1: Resolve Review Task** *(P9c)* | /review/tasks (GET), /review/tasks/{id}/resolve (POST) | gate nodes in IngestionService / GraphExtractor / EntityResolver | review_tasks | — | — | MERGE on corrective merge run |

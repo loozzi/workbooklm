@@ -4,21 +4,10 @@ import enum
 import uuid
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, Enum, String, text
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import Boolean, DateTime, Enum, String, text
 from sqlalchemy.orm import Mapped, mapped_column
 
-from models.base import Base, TimestampMixin
-
-# JSONB on Postgres, plain JSON everywhere else. The variant is what lets the unit
-# tests run the real models against SQLite instead of a stand-in.
-JSON_LIST = JSON().with_variant(JSONB(), "postgresql")
-
-
-def enum_values(enum_class: type[enum.Enum]) -> list[str]:
-    """Enum columns must render their values ('user'), not their Python member names
-    ('USER') — otherwise the database holds a spelling no hand-written query uses."""
-    return [member.value for member in enum_class]
+from models.base import JSON_LIST, Base, TimestampMixin, enum_values
 
 
 class UserRole(enum.StrEnum):

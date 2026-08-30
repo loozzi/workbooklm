@@ -142,7 +142,7 @@ workbooklm/
 │   ├── workers/
 │   │   ├── __init__.py
 │   │   ├── ingestion_worker.py     # ARQ worker: pick job → call IngestionService → update DB
-│   │   ├── graph_worker.py         # ◇ PHASE 8 — build graph for a completed source
+│   │   ├── graph_worker.py         # ◇ PHASE 8 — build graph for a processed source
 │   │   └── settings.py             # ARQ WorkerSettings (concurrency, retry, timeouts)
 │   │
 │   └── api/
@@ -274,39 +274,57 @@ The audit trail that pays for admin's reach (D19). One row per action an admin t
 
 | Column | Type | Constraints | Notes |
 |---|---|---|---|
-| id | UUID | PK, default uuid4 | Also used as object storage key |
+| id | UUID | PK, default uuid4 | Also the `{source_id}` segment of the object storage key |
 | notebook_id | UUID | FK → notebooks.id, NOT NULL | CASCADE on notebook delete |
-| filename | VARCHAR(500) | NOT NULL | Original filename or URL |
-| source_type | ENUM('pdf','web','text') | NOT NULL | Determines loader + chunker selection |
-| content_hash | VARCHAR(64) | NOT NULL | SHA-256 of raw content for deduplication |
-| file_size_bytes | BIGINT | NOT NULL | Validated ≤ 50MB on upload |
-| storage_key | VARCHAR(500) | NOT NULL | Object storage path: `{notebook_id}/{source_id}/{filename}` |
+| filename | VARCHAR(500) | NOT NULL | The original filename for an upload; **the URL as submitted** for a web source. A URL longer than 500 characters is rejected with `422` rather than truncated — a truncated URL is an unusable citation |
+| source_type | ENUM('pdf','web','text') | NOT NULL | Determines loader + chunker selection. Stored as VARCHAR + CHECK rather than a native PostgreSQL enum, so the same DDL renders on the in-memory SQLite the unit suite runs on; the CHECK clause is generated from the Python enum (`enum_check_clause`) rather than hand-typed, because a literal `IN (...)` list is a copy of the vocabulary that nothing keeps in sync |
+| content_hash | VARCHAR(64) | NOT NULL | SHA-256. Of the **file bytes** for an upload; of the **normalized URL** for a web source (§6.2, D23) |
+| file_size_bytes | BIGINT | NOT NULL, ≥ 0 | Checked against `ingestion.max_file_size_mb` on upload. `0` at submit time for a web source — nothing has been fetched yet — and rewritten by the worker to the size of the archived page |
+| storage_key | VARCHAR(500) | NOT NULL | `{notebook_id}/{source_id}/{filename}` for an upload, written *before* the row is committed. For a web source the *directory* is fixed at submit and the leaf depends on what the fetch returned — `source.html` or `source.md` (§4.3, §5.1) — so the worker may correct this column when it writes the archive |
 | status | ENUM | NOT NULL, default 'pending' | See SourceStatus below |
 | error_message | TEXT | NULLABLE | Populated on failure |
-| chunk_count | INTEGER | NULLABLE | Populated on completion |
-| metadata_json | JSONB | NULLABLE | Extra source-level metadata (page_count, title, url, fetch_timestamp) |
+| chunk_count | INTEGER | NOT NULL, default 0, ≥ 0 | `0` until the worker finishes. NOT NULL because "not ingested yet" and "unknown" are the same fact here, and a nullable counter makes every reader handle a state that never means anything different |
+| metadata_json | JSONB | NULLABLE | Source-level facts worth keeping after the LoadedDocument is discarded. `page_count`, `title` for a PDF; `url`, `final_url`, `title`, `content_type`, `fetch_method`, `fetched_at`, `content_sha256` for a web source |
 | created_at | TIMESTAMP(tz) | NOT NULL, default now() | |
 | updated_at | TIMESTAMP(tz) | NOT NULL, auto-update | |
 
-**SourceStatus enum:** `pending` → `processing` → `completed` | `failed`
+**SourceStatus enum:** `pending` → `processing` → `processed` | `failed`. The terminal success state is `processed`, not `completed`: `completed` is the vocabulary of `ingestion_jobs.status`, and keeping the two words apart means a log line or a dashboard filter naming one can never be read as describing the other.
 
-**Unique constraint:** `(notebook_id, content_hash)` — prevents duplicate content within a notebook.
+**Unique constraint:** `(notebook_id, content_hash)` — per notebook, not global. A global unique would let one user's upload block every other user's, and hand a stranger's source id to the duplicate check.
+
+**Indexes:**
+
+- `(notebook_id, status)` — the source panel's "what is still pending in this notebook" query.
+- `(notebook_id, updated_at, id)` — every listing is `WHERE notebook_id = ? ORDER BY updated_at DESC, id DESC` under LIMIT/OFFSET. `id` is in the index because it is the tiebreak: stopping at `updated_at` leaves rows written in the same clock tick unordered, and an OFFSET page over an unstable sort repeats one row while skipping another. Stored ascending — both sort keys are reversed together, so the planner walks the index backwards instead of needing a DESC copy.
+
+**What a web source is in this schema.** There is no `web_sources` table and no `url` column. A URL submission produces an ordinary `sources` row with `source_type = 'web'`; the three URL-shaped facts are deliberately kept apart rather than duplicated:
+
+| Where | Which URL | Written by |
+|---|---|---|
+| `filename` | Exactly what the user submitted — the display string, and what a citation shows | API, at submit |
+| `metadata_json.url` | The normalized form (§6.2) — the string `content_hash` was computed over | API, at submit |
+| `metadata_json.final_url` | Where the fetch actually landed after redirects — what the archived bytes are | Worker, after fetch |
+
+A dedicated `url` column would be NULL for two of the three source types and would still not hold more than one of these three.
 
 #### ingestion_jobs
 
 | Column | Type | Constraints | Notes |
 |---|---|---|---|
 | id | UUID | PK, default uuid4 | |
-| source_id | UUID | FK → sources.id, NOT NULL | One job per ingestion attempt |
-| status | ENUM | NOT NULL, default 'queued' | See JobStatus below |
-| retry_count | INTEGER | NOT NULL, default 0 | Incremented on each retry |
+| source_id | UUID | FK → sources.id, NOT NULL, ON DELETE CASCADE | One row per ingestion **attempt**, not one row per source |
+| status | ENUM | NOT NULL | See JobStatus below |
+| retry_count | INTEGER | NOT NULL, default 0 | This attempt's ordinal (ARQ's `job_try` at the time), not a running total |
 | max_retries | INTEGER | NOT NULL, default 3 | |
-| error_message | TEXT | NULLABLE | Last error message |
+| error_message | TEXT | NULLABLE | This attempt's error, if any |
+| error_type | VARCHAR(64) | NULLABLE | Exception class name, e.g. `LoaderError` — same convention as `llm_calls.error_type` |
 | queued_at | TIMESTAMP(tz) | NOT NULL, default now() | |
 | started_at | TIMESTAMP(tz) | NULLABLE | Set when worker picks up job |
-| completed_at | TIMESTAMP(tz) | NULLABLE | Set on success or final failure |
+| completed_at | TIMESTAMP(tz) | NULLABLE | Set on success or this attempt's final failure |
 
 **JobStatus enum:** `queued` → `running` → `completed` | `failed` | `dead` (exceeded max_retries)
+
+**Why this earns its place now (D26).** The reasoning above held as long as nothing needed history *across* attempts. That stopped being true once the error taxonomy work needed to tell a corrupt-PDF's first failure apart from its last: `job_try` and `sources.error_message` are both overwritten in place on every retry, so once a second attempt runs, what the first attempt's error was becomes unrecoverable. `ingestion_jobs` fixes that by giving every attempt its own row — `error_message`/`error_type` per attempt, queryable from Postgres for a future admin view — at the cost this table was deferred to avoid: a second copy of per-attempt state, written by hand instead of owned by Redis. That cost is worth paying because the thing being kept in sync is per-attempt *history*, which Redis discards the moment a job finishes; ARQ's `job_try` only ever describes the attempt in flight.
 
 #### chat_sessions
 
@@ -408,13 +426,22 @@ bucket: workbooklm-uploads
 │
 ├── {notebook_id}/
 │   ├── {source_id}/
-│   │   └── {original_filename}        # Raw uploaded file, untouched
+│   │   └── {original_filename}        # Upload: the raw file, untouched
 │   ├── {source_id}/
-│   │   └── {original_filename}
+│   │   └── source.html                # Web source (manual): the page, unmodified
+│   ├── {source_id}/
+│   │   └── source.md                  # Web source (jina / crawl4ai): Markdown, as returned
 │   └── ...
 ```
 
-Files are stored with the original filename for debuggability. The `source_id` directory prevents name collisions. The bucket structure mirrors the relational hierarchy for easy cleanup on notebook deletion.
+Uploads keep their original filename for debuggability; the `{source_id}` directory prevents name collisions. Web sources use a fixed leaf instead, because their `filename` is a URL — slashes, query strings and percent-escapes are not a path segment, and a key derived from one would be neither readable nor stable. Which leaf depends on the fetch method (§5.1): `source.html` when the bytes are HTML, `source.md` when the reader already returned Markdown. The extension is not decoration — it is what tells a later reader, and the presigned download, what the archived bytes actually are.
+
+Two writes, two orders, one rule — *the bytes exist before anything points at them*:
+
+- **Upload:** object first, row second. A failure in between leaves an invisible orphan blob rather than a visible row pointing at nothing.
+- **Web source:** the row is committed with a `storage_key` that has no object behind it yet, and the worker writes it after the fetch — correcting the leaf first if the method returned Markdown. The gap is real and bounded by the job: while `status` is `pending` or `processing`, `GET /sources/{id}/download` has nothing to sign and answers `409` rather than a presigned URL to a 404, which is also why rewriting the key in that window is safe.
+
+The bucket structure mirrors the relational hierarchy, so deleting a notebook is a single `delete_prefix({notebook_id}/)`.
 
 ### 4.4 Neo4j Graph Schema *(Phase 8 — planned)*
 
@@ -500,8 +527,68 @@ class LoaderProtocol(Protocol):
 | Loader | Library | Key Behavior |
 |---|---|---|
 | PdfLoader | PyMuPDF (fitz) | Extracts text block-by-block preserving reading order. Detects headings via font size heuristics. Extracts tables as structured objects. Tracks page numbers per block. Falls back to OCR (Tesseract via pytesseract) for scanned pages with low text density. |
-| WebLoader | httpx + trafilatura | Fetches URL content. Trafilatura strips nav, footer, ads, cookie banners. Preserves heading hierarchy from HTML semantics (`<h1>`–`<h6>`). Extracts `<title>`, meta description, canonical URL. |
+| WebLoader | httpx + trafilatura, optionally Jina Reader or Crawl4AI | `fetch()` retrieves the page through one of three methods (below); `load()` parses whatever was archived — trafilatura over HTML (strips nav, footer, ads and cookie banners, keeps the `<h1>`–`<h6>` hierarchy), or the heading structure directly when the method already returned Markdown. |
 | TextLoader | chardet + built-in | Detects encoding via chardet. Normalizes line endings. Splits on double newlines as paragraph boundaries. |
+
+#### Fetching a web source
+
+`WebLoader` is the only loader whose input does not exist when the job starts. It owns the retrieval as well as the parse (D24), and retrieval has **three interchangeable methods** (D25) because "read this page" is not one problem:
+
+| Method | How | Costs | Use it when |
+|---|---|---|---|
+| `manual` *(default)* | httpx GET → raw HTML → trafilatura | None. No third party, no browser, ~200ms | The page ships its content in the HTML. Most articles, docs and papers |
+| `crawl4ai` | Headless Chromium renders the page, returns cleaned Markdown | A browser per fetch: seconds, hundreds of MB of RAM, a much larger local attack surface | The HTML is an empty shell and the text arrives by JavaScript |
+| `jina` | GET `https://r.jina.ai/{url}` → Markdown | **The URL and the page content pass through a third party.** Network dependency, rate limits, possibly a key | Rendering is needed but running a browser is not wanted — and the content is not sensitive |
+
+```python
+class WebLoaderMethod(enum.StrEnum):
+    MANUAL = "manual"
+    CRAWL4AI = "crawl4ai"
+    JINA = "jina"
+
+
+class FetchedPage(BaseModel):
+    """What one fetch produced, by whichever method. Lives in rag/schemas.py,
+    like every other type that crosses the rag/ boundary."""
+
+    url: str                      # the FINAL url, after redirects — what was actually read
+    content: bytes                # exactly what came back, archived unmodified
+    content_type: str | None      # "text/html" | "text/markdown" — decides how load() parses
+    method: WebLoaderMethod       # which one produced this, recorded on the source
+
+
+class WebLoader:
+    def fetch(self, url: str, method: WebLoaderMethod | None = None) -> FetchedPage:
+        """Retrieve the page. `method` defaults to ingestion.fetch_method.
+
+        Every method, not just `manual`, raises LoaderError — never an HTTP
+        exception — for:
+          - a scheme other than http/https
+          - a host resolving to a loopback, link-local, private or reserved
+            address, re-checked on every redirect hop (a block that only
+            inspects the submitted URL is worthless against a public host
+            that 302s to 127.0.0.1)
+          - a body exceeding ingestion.max_fetch_size_mb, enforced while
+            streaming rather than from Content-Length, which is a claim
+          - more than ingestion.max_fetch_redirects hops
+          - a non-2xx status, or a content type that is neither HTML nor text
+        """
+
+    def load(self, file_path: Path, metadata: SourceMetadata) -> LoadedDocument:
+        """Parse the ARCHIVED page. LoaderProtocol's signature, unchanged.
+
+        Branches on what is in the file, not on how it got there: HTML goes
+        through trafilatura; Markdown is parsed for its heading structure
+        directly, because a reader that already produced `## Heading` has done
+        the work trafilatura would be guessing at.
+        """
+```
+
+**Three methods, one archive.** The worker writes `content` to object storage before parsing, whatever produced it, so `load()` always reads a durable file and a re-ingest reproduces the page as it was on the day it was added rather than silently substituting a page that has since changed. It is also the only reason `GET /sources/{id}/download` can return anything for a web source. What differs is the leaf name: `source.html` for `manual`, `source.md` for a method that returned Markdown. The API reserves the `.html` default at submit; the worker corrects `storage_key` when it writes, which is safe because nothing can read the key while the source is still `pending` (§4.3). `metadata_json.fetch_method` records which method produced the archive — without it, "why does this source have no headings" is unanswerable six weeks later.
+
+**Choosing a method.** `ingestion.fetch_method` sets the default and the `method` argument overrides it per call. Automatic escalation — `manual` first, retry with the configured fallback when the extracted text comes back implausibly short for a page that returned 200 — is the intended behavior and is *(planned)*; until it lands, a JavaScript-only page fails visibly as a source with almost no chunks rather than quietly re-fetching.
+
+`fetch()` performs network I/O from inside `rag/`, and that is allowed: the dependency rule (§3.1) forbids `fastapi` and `sqlalchemy` under `rag/`, not I/O. This class still touches no database, no object storage and no request context. Reading a document is what a loader is for — for a web page, where the document lives is the only thing that differs, and the rules that govern getting it (timeouts, redirect policy, size cap, address blocklist, user agent) belong beside the parser that depends on them rather than copied into every caller. `crawl4ai` and the Jina client are **optional dependencies**: importing them lazily inside their branch keeps a worker that only ever uses `manual` from installing Chromium.
 
 #### ChunkerProtocol
 
@@ -787,41 +874,57 @@ class CitationVerifier:
 ### 5.4 Async Worker (`src/workers/`)
 
 ```python
-# ingestion_worker.py
+# workers/ingestion_worker.py
 
-async def process_ingestion_job(ctx: dict, source_id: str, notebook_id: str) -> None:
+async def ingest_source(ctx: dict, source_id: str) -> None:
+    """The ARQ task. One argument — everything else is a lookup, so a job that
+    outlives a deploy cannot carry a stale copy of a row with it.
+
+    1. Clear and bind structlog contextvars (job_id, job_try, source_id), so every
+       line this job emits is attributable without threading a logger through the
+       call stack. Cleared first: correct even if the job is ever awaited inline
+       from a test rather than scheduled as its own task.
+    2. Load the Source row (via SourceRepository on a worker-owned session), bind
+       notebook_id, set status -> processing and COMMIT. The commit is the point:
+       a polling client has to see `processing` while the rest of the job runs.
+    3. Get the bytes onto local disk, which is the only step that differs by type:
+         pdf | text -> storage.download(source.storage_key, tmp)
+         web        -> page = WebLoader().fetch(metadata_json["url"])
+                       storage.put(source.storage_key, page.content)
+                       update file_size_bytes and metadata_json
+                       (final_url, content_type, fetched_at, content_sha256)
+    4. IngestionService.ingest(file_path, metadata) -> IngestionResult
+    5. status -> processed, chunk_count set, commit. Delete the temp file.
+    6. On exception:
+         job_try >= queue.max_tries -> status = failed, error_message, re-raise
+         otherwise                  -> raise Retry(defer=retry_delay * job_try)
+                                       and leave the row in `processing`
+       A source that is about to be retried is not a failed source; a red X that
+       turns back into a spinner is worse than a spinner that takes a while.
+
+    The worker process runs separately from the API. It imports from src/rag/,
+    src/services/, src/repo/ and src/models/ — never from src/api/.
     """
-    ARQ task function. Called by the worker when a job is dequeued.
-
-    Steps:
-    1. Update source status → "processing" in PostgreSQL
-    2. Download original file from object storage to temp directory
-    3. Call IngestionService.ingest(file_path, metadata)
-    4. On success: update source status → "completed", set chunk_count
-    5. On failure: update source status → "failed", store error_message
-       ARQ handles retry with exponential backoff automatically.
-    6. Clean up temp file
-
-    The worker process runs separately from the API process.
-    It imports from src/rag/ and src/services/ but never from src/api/.
-    """
-    ...
 ```
 
-**ARQ Worker Settings:**
+**ARQ worker settings** (`workers/settings.py`) — every number comes from `QueueSettings`, so the queue is tuned in one place rather than in a class body:
 
 ```python
 class WorkerSettings:
-    functions = [process_ingestion_job]
-    redis_settings = RedisSettings(host="localhost", port=6379)
-
-    max_jobs = 3                    # Concurrent ingestion jobs
-    job_timeout = 600               # 10 minutes per job (large PDFs)
-    retry_jobs = True
-    max_tries = 4                   # 1 initial + 3 retries
-    retry_delay = 30                # Base delay in seconds (ARQ applies backoff)
-    health_check_interval = 30
+    functions = [
+        func(
+            ingest_source,
+            name="ingest_source",              # the name the API enqueues by
+            max_tries=settings.queue.max_tries,          # 3
+            timeout=settings.queue.job_timeout_seconds,  # 20
+        ),
+    ]
+    on_startup = startup      # opens Database, VectorStore, ObjectStorage into ctx
+    on_shutdown = shutdown    # closes them
+    redis_settings = QueueClient.get_redis_settings(settings.queue)
 ```
+
+`job_timeout_seconds` is 20 in development because a stuck job should be obvious in seconds, not minutes. It is the first number to raise when real PDFs and real pages arrive — a 200-page scan with an OCR fallback will not finish inside it.
 
 ### 5.5 Graph Layer *(`src/rag/graph/` — Phase 8, planned)*
 
@@ -946,7 +1049,7 @@ class GraphRetrievalConfig(BaseModel):
 
 async def process_graph_job(ctx: dict, source_id: str, notebook_id: str) -> None:
     """
-    ARQ task, enqueued after a source reaches status "completed".
+    ARQ task, enqueued after a source reaches status "processed".
 
     1. Update source.graph_status → "processing"
     2. Scroll all chunks for this source from Qdrant
@@ -1058,11 +1161,13 @@ All routes are prefixed with `/api/v1`. Every route requires `Authorization: Bea
 | GET | `/notebooks` | any | List **the caller's** notebooks | 200 + Notebook[] |
 | GET | `/notebooks/{id}` | owner | Get notebook detail (with source summary) | 200 + NotebookDetail |
 | DELETE | `/notebooks/{id}` | owner | Delete notebook + all sources + Qdrant collection | 204 |
-| POST | `/notebooks/{id}/sources` | owner | Upload a document or submit a URL | 202 + Source (status: pending) |
-| GET | `/notebooks/{id}/sources` | owner | List sources with status | 200 + Source[] |
-| GET | `/sources/{id}` | owner | Get source detail + status | 200 + SourceDetail |
+| POST | `/notebooks/{id}/sources` | owner | Upload a document (multipart) | 202 + `{source_id, status}` |
+| POST | `/notebooks/{id}/add-url` | owner | Submit a URL as a source (JSON) | 202 + `{source_id, status}` |
+| GET | `/notebooks/{id}/sources` | owner | List sources with status | 200 + Page[Source] |
+| GET | `/sources/{id}` | owner | Get source detail + status | 200 + Source |
+| GET | `/sources/{id}/download` | owner | Redirect to a short-lived presigned URL for the stored bytes — the fetched page for a web source | 307 |
 | DELETE | `/sources/{id}` | owner | Delete source + chunks from Qdrant | 204 |
-| POST | `/sources/{id}/retry` | owner | Retry a failed ingestion | 202 + Source (status: pending) |
+| POST | `/sources/{id}/retry` *(planned)* | owner | Retry a failed ingestion | 202 + `{source_id, status}` |
 | POST | `/notebooks/{id}/chat` | owner | Send a question (SSE stream) | 200 + SSE stream |
 | GET | `/notebooks/{id}/chat/sessions` | owner | List chat sessions | 200 + ChatSession[] |
 | GET | `/chat/sessions/{id}/messages` | owner | Get messages in a session | 200 + ChatMessage[] |
@@ -1077,7 +1182,7 @@ All routes are prefixed with `/api/v1`. Every route requires `Authorization: Bea
 | GET | `/admin/audit` | admin | The `admin_actions` log, filterable by admin and target | 200 + AdminAction[] |
 | GET | `/health` | **none** | Per-dependency health (Postgres, Qdrant, object storage) | 200 all up, 503 any down |
 | GET | `/live` | **none** | Liveness check — touches no dependency | 200 |
-| POST | `/notebooks/{id}/graph/build` *(Phase 8)* | owner | Enable graph + enqueue build for all completed sources | 202 + GraphBuildStatus |
+| POST | `/notebooks/{id}/graph/build` *(Phase 8)* | owner | Enable graph + enqueue build for all processed sources | 202 + GraphBuildStatus |
 | GET | `/notebooks/{id}/graph/status` *(Phase 8)* | owner | Per-source graph build progress | 200 + GraphBuildStatus |
 | GET | `/notebooks/{id}/graph` *(Phase 8)* | owner | Fetch subgraph for visualization (optionally filtered by entity or type) | 200 + Subgraph |
 | GET | `/notebooks/{id}/graph/entities/{entity_id}` *(Phase 8)* | owner | Entity detail: neighbors + all evidence chunks | 200 + EntityDetail |
@@ -1093,31 +1198,51 @@ All routes are prefixed with `/api/v1`. Every route requires `Authorization: Bea
 Content-Type: multipart/form-data
 
 file: <binary>
-source_type: "pdf" | "text"    (auto-detected if omitted)
 ```
+
+There is no `source_type` field. It is derived from the filename extension (`EXTENSION_TO_SOURCE_TYPE` in `models/source.py`), never from the multipart part's `Content-Type` — that header is whatever the client claimed the bytes were, and making it the vocabulary would let an unverified string decide which loader runs.
 
 **Response (202):**
 
 ```json
 {
-  "id": "uuid",
-  "notebook_id": "uuid",
-  "filename": "architecture_guide.pdf",
-  "source_type": "pdf",
-  "status": "pending",
-  "file_size_bytes": 2483200,
-  "created_at": "2026-08-13T10:30:00Z"
+  "source_id": "uuid",
+  "status": "pending"
 }
 ```
 
-#### POST /notebooks/{id}/sources (URL Submission)
+Two fields, deliberately. The row is not finished — `chunk_count`, `metadata_json` and the terminal status are the worker's to write — so returning a full Source here would hand the client a snapshot that is stale before it renders. `GET /sources/{id}` is the one shape that describes a source at every stage of its life, and it is what the client polls anyway.
+
+**Errors:** `409 SOURCE_DUPLICATE`, `413 SOURCE_TOO_LARGE`, `422 SOURCE_UNSUPPORTED_TYPE`, `422 SOURCE_LIMIT_REACHED`, `500 SOURCE_UPLOAD_FAILED`.
+
+#### POST /notebooks/{id}/add-url (URL Submission)
 
 ```json
 {
-  "url": "https://example.com/article",
-  "source_type": "web"
+  "url": "https://example.com/article"
 }
 ```
+
+**Response (202):** identical to the upload — `{ "source_id": "uuid", "status": "pending" }`.
+
+A separate path rather than a second body shape on `/sources` (D22), and `source_type` is not a field: this endpoint produces `web` sources and nothing else, so accepting the value would only create a way for a client to contradict the path it called.
+
+**What this request does not do: fetch the page.** It validates the scheme (`http`/`https`), that the URL parses and has a host, that it is ≤ 500 characters, and the per-notebook source cap; then it normalizes the URL, hashes it, writes a `pending` row and enqueues. Everything else about the URL is unknown until the worker runs, and a fetch failure is reported the way every other ingestion failure is — `status = failed` with an `error_message` — not as a synchronous error here. An earlier draft (UC-1b step 4) sent a `HEAD` request with a 5s timeout to check reachability: it was dropped because it puts a third-party network call in a request path, fetches the site twice, opens the SSRF surface inside the API process instead of the worker, and still cannot promise the page is reachable a second later when the job actually runs.
+
+**URL normalization.** This is the string `content_hash` is computed over (D23), and therefore the exact definition of "this link is already in the notebook":
+
+| Rule | Example |
+|---|---|
+| Lowercase the scheme and host | `HTTPS://Example.COM/a` → `https://example.com/a` |
+| Drop the default port | `https://example.com:443/a` → `https://example.com/a` |
+| Drop the fragment | `.../article#section-2` → `.../article` |
+| Strip one trailing slash from a non-empty path | `.../article/` → `.../article` |
+| Drop known tracking parameters (`utm_*`, `fbclid`, `gclid`, `mc_eid`) | `?utm_source=x&id=7` → `?id=7` |
+| Sort the remaining query parameters | `?b=2&a=1` → `?a=1&b=2` |
+
+The rest of the query string is kept: on a large part of the web, `?id=7` *is* the document. Note what normalization does **not** attempt — following redirects, resolving `www.`, or comparing page content. Two URLs that differ after these rules are two sources, even if they serve the same article (D23).
+
+**Errors:** `409 SOURCE_DUPLICATE` (this link is already in the notebook), `422 SOURCE_INVALID_URL`, `422 SOURCE_LIMIT_REACHED`.
 
 #### POST /notebooks/{id}/chat
 
@@ -1494,91 +1619,63 @@ volumes:
   neo4j_data:      # Phase 8
 ```
 
-Note that `api` and `worker` gain `neo4j` in `depends_on` when Phase 8 lands, but neither becomes hard-dependent on it at runtime — `/ready` reports Neo4j separately and a graph outage degrades to vector-only retrieval rather than failing the service.
+Note that `api` and `worker` gain `neo4j` in `depends_on` when Phase 8 lands, but neither becomes hard-dependent on it at runtime — `/health` reports Neo4j separately and a graph outage degrades to vector-only retrieval rather than failing the service.
 
 ### 7.2 Configuration (`src/config.py`)
 
+One `BaseSettings` class composed of nested `BaseModel` groups, so a knob is named after the thing it configures (`settings.storage.bucket`, not `settings.storage_bucket`) and a new dependency adds a group instead of a prefix convention nobody enforces.
+
 ```python
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_prefix="WLM_")
+    model_config = SettingsConfigDict(
+        env_file=(".env", ".env.local"),
+        env_file_encoding="utf-8",
+        env_nested_delimiter="__",     # WORKBOOKLM_DATABASE__HOST -> database.host
+        env_prefix="WORKBOOKLM_",
+        extra="ignore",
+        frozen=True,                   # read once at boot, never mutated afterwards
+    )
 
-    # Auth (§5.6)
-    auth_enabled: bool = True
-    auth_provider: Literal["firebase", "dev"] = "firebase"
-    firebase_project_id: str | None = None
-    firebase_credentials_path: str | None = None   # service account JSON
-    bootstrap_admin_emails: list[str] = []         # JIT-provisioned with role='admin'
-    auth_last_seen_throttle_seconds: int = 300     # Cap last_seen_at writes per user
-    admin_audit_enabled: bool = True               # Local dev only reason to turn off
+    environment: Literal["dev", "test", "prod"] = "dev"
+    debug: bool = False
+    api_host: str = "0.0.0.0"
+    api_port: int = 8000
 
-    # Database
-    database_url: str = "postgresql+asyncpg://workbooklm:localdev@localhost:5432/workbooklm"
-
-    # Redis
-    redis_url: str = "redis://localhost:6379"
-
-    # Qdrant
-    qdrant_host: str = "localhost"
-    qdrant_port: int = 6333
-
-    # Object Storage
-    storage_backend: Literal["minio", "s3", "filesystem"] = "minio"
-    storage_endpoint: str = "localhost:9000"
-    storage_access_key: str = "minioadmin"
-    storage_secret_key: str = "minioadmin"
-    storage_bucket: str = "workbooklm-uploads"
-
-    # Ollama
-    ollama_base_url: str = "http://localhost:11434"
-    embedding_model: str = "nomic-embed-text"
-
-    # LLM
-    llm_provider: Literal["openai", "anthropic", "ollama"] = "openai"
-    llm_model: str = "gpt-4o-mini"
-    llm_api_key: str | None = None
-
-    # Cost accounting (§8.3) — prices themselves live in code, not here
-    cost_tracking_enabled: bool = True        # Off = skip DB persistence; the log line still happens
-
-    # Reranker
-    reranker_provider: Literal["cohere", "bge"] = "cohere"
-    cohere_api_key: str | None = None
-
-    # Ingestion
-    max_file_size_mb: int = 50
-    max_sources_per_notebook: int = 20
-    default_chunk_size: int = 512
-    default_chunk_overlap: int = 64
-
-    # Worker
-    worker_max_retries: int = 3
-    worker_job_timeout: int = 600
-
-    # ── Graph / Neo4j (Phase 8 — planned) ──
-    graph_enabled: bool = False               # Global kill switch; off until Phase 8 ships
-    neo4j_uri: str = "bolt://localhost:7687"
-    neo4j_user: str = "neo4j"
-    neo4j_password: str = "localdev"
-    neo4j_database: str = "neo4j"
-
-    graph_extraction_llm: str = "ollama"      # "ollama" (cheap default) or the cloud llm_provider
-    graph_extraction_batch_size: int = 5      # Chunks per extraction LLM call
-    graph_entity_types: list[str] = [
-        "Person", "Organization", "Concept", "Technology", "Location", "Event",
-    ]
-    graph_entity_merge_threshold: float = 0.92
-    graph_default_hops: int = 2
-    graph_community_levels: int = 2           # Leiden hierarchy depth
-    graph_job_timeout: int = 1800             # 30 min — extraction is slower than ingestion
+    database:  DatabaseSettings   # host/port/user/password/name/driver/pool_size/echo + .dsn
+    qdrant:    QdrantSettings     # host/port/grpc_port/use_tls/api_key/collection_prefix + .url
+    queue:     QueueSettings      # Redis host/port/db/password, max_tries,
+                                  # retry_delay_seconds, job_timeout_seconds + .dsn
+    embedding: EmbeddingSettings  # provider/base_url/model/dimensions
+    llm:       LLMSettings        # provider/base_url/model/api_key/temperature/max_tokens
+    storage:   StorageSettings    # endpoint/access_key/secret_key/bucket/region/presign_expires
+    auth:      AuthSettings       # enabled/provider/firebase_*/bootstrap_admin_emails/...
+    ingestion: IngestionSettings  # below
+    logging:   LoggingSettings    # level/format/library_levels
 ```
 
-All configuration flows through this single `Settings` class. No magic strings scattered across modules. Environment variables use the `WLM_` prefix to avoid collisions.
+A `dsn`/`url` is a computed property on the group that owns the parts, never a string in `.env`. One password with a `@` in it is all it takes for a hand-assembled DSN to become an afternoon; `quote_plus` in one property is the fix, applied everywhere by construction.
 
-Two auth settings are refused at startup rather than trusted:
+**Ingestion group** (`WORKBOOKLM_INGESTION__*`):
 
-- `auth_enabled = False` runs every request as a synthetic local user. It exists so `docker compose up` yields a working system with no Firebase project, and the app **fails to start** if it is set while the environment is production.
-- `auth_provider = "dev"` is refused the same way, for the same reason. A verifier that accepts `dev:someone@example.com` as proof of identity is a development tool, and the only safe place to enforce that is the process that reads the config.
+| Setting | Default | Notes |
+|---|---|---|
+| `max_file_size_mb` | 50 | Configured in MB because that is the unit an operator thinks in; compared in bytes through the `max_file_size_bytes` property, because that is the unit a request arrives in |
+| `max_sources_per_notebook` | 50 | |
+| `allowed_source_types` | `["pdf", "text"]` | Narrows what the code already supports; it cannot widen it. `"web"` is absent by construction — it is produced by URL submission, never by an upload |
+| `fetch_method` *(planned)* | `"manual"` | Default retrieval method: `manual` \| `crawl4ai` \| `jina` (§5.1). A per-call argument overrides it |
+| `jina_base_url` *(planned)* | `https://r.jina.ai/` | Only read when the method is `jina` |
+| `jina_api_key` *(planned)* | `None` | Blank means the anonymous tier and its rate limit |
+| `fetch_timeout_seconds` *(planned)* | 15 | Total budget for one page fetch. `crawl4ai` needs a larger one than `manual` — a browser render is seconds, not milliseconds |
+| `max_fetch_size_mb` *(planned)* | 10 | Response body cap for a web source |
+| `max_fetch_redirects` *(planned)* | 5 | |
+| `fetch_user_agent` *(planned)* | `WorkbookLM/1.0` | Honest identification. A site that blocks it is a fetch failure to report, not something to disguise |
 
+The formats themselves — and the map from a filename to a `SourceType` — live beside the enum in `models/source.py`, not here: accepting an extension is only meaningful if a loader exists to read it, and that is a fact about the code rather than a knob for an operator.
+
+**Two rules that are enforced, not merely documented:**
+
+- **No environment variable is read outside this module.** `Settings` is the single reader and handlers receive it as `SettingsDep`. Calling `get_settings()` inside a handler reaches the `lru_cache`d global, which is *not* the instance `create_app()` was handed — in tests the two disagree, and the clients lifespan opened would be configured from one while the handler read the other.
+- **Refused at startup, not at runtime:** `auth.enabled = False` or `auth.provider = "dev"` while `environment = "prod"`, and `provider = "firebase"` with no `firebase_project_id` (`aud` and `iss` are both verified against it, so without one every request would 401 at runtime instead of failing here, once, in front of whoever deployed it).
 ---
 
 ## 8. Cross-Cutting Concerns
@@ -1593,11 +1690,19 @@ Errors are categorized into three tiers:
 | **Transient infra** (retryable) | Ollama timeout, Qdrant connection reset, LLM rate limit | Retry with exponential backoff (worker: automatic via ARQ; API: manual retry) |
 | **Fatal** (5xx) | Corrupted PDF, unrecoverable parse error | Log full traceback, mark source as "failed" with error_message, surface to user |
 
+Every 4xx carries a code from `api/errors.py`, because clients branch on it — `AUTH_TOKEN_EXPIRED` means refresh and retry, `AUTH_INVALID_TOKEN` means sign out. Adding a case means adding a constant, never reusing a near-match: URL submission introduces **`SOURCE_INVALID_URL`** (422) rather than borrowing `SOURCE_UNSUPPORTED_TYPE`, which is the answer to "this extension has no loader" and would send a client looking at a file picker.
+
 **rag/ layer exceptions** (never raise HTTP exceptions):
 
 ```python
 class RAGError(Exception): ...
-class LoaderError(RAGError): ...         # File parsing failures
+class LoaderError(RAGError): ...         # Parse failures — and, for WebLoader.fetch,
+                                         # everything that stops a page from being read:
+                                         # DNS, timeout, non-2xx, wrong content type,
+                                         # oversize body, a blocked private address.
+                                         # The worker maps them all to status = failed;
+                                         # a fetch error is not a different kind of
+                                         # "this source cannot be loaded".
 class ChunkerError(RAGError): ...        # Chunking failures
 class EmbeddingError(RAGError): ...      # Embedding generation failures
 class VectorStoreError(RAGError): ...    # Qdrant operation failures
@@ -1610,7 +1715,7 @@ class ExtractionError(GraphError): ...   # Entity/relation extraction failures
 class GraphStoreError(GraphError): ...   # Neo4j connection or Cypher failures
 ```
 
-`GraphError` is treated differently from its siblings on the **read** path: `GraphStoreError` during retrieval is caught inside the pipeline, logged, and swallowed — the query proceeds on vector candidates alone. On the **write** path (graph worker) it behaves like any other job failure: retry with backoff, then mark `sources.graph_status = failed` while leaving `sources.status = completed` untouched, since search still works.
+`GraphError` is treated differently from its siblings on the **read** path: `GraphStoreError` during retrieval is caught inside the pipeline, logged, and swallowed — the query proceeds on vector candidates alone. On the **write** path (graph worker) it behaves like any other job failure: retry with backoff, then mark `sources.graph_status = failed` while leaving `sources.status = processed` untouched, since search still works.
 
 The API layer catches `RAGError` subtypes and maps them to appropriate HTTP responses. The worker layer catches them and updates PostgreSQL job/source records.
 
@@ -1624,7 +1729,7 @@ The API layer catches `RAGError` subtypes and maps them to appropriate HTTP resp
 | LLM cost | `LLMClient` wrapper + `llm_calls` table | One `llm.call` log line and one ledger row per provider call: operation, model, token counts, `cost_usd`, `latency_ms`. See §8.3. |
 | Health checks | `/live` + `/health` | Liveness (the process answers) vs. dependency health (Postgres, Qdrant, object storage each reported by name; 503 if any is down). Redis joins once `services/queue.py` has a client. |
 | Graph metrics *(Phase 8)* | Custom timing decorators | Per source: `extract_ms`, `resolve_ms`, `graph_upsert_ms`, `community_ms`, `entities_extracted`, `relations_extracted`, `entities_merged`. Per query: `graph_traverse_ms`, `anchor_entities`, `subgraph_size`. Extraction token counts are logged explicitly — it is the one component whose cost scales with corpus size. |
-| Graph readiness *(Phase 8)* | `/ready` reports Neo4j as a **non-blocking** dependency | Neo4j down → `{"neo4j": "degraded"}` with an overall 200, because vector retrieval still works. Only PostgreSQL, Qdrant, and Redis can produce a 503. |
+| Graph readiness *(Phase 8)* | `/health` reports Neo4j as a **non-blocking** dependency | Neo4j down → `{"neo4j": "degraded"}` with an overall 200, because vector retrieval still works. Only PostgreSQL, Qdrant, and Redis can produce a 503. |
 
 ### 8.3 Cost Accounting
 
@@ -1744,7 +1849,7 @@ tests/
 │   ├── test_retrieval_e2e.py          # Seed Qdrant → query → verify ranked results
 │   ├── test_deep_search_e2e.py        # Web search → select → ingest → verify
 │   ├── test_tenant_isolation_e2e.py   # Two users: notebooks, sources, chat, usage — none visible across
-│   ├── test_graph_build_e2e.py        # ◇ P8: completed source → graph job → nodes+edges in Neo4j
+│   ├── test_graph_build_e2e.py        # ◇ P8: processed source → graph job → nodes+edges in Neo4j
 │   └── test_graph_retrieval_e2e.py    # ◇ P8: seeded graph → multi-hop query → expected evidence chunks
 │
 └── conftest.py
@@ -1768,7 +1873,10 @@ tests/
 | Resource enumeration | Unreachable resources return `404`, never `403` (D20) | Unchanged |
 | Token revocation | `users.is_active` checked per request — immediate. Firebase-side disable lags by up to the token TTL (≤1h) | Set both; optionally enable `check_revoked` at the cost of a round trip per request |
 | Privilege lockout | Admins cannot demote themselves; the last active admin cannot be demoted (§6.2) | Unchanged |
-| File upload validation | Type check + size limit (50MB) | Add virus scanning (ClamAV), stricter MIME validation |
+| File upload validation | Extension check + size limit (`ingestion.max_file_size_mb`, 50MB) + per-notebook source cap. The client's `Content-Type` is ignored | Add virus scanning (ClamAV), content sniffing that agrees with the extension |
+| Server-side request forgery | `POST /notebooks/{id}/add-url` is the one place a user makes the server fetch an address they chose. The API accepts only `http`/`https`; the fetch itself (`WebLoader.fetch`, §5.1) refuses loopback, link-local, private and reserved addresses, **re-checked on every redirect hop**, caps the body while streaming, and caps redirect count. It runs in the worker, not the API process | Egress allowlist or an outbound proxy if URL ingestion is ever opened to untrusted users |
+| Third-party page readers | `fetch_method = "jina"` sends the submitted URL to `r.jina.ai` and the page content comes back through it. That is data egress to a party who is not in any other part of this system, so it is a per-deployment choice with a default of `manual`, and it is recorded per source in `metadata_json.fetch_method` | Keep it off for anything private. If it is on, say so where users add sources — the URL they paste leaves the deployment |
+| Headless browser | `fetch_method = "crawl4ai"` runs Chromium on untrusted pages inside the worker: a renderer, a JS engine and whatever the page chooses to execute. The address blocklist also stops protecting on its own here, since script inside the page issues its own requests | Run the browser in its own container with no network route to internal services, not beside the worker |
 | SQL injection | Prevented by SQLAlchemy ORM | No raw SQL queries anywhere |
 | Cypher injection *(Phase 8)* | All Cypher uses parameterized queries (`$notebook_id`, `$entities`); no string interpolation of user input, including entity names | Same rule; additionally never expose a raw-Cypher endpoint to clients |
 | Graph data isolation *(Phase 8)* | Every node carries `notebook_id`; every query is scoped by it, and the notebook is ownership-checked before the query runs (D18) | Unchanged — `user_id` scoping in Cypher would duplicate a check already made upstream |
@@ -1844,7 +1952,6 @@ User uploads PDF via React UI
   │   ├─ Check (notebook_id, content_hash) uniqueness in PostgreSQL
   │   ├─ Store file → MinIO: {notebook_id}/{source_id}/{filename}
   │   ├─ INSERT source record (status: "pending")
-  │   ├─ INSERT ingestion_job record (status: "queued")
   │   ├─ Enqueue job → ARQ/Redis
   │   └─ Return 202 { source_id, status: "pending" }
   │
@@ -1858,11 +1965,13 @@ User uploads PDF via React UI
   │   │   ├─ StructuralChunker.chunk() → Chunk[]
   │   │   ├─ EmbeddingService.embed_batch() → vectors
   │   │   └─ QdrantVectorStore.upsert() → done
-  │   ├─ UPDATE source status → "completed", chunk_count = N
+  │   ├─ UPDATE source status → "processed", chunk_count = N
   │   └─ Clean up temp file
   │
-  └─ React: poll sees status "completed", updates source panel
+  └─ React: poll sees status "processed", updates source panel
 ```
+
+**A URL source (`POST /notebooks/{id}/add-url`) differs in exactly four places.** The route validates and normalizes the URL instead of a file, hashes that string instead of bytes, and writes the row with `file_size_bytes = 0` and a `storage_key` that has no object behind it yet. The worker then does the write the upload path did before the commit: `WebLoader.fetch(url, method)` → `storage.put(storage_key, page.content)` → update `storage_key`, `file_size_bytes` and `metadata_json` → parse the archived file. Everything from `IngestionService.ingest()` onward — chunking, embedding, upsert, status, polling — is byte-for-byte the same code path.
 
 ### 9.2 Question & Answer (Read Path)
 
@@ -1895,7 +2004,7 @@ User types question in React chat UI
 ### 9.3 Graph Build (Write Path) *(Phase 8 — planned)*
 
 ```
-Source reaches status "completed" (end of §9.1)
+Source reaches status "processed" (end of §9.1)
   │
   ├─ Ingestion worker checks notebooks.graph_enabled
   │   └─ false → stop here. Nothing below runs. This is today's behavior.
@@ -1958,7 +2067,7 @@ The order below is chosen so every step is independently shippable and reversibl
 
 | Step | Work | Reversible By |
 |---|---|---|
-| 1 | Add Neo4j to Docker Compose; add config block; add `/ready` non-blocking probe | Removing the service |
+| 1 | Add Neo4j to Docker Compose; add config block; add `/health` non-blocking probe | Removing the service |
 | 2 | Alembic migration: `sources.graph_status`, `sources.entity_count`, `notebooks.graph_enabled`, `graph_jobs` table | Down-migration; columns are additive and nullable/defaulted |
 | 3 | `rag/graph/schema.py` + `store.py` + constraint bootstrap; mirror `:Notebook`/`:Source`/`:Chunk` on ingestion | Dropping the database |
 | 4 | `extractor.py` + `resolver.py` + `graph_worker.py`, gated by `graph_enabled = false` default | Feature flag |
@@ -1999,6 +2108,11 @@ Key architectural decisions and their rationale, for interview reference.
 | D19 | Admin is a superuser with a mandatory audit trail | Metadata-only admin (no content access); superuser with no logging | A metadata-only admin cannot do the job: diagnosing a failed ingestion means reading the source, and an admin who can delete a notebook can already destroy its contents. Documenting a boundary the first support request would break is worse than not having one. The price of that reach is `admin_actions` — every action against a resource the admin does not own is recorded, with `ON DELETE RESTRICT` on the actor and no delete route. Actions on their own notebooks write nothing, because a log that records ordinary work stops being read, and a log nobody reads is not a control. |
 | D20 | Unreachable resources return `404`, never `403` | `403 Forbidden` on someone else's notebook | `403` confirms the resource exists, turning a UUID probe into an enumeration oracle. `404` makes "no such notebook" and "not yours" indistinguishable. `403` is kept for cases where the caller is already known to be inside the blast radius — a disabled account, or a non-admin calling `/admin/*` — where there is nothing left to leak. The rule gets an explicit test, because it is exactly the kind of property a later refactor quietly converts back into a `403`. |
 | D21 | Human gates end the run (END-based HITL); no LangGraph checkpointer | `interrupt()` + `AsyncPostgresSaver` + `Command(resume=...)`; blocking a worker on a queue read | Under `interrupt()` the safe default is code sitting *after* the pause, so a run nobody resumes never applies it — "the queue is never blocking" degrades into a promise the implementer must remember to keep. An END gate applies the default before the graph may terminate, making the property structural. It also keeps pending state in `review_tasks` behind `src/models/` rather than in a parallel checkpoint store holding serialized engine internals, which would invert the dependency rule (§3.1), and it means a graph refactor cannot strand rows written by an older build. The cost is real and accepted: pre-gate work is discarded and redone by the corrective run (`hitl.md` §6.6), so gates are placed where upstream work is cheap to repeat. |
+| D22 | URL submission gets its own endpoint, `POST /notebooks/{id}/add-url` | One `POST /sources` branching on Content-Type (the original design); a `?type=url` flag on the same path | FastAPI derives the body parser from the handler signature — `file: UploadFile` *is* multipart. Serving JSON from the same path means reading the raw `Request` and dispatching by hand, which erases the generated OpenAPI schema for both halves and puts two validation paths in one function. The two endpoints share one service function, which is also what UC-2's bulk ingest calls, so the duplication is a route decorator and nothing else. |
+| D23 | A web source's `content_hash` is the SHA-256 of its **normalized URL**; duplicate *content* is accepted | Hash the fetched bytes (fetch inline at submit); insert first and re-hash after the fetch; no dedup at all for web sources | Deduplication has to answer at submit time, and the only thing the request carries is the URL. Hashing bytes means fetching inside the request — slow, third-party, and an SSRF surface in the API process. Re-hashing after the fetch means the worker discovers a unique-constraint violation on a row the user was already told was accepted, and then has to invent a status for it. So the accepted cost is named rather than hidden: the same article under two URLs, or a page that also exists as an uploaded PDF, is ingested twice and will be cited twice. In exchange, "I already added this link" — the duplicate a user actually means — is caught before anything is fetched. The fetched bytes are still hashed into `metadata_json.content_sha256`, so the duplication is at least visible to a later query. |
+| D24 | `WebLoader` owns the HTTP fetch (httpx); the worker owns the archive write | The worker fetches and hands the loader a file; the loader takes a URL string and parses lazily | The rules that govern retrieving a page — timeouts, redirect policy, size cap, private-address blocklist, user agent — are properties of reading a web page, and they belong beside the parser that depends on them rather than in the worker, where the next caller (`eval/`, a CLI backfill) would reimplement them slightly differently. httpx under `rag/` breaks nothing: §3.1 forbids `fastapi` and `sqlalchemy`, and the loader still touches no database and no object storage. Keeping `load(file_path, metadata)` unchanged is the other half — the worker archives the bytes first and parses the archive, so a re-ingest reproduces the original page instead of silently substituting whatever the URL serves today. |
+| D25 | Web retrieval is a **method** on `WebLoader` — `manual` (httpx), `crawl4ai` (headless browser), `jina` (third-party reader) — with `manual` as the default | One method only (httpx + trafilatura); always render with a browser; a separate `JinaLoader`/`Crawl4AILoader` class per method | The three differ in *how the bytes are obtained*, not in what a loaded document is, so a separate loader class per method would duplicate the URL validation, the address blocklist, the size cap and the archive contract three times, and `_select_loader` would have to branch on something that is not `source_type`. Keeping one loader and one enum also means the choice is recorded per source (`metadata_json.fetch_method`) instead of being implied by which class ran. `manual` is the default because it is the only one with no browser and no third party: `crawl4ai` costs a Chromium process per fetch and gives page JavaScript a renderer inside the worker, and `jina` sends the URL and the page content to someone else. Both are real capabilities for JavaScript-only pages, and both are opt-in for reasons that belong in §8.5 rather than in a default. |
+| D26 | Building `ingestion_jobs` now, reversing the original deferral | Keep extending `sources.status`/`sources.error_message`; increment `retry_count` in place on one row per source | The deferral (§4.1) assumed every fact the table would hold already existed in ARQ's `job_try` or on the `sources` row. That stopped holding once the error taxonomy needed per-attempt history: `job_try` only describes the attempt in flight, and `sources.error_message` is overwritten by each retry, so "what the first error was as opposed to the last" was unrecoverable the moment a second attempt ran. One row per *attempt* (not per source) makes `COUNT(*) WHERE source_id=?` the attempt count and `ORDER BY queued_at ASC LIMIT 1` the first error, for free. The duplication the original reasoning warned about is accepted because it is now history, not live state — Redis still owns the attempt in flight. |
 
 ---
 

@@ -6,7 +6,7 @@ from typing import Annotated
 
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
+from sqlalchemy import Select, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +23,7 @@ from api.errors import (
 from config import Settings
 from models.admin_action import AdminAction, AdminActionTarget, AdminActionType
 from models.notebook import Notebook
+from models.source import Source
 from models.user import User, UserRole
 from services.identity import ExpiredTokenError, IdentityError, VerifiedIdentity
 
@@ -164,7 +165,36 @@ async def owned_notebook(
 
     raise ApiError(404, NOTEBOOK_NOT_FOUND, "The requested notebook could not be found.")
 
+
 OwnedNotebook = Annotated[Notebook, Depends(owned_notebook)]
+
+
+def visible_notebooks(user: User) -> Select[tuple[Notebook]]:
+    """The notebooks `user` may see, as a statement for the caller to execute.
+
+    The list-side twin of `owned_notebook`. Ownership has two halves — "may I open
+    this one" and "which ones are mine" — and they have to agree: when sharing lands,
+    this becomes a join against the membership table on the same day `owned_notebook`
+    starts consulting it. Written at the call site instead, the second half is found
+    by memory rather than by grep, and the feature ships listing only owned rows.
+
+    Returns a Select rather than rows so paging and execution stay in the repository
+    while the decision stays here.
+    """
+    return select(Notebook).where(Notebook.user_id == user.id)
+
+
+def visible_sources(user: User) -> Select[tuple[Source]]:
+    """The sources `user` may see, as a statement for the caller to execute.
+
+    `Source` carries no owner column of its own (D18) — it is scoped by
+    `notebook_id` — so ownership is a join against `Notebook`, kept here rather
+    than in `repo.sources` per the no-user_id-comparison-outside-auth rule.
+    """
+    return select(Source).join(Notebook, Notebook.id == Source.notebook_id).where(
+        Notebook.user_id == user.id
+    )
+
 
 # ── internals ─────────────────────────────────────────────────────────────────
 

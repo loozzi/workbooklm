@@ -77,6 +77,31 @@ services:
       retries: 10
       start_period: 10s
 
+  worker:
+    build:
+      context: ../src
+      dockerfile: ../docker/worker.Dockerfile
+    container_name: workbooklm-worker
+    restart: unless-stopped
+    env_file:
+      - ../src/.env
+    environment:
+      # The app's own .env points these at localhost for `make api` running on the
+      # host; inside the compose network the other services are reachable by name.
+      WORKBOOKLM_DATABASE__HOST: postgres
+      WORKBOOKLM_QUEUE__HOST: redis
+      WORKBOOKLM_QDRANT__HOST: qdrant
+      WORKBOOKLM_STORAGE__ENDPOINT: http://minio:9000
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
 volumes:
   pgdata:
   redisdata:

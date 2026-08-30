@@ -13,6 +13,12 @@ def _blank_to_none(value: str | None) -> str | None:
     return value or None
 
 
+# Named once because it types both `LoggingSettings.level` and every value of
+# `library_levels`: a typo in either is a boot-time error rather than a logger that
+# silently keeps its default level.
+LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+
+
 class DatabaseSettings(BaseModel):
     host: str = "localhost"
     port: int = 5432
@@ -37,6 +43,17 @@ class QueueSettings(BaseModel):
     port: int = 6379
     db: int = 0
     password: str | None = None
+
+    max_tries: int = 3
+    retry_delay_seconds: int = 5
+    # Generous on purpose. An ingest is a download, a parse and a batch of embedding
+    # calls over a document that may be hundreds of pages, and ARQ enforces this by
+    # *cancelling* the task — which raises CancelledError, not Exception, so it walks
+    # straight past the worker's error taxonomy and leaves the source stuck in
+    # `processing` (the one outcome job-status-tracking.md §5 forbids). Until the
+    # reconciliation sweep for stalled sources exists, the timeout has to be longer
+    # than real work takes rather than a tripwire the happy path can hit.
+    job_timeout_seconds: int = 300
 
     @property
     def dsn(self) -> str:
@@ -85,6 +102,7 @@ class StorageSettings(BaseModel):
 class EmbeddingSettings(BaseModel):
     provider: Literal["openai", "ollama", "gemini"] = "ollama"
     base_url: str | None = "http://localhost:11434"
+    api_key: str | None = None
     model: str = "qwen3-embedding"
     dimensions: int = 1536
 
@@ -138,6 +156,93 @@ class AuthSettings(BaseModel):
         return value
 
 
+class IngestionSettings(BaseModel):
+    """
+    Settings for the ingestion of source documents into the system. These settings
+    control the maximum file size and the maximum number of sources that can be
+    ingested into a single notebook.
+    """
+
+    max_file_size_mb: int = 50
+    max_sources_per_notebook: int = 50
+
+    # Which SourceType codes an *upload* may produce. This narrows what the code
+    # already supports; it cannot widen it. The formats themselves — and the map
+    # from a filename to one of them — live beside SourceType in models/source.py,
+    # because accepting an extension is only meaningful if a loader exists to read
+    # it, and that is a fact about the code rather than a knob for an operator.
+    #
+    # "web" is absent by construction: it is produced by URL submission, never by an
+    # upload.
+    allowed_source_types: list[str] = Field(default_factory=lambda: ["pdf", "text"])
+
+    fetch_method: Literal["crawl4ai", "jina", "manual"] = "manual"
+    jina_api_key: str | None = None
+    fetch_timeout_seconds: int = 15
+    max_fetch_size_mb: int = 10
+    max_fetch_redirects: int = 5
+
+    chunk_size: int = 512
+    chunk_overlap: int = 64
+    min_chunk_size: int = 50
+    tokenizer: str = "cl100k_base"
+    
+    @property
+    def max_file_size_bytes(self) -> int:
+        """The limit as the handler needs it. Configured in megabytes because that is
+        the unit an operator thinks in; compared in bytes because that is the unit a
+        request arrives in."""
+        return self.max_file_size_mb * 1024 * 1024
+
+
+class LoggingSettings(BaseModel):
+    """How every process in the system writes its logs.
+
+    `format = "auto"` reads `environment` — pretty coloured output while a human is
+    watching the terminal, JSON once the lines are going to an aggregator. It stays a
+    knob rather than a plain derivation of `environment` because the one thing you
+    cannot debug in production is production's own output format; forcing "json"
+    locally reproduces it exactly.
+    """
+
+    level: LogLevel = "INFO"
+    format: Literal["auto", "json", "console"] = "auto"
+
+    # Libraries that are useful at WARNING and unreadable below it — boto3 narrates
+    # every signature calculation at DEBUG and buries the application's own lines. A
+    # dict rather than a hardcoded list so an operator can quiet a new dependency, or
+    # turn one of these back up while chasing a bug, without a code change.
+    library_levels: dict[str, LogLevel] = Field(
+        default_factory=lambda: {
+            "boto3": "WARNING",
+            "botocore": "WARNING",
+            "s3transfer": "WARNING",
+            "urllib3": "WARNING",
+        }
+    )
+
+    @field_validator("level", mode="before")
+    @classmethod
+    def _uppercase_level(cls, value: object) -> object:
+        """`LEVEL=debug` is what an operator writes; `Literal` wants "DEBUG"."""
+        return value.strip().upper() if isinstance(value, str) else value
+
+    @field_validator("format", mode="before")
+    @classmethod
+    def _lowercase_format(cls, value: object) -> object:
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator("library_levels", mode="before")
+    @classmethod
+    def _uppercase_library_levels(cls, value: object) -> object:
+        if isinstance(value, dict):
+            return {
+                str(name): (level.strip().upper() if isinstance(level, str) else level)
+                for name, level in value.items()
+            }
+        return value
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=(".env", ".env.local"),
@@ -160,6 +265,8 @@ class Settings(BaseSettings):
     llm: LLMSettings = Field(default_factory=LLMSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
     auth: AuthSettings = Field(default_factory=AuthSettings)
+    ingestion: IngestionSettings = Field(default_factory=IngestionSettings)
+    logging: LoggingSettings = Field(default_factory=LoggingSettings)
 
     @model_validator(mode="after")
     def _reject_dev_auth_in_production(self) -> "Settings":

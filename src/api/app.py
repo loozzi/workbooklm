@@ -1,21 +1,27 @@
 # /src/api/app.py
 
-import logging
+import time
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import structlog
 from fastapi import FastAPI
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from api.dependencies import managed_clients
 from api.errors import register_error_handlers
-from api.routes import health, me
+from api.routes import health, me, notebooks, sources
+from common.logging import configure_logging
 from config import Settings, get_settings
 from rag.retrieval.vector_store import VectorStore
 from services.database import Database
 from services.identity import build_identity_verifier
+from services.queue import QueueClient
 from services.storage import ObjectStorage
 
-logger = logging.getLogger(__name__)
+log = structlog.get_logger(__name__)
 
 
 def _build_clients(app: FastAPI, settings: Settings) -> None:
@@ -28,6 +34,74 @@ def _build_clients(app: FastAPI, settings: Settings) -> None:
         collection_prefix=settings.qdrant.collection_prefix,
     )
     app.state.storage = ObjectStorage(settings.storage)
+    app.state.queue = QueueClient(settings.queue)
+
+
+class RequestContextMiddleware:
+    """Scope a request_id to each request, and log the one line that closes it.
+
+    Plain ASGI rather than `BaseHTTPMiddleware`, which is the whole point: that class
+    runs the endpoint in a *child* task, and a task gets a copy of the context, so
+    anything a dependency binds — `notebook_id` inside `owned_notebook`, say — could
+    never reach the completion line below. Here everything stays in one task, so the
+    line that closes a request carries whatever the request learned about itself.
+
+    Binding here rather than at each call site is what puts `request_id` on a line
+    emitted five frames deep inside `rag/` without threading a logger through the
+    call stack.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            # Lifespan and websocket scopes have no request to describe, and the
+            # lifespan one would clear the context out from under startup logging.
+            await self.app(scope, receive, send)
+            return
+
+        # Honour an inbound id so a trace that started at a proxy or a client keeps
+        # one identifier end to end; mint one otherwise.
+        request_id = Headers(scope=scope).get("x-request-id") or uuid.uuid4().hex
+        started = time.perf_counter()
+        # Only overwritten if the app actually starts a response. Left at 500, a
+        # request killed mid-flight is logged as the failure it was.
+        status_code = 500
+
+        async def send_with_request_id(message: Message) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+                # Echoed back so a client can quote the id of a request that went wrong.
+                message.setdefault("headers", [])
+                message["headers"].append((b"x-request-id", request_id.encode()))
+            await send(message)
+
+        # Clear before binding: under an ASGI transport that calls the app in the
+        # caller's own task — httpx's, in the test suite — there is no fresh context
+        # per request, and yesterday's keys would ride along on today's lines.
+        structlog.contextvars.clear_contextvars()
+        structlog.contextvars.bind_contextvars(
+            request_id=request_id,
+            method=scope["method"],
+            path=scope["path"],
+        )
+        try:
+            await self.app(scope, receive, send_with_request_id)
+        except Exception:
+            # An exception escaping the app never reaches the `else` below, so the
+            # request would otherwise vanish from the log entirely.
+            log.exception("http.request_failed", duration_ms=_elapsed_ms(started))
+            raise
+        else:
+            log.info("http.request", status_code=status_code, duration_ms=_elapsed_ms(started))
+        finally:
+            structlog.contextvars.clear_contextvars()
+
+
+def _elapsed_ms(started: float) -> float:
+    return round((time.perf_counter() - started) * 1000, 2)
 
 
 @asynccontextmanager
@@ -42,17 +116,30 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """
     _build_clients(app, app.state.settings)
 
+    settings: Settings = app.state.settings
+    log.info(
+        "api.starting",
+        environment=settings.environment,
+        auth_enabled=settings.auth.enabled,
+        auth_provider=settings.auth.provider,
+    )
+
     for name, client in managed_clients(app).items():
         try:
             await client.connect()
         except Exception:
-            logger.warning(
-                "%s unreachable at startup — booting anyway; /health will report it down",
-                name,
+            log.warning(
+                "client.unreachable_at_startup",
+                client=name,
+                detail="booting anyway; /health will report it down",
                 exc_info=True,
             )
 
+    log.info("api.started")
+
     yield
+
+    log.info("api.stopping")
 
     for name, client in managed_clients(app).items():
         try:
@@ -60,13 +147,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception:
             # Shutdown is best-effort: one client failing to close must not strand
             # the ones after it in the loop.
-            logger.warning("closing %s failed", name, exc_info=True)
+            log.warning("client.close_failed", client=name, exc_info=True)
+
+    log.info("api.stopped")
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Build the app. `settings` is injectable so tests can point a client at a dead
     port without touching the cached global."""
     resolved = settings or get_settings()
+    configure_logging(resolved)
     app = FastAPI(
         title="WorkbookLM",
         version="0.1.0",
@@ -76,6 +166,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # lifespan() runs after this returns but needs the settings then — the clients
     # themselves are built there so a second run of the same app object gets fresh ones.
     app.state.settings = resolved
+    app.add_middleware(RequestContextMiddleware)
     register_error_handlers(app)
     # Built here rather than in lifespan: it opens no connection and holds no
     # socket, and constructing it is where a missing Firebase project id turns into
@@ -83,4 +174,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.identity_verifier = build_identity_verifier(resolved)
     app.include_router(health.router)
     app.include_router(me.router)
+    app.include_router(notebooks.router)
+    app.include_router(sources.router)
     return app

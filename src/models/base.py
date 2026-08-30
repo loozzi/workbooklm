@@ -1,8 +1,10 @@
 # /src/models/base.py
 
+import enum
 from datetime import datetime
 
-from sqlalchemy import DateTime, MetaData, func
+from sqlalchemy import JSON, DateTime, MetaData, func
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 # Constraint naming convention. Without one, Postgres invents the names of indexes
@@ -16,6 +18,28 @@ NAMING_CONVENTION = {
     "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
     "pk": "pk_%(table_name)s",
 }
+
+# JSONB on Postgres, plain JSON everywhere else. The variant is what lets the unit
+# tests run the real models against SQLite instead of a stand-in.
+JSON_LIST = JSON().with_variant(JSONB(), "postgresql")
+
+
+def enum_values(enum_class: type[enum.Enum]) -> list[str]:
+    """Enum columns must render their values ('user'), not their Python member names
+    ('USER') — otherwise the database holds a spelling no hand-written query uses."""
+    return [member.value for member in enum_class]
+
+
+def enum_check_clause(column: str, enum_class: type[enum.Enum]) -> str:
+    """SQL text for a `<column> IN (...)` CHECK clause, built from an enum's values so
+    the enum stays the single source of truth for the vocabulary a migration bakes in.
+
+    Lives here rather than beside its first caller because a hand-typed copy of the
+    vocabulary drifts the moment the enum changes, and every model that constrains an
+    enum column needs the same guarantee.
+    """
+    values = ", ".join(f"'{value}'" for value in enum_values(enum_class))
+    return f"{column} IN ({values})"
 
 
 class Base(DeclarativeBase):

@@ -11,6 +11,9 @@ ENV_FILE := src/.env
 ENV_EXAMPLE := src/.env.example
 COMPOSE := docker compose --env-file $(ENV_FILE) -f docker/docker-compose-dev.yaml
 
+API_HOST ?= 127.0.0.1
+API_PORT ?= 8000
+
 .DEFAULT_GOAL := help
 
 .PHONY: help up down restart ps logs migrate revision test lint api clean nuke env sync
@@ -66,8 +69,12 @@ test: ## Run the test suite (integration tests skip when the stack is down)
 lint: ## Lint src/, tests/, eval/ and scripts/
 	uv run --project src ruff check .
 
-api: ## Run the API with reload on http://localhost:8000
-	cd src && uv run python main.py
+api: ## Run the API with reload: make api port=8080 host=0.0.0.0
+	cd src && WORKBOOKLM_API_HOST=$(or $(host),$(API_HOST)) WORKBOOKLM_API_PORT=$(or $(port),$(API_PORT)) \
+		uv run python main.py
+
+worker: ## Run the ingestion worker: make worker port=8080 host=
+	cd src && uv run arq workers.settings.WorkerSettings
 
 clean: ## Delete caches (__pycache__, .pytest_cache, .ruff_cache)
 	@find . -path ./src/.venv -prune -o -name __pycache__ -type d -print0 \
