@@ -107,6 +107,35 @@ class EmbeddingSettings(BaseModel):
     dimensions: int = 1536
 
 
+class SparseEmbeddingSettings(BaseModel):
+    """BM25 sparse vectors, the second leg of hybrid retrieval (§4.2).
+
+    Separate from EmbeddingSettings rather than four more fields on it: BM25 runs
+    locally and statistically, so provider, base_url, api_key and dimensions are all
+    meaningless for it — a sparse vector has no fixed width. What it has instead is a
+    tokenizer, and that is what these knobs are.
+
+    `language` and `disable_stemmer` are stemmer and stopword choices. They are the
+    right defaults for an English corpus and the wrong ones for a Vietnamese one,
+    where an English stemmer truncates incorrectly and the stopword list matches
+    nothing — `disable_stemmer = True` is the safer setting for a mixed corpus, since
+    unstemmed BM25 still does what sparse is best at: exact matches on names, error
+    codes and identifiers. Changing either invalidates every stored sparse vector
+    (the indices are token hashes), so it means a re-ingest, not a restart.
+    """
+
+    enabled: bool = True
+    model: str = "Qdrant/bm25"
+    language: str = "english"
+    disable_stemmer: bool = False
+    # Where fastembed keeps the downloaded model. None leaves it to fastembed's
+    # default; a container that rebuilds often wants this on a mounted volume so the
+    # first ingest after every rebuild does not re-download.
+    cache_dir: str | None = None
+
+    _cache_dir_blank = field_validator("cache_dir", mode="before")(_blank_to_none)
+
+
 class LLMSettings(BaseModel):
     provider: Literal["openai", "ollama", "gemini"] = "openai"
     base_url: str | None = "https://api.openai.com/v1"
@@ -262,6 +291,7 @@ class Settings(BaseSettings):
     qdrant: QdrantSettings = Field(default_factory=QdrantSettings)
     queue: QueueSettings = Field(default_factory=QueueSettings)
     embedding: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
+    sparse_embedding: SparseEmbeddingSettings = Field(default_factory=SparseEmbeddingSettings)
     llm: LLMSettings = Field(default_factory=LLMSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
     auth: AuthSettings = Field(default_factory=AuthSettings)

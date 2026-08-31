@@ -11,8 +11,9 @@ from rag.ingestion.loaders.pdf_loader import PdfLoader
 from rag.ingestion.loaders.text_loader import TextLoader
 from rag.ingestion.loaders.web_loader import WebLoader
 from rag.retrieval.embeddings import EmbeddingService
+from rag.retrieval.sparse_encoder import SparseEncoder
 from rag.retrieval.vector_store import VectorStore
-from rag.schemas import Chunk, ChunkConfig, LoadedDocument, SourceMetadata
+from rag.schemas import Chunk, ChunkConfig, LoadedDocument, SourceMetadata, SparseVector
 
 
 class IngestionService:
@@ -27,10 +28,15 @@ class IngestionService:
         embedding_service: EmbeddingService,
         vector_store: VectorStore,
         embedding_dimension: int,
+        sparse_encoder: SparseEncoder | None = None,
     ) -> None:
         self._embedding_service = embedding_service
         self._vector_store = vector_store
         self._embedding_dimension = embedding_dimension
+        # Optional, and its absence means dense-only points. The collection reserves
+        # a `sparse` slot either way (§4.2), so turning sparse on later is a matter of
+        # re-ingesting, not of migrating a collection.
+        self._sparse_encoder = sparse_encoder
 
     def _select_loader(self, source_type: str) -> LoaderProtocol:
         """Map a source_type to the loader that reads it (architecture.md §4.1)."""
@@ -104,9 +110,11 @@ class IngestionService:
                 chunk.url = document.url
             validate_chunk(chunk)
 
+        texts = [chunk.text for chunk in chunks]
         vectors = await self._embedding_service.abatch_embed(
-            [chunk.text for chunk in chunks], dimension=self._embedding_dimension
+            texts, dimension=self._embedding_dimension
         )
+        sparse_vectors = await self._encode_sparse(texts)
 
         await self._vector_store.ensure_collection(
             notebook_id=notebook_id,
@@ -117,6 +125,19 @@ class IngestionService:
             notebook_id=notebook_id,
             chunks=chunks,
             vectors=vectors,
+            sparse_vectors=sparse_vectors,
         )
 
         return chunks
+
+
+    async def _encode_sparse(self, texts: list[str]) -> list[SparseVector] | None:
+        """BM25-encode chunk texts off the event loop, or None when sparse is off.
+
+        `to_thread` for the same reason the loader and chunker use it: the encoder is
+        synchronous and CPU-bound, so calling it inline would stall every other job on
+        this worker — including the embedding calls that should be overlapping with it.
+        """
+        if self._sparse_encoder is None:
+            return None
+        return await asyncio.to_thread(self._sparse_encoder.encode_documents, texts)

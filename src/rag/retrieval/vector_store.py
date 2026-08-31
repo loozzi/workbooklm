@@ -8,8 +8,9 @@ from qdrant_client.models import (
     SparseVectorParams,
     VectorParams,
 )
+from qdrant_client.models import (SparseVector as QdrantSparseVector)
 
-from rag.schemas import Chunk
+from rag.schemas import Chunk, SparseVector
 
 
 class VectorStore:
@@ -107,27 +108,55 @@ class VectorStore:
         notebook_id: object,
         chunks: list[Chunk],
         vectors: list[list[float]],
+        sparse_vectors: list[SparseVector] | None = None,
     ) -> None:
-        """Upsert chunks into a notebook's collection.
+        """Upsert chunks into a notebook's collection, dense and sparse in one write.
 
         Args:
             notebook_id (object): The notebook's ID.
             chunks (list[Chunk]): The chunks to upsert.
             vectors (list[list[float]]): The dense vectors for the chunks.
+            sparse_vectors (list[SparseVector] | None): The BM25 term-frequency
+                vectors, one per chunk. `None` writes dense-only points, which is a
+                legitimate state and not an oversight — `dense_enabled=True,
+                sparse_enabled=False` is a real ablation config.
         """
         collection_name = self.collection_name(notebook_id)
 
         await self.connect()
 
+        sparse = sparse_vectors if sparse_vectors is not None else [None] * len(chunks)
         points = [
             PointStruct(
                 id=str(chunk.point_id),
-                vector={"dense": vector},
+                vector=self._named_vectors(vector, sparse_vector),
                 payload=chunk.model_dump(mode="json"),
             )
-            for chunk, vector in zip(chunks, vectors, strict=True)
+            for chunk, vector, sparse_vector in zip(chunks, vectors, sparse, strict=True)
         ]
         await self.client.upsert(
             collection_name=collection_name,
             points=points,
         )
+
+    @staticmethod
+    def _named_vectors(
+        vector: list[float],
+        sparse_vector: SparseVector | None,
+    ) -> dict[str, object]:
+        """Map our vector types onto Qdrant's, the one place that translation happens.
+
+        A chunk that encodes to nothing — all stopwords, or only digits and symbols —
+        gets no `sparse` entry at all rather than an empty one. Qdrant accepts an
+        empty sparse vector, so this is a decision rather than a constraint: an
+        absent vector says "this chunk has no indexable terms", while an empty one
+        stores a vector that can never match and reads later as a bug in the encoder.
+        Either way the point stays fully retrievable by dense search.
+        """
+        named: dict[str, object] = {"dense": vector}
+        if sparse_vector is not None and not sparse_vector.is_empty:
+            named["sparse"] = QdrantSparseVector(
+                indices=sparse_vector.indices,
+                values=sparse_vector.values,
+            )
+        return named

@@ -267,6 +267,33 @@ class ChunkConfig(BaseModel):
     tokenizer: str = "cl100k_base"
 
 
+class SparseVector(BaseModel):
+    """A sparse vector: only the non-zero dimensions, as two parallel lists."""
+
+    indices: list[int]  # token ids (hashes)
+    values: list[float]  # term frequency; see the class docstring
+
+    @model_validator(mode="after")
+    def validate_parallel(self) -> "SparseVector":
+        """The one invariant a sparse vector has.
+
+        Deliberately not a dimension check like `EmbeddingService`'s: a sparse vector
+        has no fixed width — it is as long as the chunk has distinct terms, so two
+        chunks legitimately produce different lengths.
+        """
+        if len(self.indices) != len(self.values):
+            raise ValueError(
+                f"SparseVector indices and values must be parallel: "
+                f"{len(self.indices)} indices, {len(self.values)} values"
+            )
+        return self
+
+    @property
+    def is_empty(self) -> bool:
+        """True when the encoder found no indexable term (all stopwords, or symbols only)."""
+        return not self.indices
+
+
 # ---------------------------------------------------------------------------
 # Retrieval-Augmented Generation (RAG) engine I/O
 # ---------------------------------------------------------------------------

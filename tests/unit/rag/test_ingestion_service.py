@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from rag.ingestion.service import IngestionService
-from rag.schemas import Chunk, ChunkConfig, ChunkerError, SourceMetadata
+from rag.schemas import Chunk, ChunkConfig, ChunkerError, SourceMetadata, SparseVector
 
 PAGE = b"""<html><head><title>The Page</title></head><body><article>
 <h1>Intro</h1>
@@ -51,8 +51,19 @@ class StubVectorStore:
     async def ensure_collection(self, notebook_id, dense_size: int) -> None:
         self.ensured.append((notebook_id, dense_size))
 
-    async def upsert_chunks(self, notebook_id, chunks, vectors) -> None:
-        self.upserted.append((notebook_id, chunks, vectors))
+    async def upsert_chunks(self, notebook_id, chunks, vectors, sparse_vectors=None) -> None:
+        self.upserted.append((notebook_id, chunks, vectors, sparse_vectors))
+
+
+class StubSparseEncoder:
+    """A SparseEncoder double: one term per text, no model and no download."""
+
+    def __init__(self) -> None:
+        self.encoded: list[list[str]] = []
+
+    def encode_documents(self, texts: list[str]) -> list[SparseVector]:
+        self.encoded.append(texts)
+        return [SparseVector(indices=[len(text)], values=[1.0]) for text in texts]
 
 
 def text_metadata(source_id: uuid.UUID) -> SourceMetadata:
@@ -69,11 +80,12 @@ def write(tmp_path: Path, name: str, content: bytes) -> Path:
     return path
 
 
-def service() -> IngestionService:
+def service(vector_store=None, sparse_encoder=None) -> IngestionService:
     return IngestionService(
         embedding_service=StubEmbeddingService(),
-        vector_store=StubVectorStore(),
+        vector_store=vector_store or StubVectorStore(),
         embedding_dimension=DIMENSION,
+        sparse_encoder=sparse_encoder,
     )
 
 
@@ -128,3 +140,53 @@ async def test_a_web_chunk_missing_its_url_is_filled_in_from_the_document_before
     )
 
     assert result.url == "https://example.com/final"
+
+
+async def test_ingest_encodes_a_sparse_vector_per_chunk_and_upserts_it_with_the_dense_one(
+    tmp_path,
+):
+    source_id = uuid.uuid4()
+    path = write(tmp_path, "notes.txt", b"Body text.")
+    chunks = [
+        Chunk(
+            source_id=source_id, source_type="text", chunk_index=0, text="alpha", section_path=[]
+        ),
+        Chunk(source_id=source_id, source_type="text", chunk_index=1, text="bb", section_path=[]),
+    ]
+    store = StubVectorStore()
+    encoder = StubSparseEncoder()
+
+    await service(vector_store=store, sparse_encoder=encoder).ingest(
+        path,
+        text_metadata(source_id),
+        ChunkConfig(),
+        chunker=StubChunker(chunks),
+        notebook_id=uuid.uuid4(),
+    )
+
+    # The encoder sees chunk text, not the raw file: sparse and dense must describe
+    # the same units or RRF is fusing two different things.
+    assert encoder.encoded == [["alpha", "bb"]]
+    _, _, vectors, sparse_vectors = store.upserted[0]
+    assert len(sparse_vectors) == len(vectors) == 2
+    assert [sv.indices for sv in sparse_vectors] == [[5], [2]]
+
+
+async def test_ingest_without_a_sparse_encoder_upserts_dense_only(tmp_path):
+    """Sparse off is a supported configuration, so the ingest path must not require one."""
+    source_id = uuid.uuid4()
+    path = write(tmp_path, "notes.txt", b"Body text.")
+    chunk = Chunk(
+        source_id=source_id, source_type="text", chunk_index=0, text="a", section_path=[]
+    )
+    store = StubVectorStore()
+
+    await service(vector_store=store).ingest(
+        path,
+        text_metadata(source_id),
+        ChunkConfig(),
+        chunker=StubChunker([chunk]),
+        notebook_id=uuid.uuid4(),
+    )
+
+    assert store.upserted[0][3] is None

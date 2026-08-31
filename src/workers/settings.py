@@ -7,6 +7,7 @@ from common.logging import configure_logging
 from config import Settings
 from rag.ingestion.service import IngestionService
 from rag.retrieval.embeddings import EmbeddingService
+from rag.retrieval.sparse_encoder import SparseEncoder
 from rag.retrieval.vector_store import VectorStore
 from services.database import Database
 from services.queue import QueueClient
@@ -45,6 +46,17 @@ async def startup(ctx):
         api_key=settings.embedding.api_key,
     )
 
+    sparse_encoder = (
+        SparseEncoder(
+            model=settings.sparse_embedding.model,
+            language=settings.sparse_embedding.language,
+            disable_stemmer=settings.sparse_embedding.disable_stemmer,
+            cache_dir=settings.sparse_embedding.cache_dir,
+        )
+        if settings.sparse_embedding.enabled
+        else None
+    )
+
     await database.connect()
     await vector_store.connect()
     await storage.connect()
@@ -63,6 +75,7 @@ async def startup(ctx):
         embedding_service=embedding_service,
         vector_store=vector_store,
         embedding_dimension=settings.embedding.dimensions,
+        sparse_encoder=sparse_encoder,
     )
 
     log.info("worker.started")
