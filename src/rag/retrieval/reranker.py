@@ -3,7 +3,7 @@
 
 from typing import Protocol
 
-from src.rag.schemas import ScoredChunk
+from rag.schemas import ScoredChunk
 
 
 class RerankerProtocol(Protocol):
