@@ -8,7 +8,7 @@ from qdrant_client.models import (
     SparseVectorParams,
     VectorParams,
 )
-from qdrant_client.models import (SparseVector as QdrantSparseVector)
+from qdrant_client.models import SparseVector as QdrantSparseVector
 
 from rag.schemas import Chunk, SparseVector
 
