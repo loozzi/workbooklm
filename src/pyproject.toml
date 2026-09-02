@@ -50,7 +50,10 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-pythonpath = ["."]
+# ".." puts the repo root on sys.path so the suite can import `eval` — it is a
+# top-level package outside src/ (ruff.toml already lists it as first-party), and its
+# metrics are pure functions that deserve unit tests like anything else in rag/.
+pythonpath = [".", ".."]
 testpaths = ["../tests"]
 asyncio_mode = "auto"
 
