@@ -1,6 +1,8 @@
 # /src/rag/retrieval/vector_store.py
 
-from qdrant_client import AsyncQdrantClient
+from typing import Literal
+
+from qdrant_client import AsyncQdrantClient, models
 from qdrant_client.models import (
     Distance,
     Modifier,
@@ -10,7 +12,9 @@ from qdrant_client.models import (
 )
 from qdrant_client.models import SparseVector as QdrantSparseVector
 
-from rag.schemas import Chunk, SparseVector
+from rag.schemas import Chunk, ScoredChunk, SparseVector
+
+LIMIT_FACTOR = 3
 
 
 class VectorStore:
@@ -160,3 +164,134 @@ class VectorStore:
                 values=sparse_vector.values,
             )
         return named
+
+    async def search(
+        self,
+        notebook_id: object,
+        query_vector: list[float] | None = None,
+        query_sparse_vector: SparseVector | None = None,
+        limit: int = 10,
+    ) -> list[ScoredChunk]:
+        """Search a notebook's collection: dense, sparse, or both fused with RRF.
+
+        Which legs run is decided by which vectors arrive, not by a flag — the caller
+        already made that decision when it chose to encode a query or not, and a
+        second switch here could disagree with it. `RetrievalPipeline` maps
+        `RetrievalConfig.dense_enabled` / `sparse_enabled` onto these two arguments.
+
+        Fusion happens inside Qdrant (`FusionQuery`), not in Python. Two prefetches
+        over `limit * LIMIT_FACTOR` candidates each give RRF something to fuse: fusing
+        two lists already truncated to `limit` would mostly re-rank the same points
+        both legs agreed on and throw away exactly the ones only one leg found, which
+        is the entire reason for running two legs.
+
+        Args:
+            notebook_id (object): The notebook's ID.
+            query_vector (list[float] | None): The dense vector to search with. `None`
+                runs sparse-only, which is a real ablation config (`evaluation.md`
+                §8.1) and the one this leg is measured on before any fusion.
+            query_sparse_vector (SparseVector | None): The BM25 term-frequency vector
+                to search with. `None` searches dense-only, which is a legitimate state
+                and not an oversight — `dense_enabled=True, sparse_enabled=False` is a
+                real ablation config.
+            limit (int): The maximum number of results to return.
+
+        Returns:
+            list[ScoredChunk]: The chunks that matched, ordered by score, each tagged
+                with the leg that produced it. The score is Qdrant's — cosine for
+                dense, BM25 for sparse, an RRF score when fused — so it is comparable
+                within one call and meaningless across two of different kinds.
+
+        Raises:
+            ValueError: If neither vector is given. That is a caller bug, and the
+                alternative (returning an empty list) would read downstream as "the
+                collection had nothing", which is a different and much harder bug.
+        """
+        if query_vector is None and query_sparse_vector is None:
+            raise ValueError("search needs a dense vector, a sparse vector, or both")
+
+        # An all-stopword query encodes to nothing. That is not a caller bug — it is a
+        # real query that BM25 has no term to match — so the sparse leg is simply
+        # dropped rather than sent to Qdrant as an empty vector.
+        sparse = None if (query_sparse_vector is None or query_sparse_vector.is_empty) \
+            else query_sparse_vector
+        if query_vector is None and sparse is None:
+            # Sparse-only, and the query had no indexable term. Nothing can match, and
+            # an empty result is the honest answer rather than an error.
+            return []
+
+        collection_name = self.collection_name(notebook_id)
+
+        await self.connect()
+
+        if sparse is None:
+            return await self._query(collection_name, query_vector, "dense", limit, "dense")
+
+        if query_vector is None:
+            sparse_query = QdrantSparseVector(indices=sparse.indices, values=sparse.values)
+            return await self._query(collection_name, sparse_query, "sparse", limit, "sparse")
+
+        response = await self.client.query_points(
+            collection_name=collection_name,
+            prefetch=[
+                models.Prefetch(
+                    query=query_vector,
+                    using="dense",
+                    limit=limit * LIMIT_FACTOR,
+                ),
+                models.Prefetch(
+                    query=QdrantSparseVector(
+                        indices=sparse.indices,
+                        values=sparse.values,
+                    ),
+                    using="sparse",
+                    limit=limit * LIMIT_FACTOR,
+                ),
+            ],
+            query=models.FusionQuery(fusion=models.Fusion.RRF),
+            limit=limit,
+            with_payload=True,
+        )
+
+        return self._to_scored_chunks(response, "rrf")
+
+    async def _query(
+        self,
+        collection_name: str,
+        query: object,
+        using: str,
+        limit: int,
+        source: Literal["dense", "sparse"],
+    ) -> list[ScoredChunk]:
+        """One single-leg query. `using` names the slot; omitting it queries the wrong one."""
+        response = await self.client.query_points(
+            collection_name=collection_name,
+            query=query,
+            using=using,
+            limit=limit,
+            with_payload=True,
+        )
+        return self._to_scored_chunks(response, source)
+
+    @staticmethod
+    def _to_scored_chunks(
+        response: object,
+        source: Literal["dense", "sparse", "rrf"],
+    ) -> list[ScoredChunk]:
+        """Qdrant points back into `rag/` types, the one place that translation happens.
+
+        `Chunk.model_validate(point.payload)` rather than field-by-field construction:
+        the payload was written with `chunk.model_dump(mode="json")`, so the round trip
+        stays correct the day a field is added to `Chunk`.
+
+        The score is carried, not dropped. A reranker takes `ScoredChunk`, and a caller
+        that fuses two calls has nothing to fuse on without it.
+        """
+        return [
+            ScoredChunk(
+                chunk=Chunk.model_validate(point.payload),
+                score=point.score,
+                source=source,
+            )
+            for point in response.points
+        ]

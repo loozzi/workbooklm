@@ -398,25 +398,30 @@ class RetrievalConfig(BaseModel):
 
 
 class StageTimings(BaseModel):
-    """The time each stage of a retrieval-augmented generation request took.
+    """How long each retrieval stage took, in milliseconds (`evaluation.md` §4.4).
 
-    The engine measures these and returns them to the caller so they can be logged
-    and monitored. A caller can also use them to assert that a change did not
-    regress performance.
+    Milliseconds, and the field names say so: a bare `float` on a field called
+    `rerank_top_k` is how a duration ends up compared against a count without
+    anything failing. §4.4 requires `rewrite_ms` / `search_ms` / `rerank_ms` on every
+    eval run, because a config that gains 0.02 precision for 3x latency is a
+    regression and only reporting both makes that visible.
+
+    `generate_ms` is deliberately absent: generation happens after retrieval returns,
+    so `GenerationService` reports its own and the harness sums them. A field the
+    retrieval pipeline can only ever leave at 0.0 would read as "generation was
+    free".
+
+    A stage that did not run stays 0.0 — that is honest here, because it is the
+    duration of something that did not happen, not a missing measurement.
     """
 
-    retrieval_strategy: float = 0.0
-    multi_query_count: float = 0.0
-    dense_enabled: float = 0.0
-    dense_top_k: float = 0.0
-    sparse_enabled: float = 0.0
-    sparse_top_k: float = 0.0
-    fusion_strategy: float = 0.0
-    rrf_k: float = 0.0
-    rerank_strategy: float = 0.0
-    rerank_top_k: float = 0.0
-    rerank_threshold: float = 0.0
-    final_top_k: float = 0.0
+    rewrite_ms: float = 0.0
+    search_ms: float = 0.0
+    rerank_ms: float = 0.0
+
+    @property
+    def total_ms(self) -> float:
+        return self.rewrite_ms + self.search_ms + self.rerank_ms
 
 
 class RetrievalState(TypedDict):
