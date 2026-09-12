@@ -138,9 +138,9 @@ class RetrievalPipeline:
             raise ValueError(
                 "config.sparse_enabled is True but this pipeline has no SparseEncoder"
             )
-        if config.retrieval_strategy != "none" and self._rewriter is None:
+        if config.rewrite_strategy != "none" and self._rewriter is None:
             raise ValueError(
-                f"config.retrieval_strategy is {config.retrieval_strategy!r} "
+                f"config.rewrite_strategy is {config.rewrite_strategy!r} "
                 "but this pipeline has no query rewriter"
             )
         if config.rerank_strategy != "none" and self._reranker is None:
@@ -165,11 +165,11 @@ class RetrievalPipeline:
         difference matters at a glance in a result file: 0.0 reads as "off", 0.001
         reads as "on and suspiciously fast".
         """
-        if config.retrieval_strategy == "none" or self._rewriter is None:
+        if config.rewrite_strategy == "none" or self._rewriter is None:
             return [query]
 
         started = time.perf_counter()
-        rewrites = await self._rewriter.arewrite(query)
+        rewrites = await self._rewriter.arewrite(query, config.rewrite_strategy)
         timings.rewrite_ms = _elapsed_ms(started)
         # A rewriter that returns nothing must not turn into a search for nothing.
         return rewrites or [query]

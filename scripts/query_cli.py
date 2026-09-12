@@ -61,7 +61,7 @@ def build_config(mode: str, top_k: int) -> RetrievalConfig:
     return RetrievalConfig(
         # No rewriting: no rewriter is implemented yet, and a query the user did not
         # type is the wrong thing to be debugging a collection with anyway.
-        retrieval_strategy="none",
+        rewrite_strategy="none",
         dense_enabled=dense,
         sparse_enabled=sparse,
         fusion_strategy="rrf" if (dense and sparse) else "none",

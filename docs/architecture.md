@@ -1,10 +1,12 @@
 # WorkbookLM — Architecture Detail Document
 
-> **Version:** 1.3
+> **Version:** 1.4
 > **Author:** Nguyen Quang Thao
 > **Date:** August 2026
 > **Parent Document:** WorkbookLM Project Proposal v1.1
 > **Status:** Living Document
+
+> **Changelog v1.4** — Moved the LLM wrapper (`LLMClient`, `LLMUsage`, `UsageSink`, pricing) from `rag/llm/` to `services/llm/` so every caller, the engine included, shares one client; `rag/` imports it directly as the single named exception to the dependency rule (§3.1, §5.3, §8.3, D27).
 
 > **Changelog v1.3** — Added authentication and authorization: Firebase-delegated identity (§2, §5.6), the `users` and `admin_actions` tables plus `notebooks.user_id` and `llm_calls.user_id` (§4.1), auth dependencies and the `/me` + `/admin/*` routes (§6.1–6.3), the `auth_*` settings (§7.2), a rewritten security posture (§8.5), and decisions D16–D20. `src/rag/` is unchanged — the dependency rule absorbed the feature without modification.
 
@@ -191,7 +193,8 @@ workbooklm/
 ```
 src/rag/    →  imports: pydantic, langchain, qdrant_client, ollama, standard lib
                         (+ neo4j driver in Phase 8 — a client library, same category as qdrant_client)
-              NEVER imports from: src/api/, src/workers/, src/services/, fastapi, sqlalchemy
+              NEVER imports from: src/api/, src/workers/, src/services/ (except src/services/llm/, D27),
+                                   fastapi, sqlalchemy
 
 src/models/ →  imports: sqlalchemy
               shared across api/, workers/, services/ — but NOT imported by rag/
@@ -207,6 +210,8 @@ scripts/    →  imports: src/rag/ directly (no API, no DB)
 ```
 
 The `rag/` boundary is strict. It takes plain Python objects (Pydantic models from `rag/schemas.py`) and returns plain Python objects. It never touches the database, never reads from object storage, never enqueues jobs. The caller (API route, worker, CLI script, eval harness) handles all infrastructure before calling into `rag/`.
+
+**One named exception: `src/services/llm/`** (§8.3, D27). The LLM client is shared by every caller, and `rag/` imports it directly rather than through an interface of its own. That is allowed only because the package is a leaf — it imports no web framework, no ORM, nothing from `api/`, `workers/` or `models/`, no other `services/` module, and never calls `get_settings()`. Anything it imports, `rag/` and `eval/` import too, so the moment it stops being a leaf the exception is void.
 
 Identity lands on the application-state side of that line without argument. `services/identity.py` is a thin verifier — it turns a token into a set of claims and knows nothing about roles. The permission decision that follows is business logic and lives in `api/auth.py`, at the entry point, alongside the other things that translate the outside world into engine calls. `rag/` gained no import and no parameter.
 
@@ -830,7 +835,7 @@ class CitedAnswer(BaseModel):
     generation_time_ms: int        # Wall clock time
 ```
 
-`GenerationService` takes an `LLMClient` rather than a raw `BaseChatModel` because every provider call in the system goes through that wrapper — it is where token usage, latency, and cost are captured (§8.3). The same substitution applies to `QueryRewriter` and `Summarizer`.
+`GenerationService` takes an `LLMClient` (`services/llm/`) rather than a raw `BaseChatModel` because every provider call in the system goes through that wrapper — it is where token usage, latency, and cost are captured (§8.3). `rag/` imports it directly, the one `services/` import the dependency rule allows (§3.1, D27), and receives it as a constructor argument so a test can pass a fake. The same substitution applies to `QueryRewriter` and `Summarizer`.
 
 #### CitationVerifier
 
@@ -1735,10 +1740,12 @@ The API layer catches `RAGError` subtypes and maps them to appropriate HTTP resp
 
 Every call to a text-generating model is recorded: what it cost, how long it took, and which step of the pipeline caused it. Without this, "the LLM bill is too high" cannot be answered with anything better than a guess about which operation is responsible, and the cost budget in `evaluation.md` §10 stays an estimate forever.
 
-**One door.** All LLM invocation goes through a single wrapper, `rag/llm/client.py`. Nothing else in the codebase touches a provider SDK or a LangChain chat model directly. That constraint is what makes coverage structural rather than a rule someone has to remember at each new call site — a component that forgets to report usage cannot exist, because it has no way to reach a model without the wrapper.
+**One door.** All LLM invocation goes through a single wrapper, `LLMClient` in `src/services/llm/`. Nothing else in the codebase touches a provider SDK or a LangChain chat model directly. That constraint is what makes coverage structural rather than a rule someone has to remember at each new call site — a component that forgets to report usage cannot exist, because it has no way to reach a model without the wrapper.
+
+**Why `services/`, and why `rag/` imports it directly (D27).** The wrapper is reused outside the engine — summary routes, admin tooling, the eval judge — so it lives in `src/services/llm/`, and `QueryRewriter`, `GenerationService` and `Summarizer` import that same `LLMClient` instead of declaring an interface of their own. This makes `services/llm/` the single named exception to §3.1, and the exception is safe only while the package stays a leaf: no FastAPI, no SQLAlchemy, no import from `api/`, `workers/`, `models/` or other `services/` modules, and no `get_settings()` call. Whatever it imports, `rag/` and `eval/` import too. Tests still substitute freely: each consumer receives the client through its constructor, so a test passes any object with an `ainvoke` method.
 
 ```python
-# rag/llm/schemas.py
+# services/llm/schemas.py
 class LLMUsage(BaseModel):
     operation: Literal[
         "query_rewrite", "hyde", "generate", "summarize",
@@ -1772,7 +1779,7 @@ class ListUsageSink:
 ```
 
 ```python
-# rag/llm/client.py
+# services/llm/ — the one wrapper
 class LLMClient:
     def __init__(
         self,
@@ -1795,7 +1802,7 @@ class LLMClient:
 
 `_emit` does three things and never raises: it prices the call from the table, writes a `structlog` line, and calls `sink.record()`. A failure inside cost accounting must not fail the request that triggered it — a swallowed exception there costs one ledger row, while a propagated one costs the user their answer. The `try/except` around the provider call exists so that a failed call is still recorded: it consumed input tokens and was billed.
 
-**Pricing is code, not configuration.** `rag/llm/pricing.py` holds a literal table in USD per 1M tokens, stamped with a version date:
+**Pricing is code, not configuration.** `services/llm/pricing.py` holds a literal table in USD per 1M tokens, stamped with a version date:
 
 ```python
 PRICING_VERSION = "2026-08-01"
@@ -2113,6 +2120,7 @@ Key architectural decisions and their rationale, for interview reference.
 | D24 | `WebLoader` owns the HTTP fetch (httpx); the worker owns the archive write | The worker fetches and hands the loader a file; the loader takes a URL string and parses lazily | The rules that govern retrieving a page — timeouts, redirect policy, size cap, private-address blocklist, user agent — are properties of reading a web page, and they belong beside the parser that depends on them rather than in the worker, where the next caller (`eval/`, a CLI backfill) would reimplement them slightly differently. httpx under `rag/` breaks nothing: §3.1 forbids `fastapi` and `sqlalchemy`, and the loader still touches no database and no object storage. Keeping `load(file_path, metadata)` unchanged is the other half — the worker archives the bytes first and parses the archive, so a re-ingest reproduces the original page instead of silently substituting whatever the URL serves today. |
 | D25 | Web retrieval is a **method** on `WebLoader` — `manual` (httpx), `crawl4ai` (headless browser), `jina` (third-party reader) — with `manual` as the default | One method only (httpx + trafilatura); always render with a browser; a separate `JinaLoader`/`Crawl4AILoader` class per method | The three differ in *how the bytes are obtained*, not in what a loaded document is, so a separate loader class per method would duplicate the URL validation, the address blocklist, the size cap and the archive contract three times, and `_select_loader` would have to branch on something that is not `source_type`. Keeping one loader and one enum also means the choice is recorded per source (`metadata_json.fetch_method`) instead of being implied by which class ran. `manual` is the default because it is the only one with no browser and no third party: `crawl4ai` costs a Chromium process per fetch and gives page JavaScript a renderer inside the worker, and `jina` sends the URL and the page content to someone else. Both are real capabilities for JavaScript-only pages, and both are opt-in for reasons that belong in §8.5 rather than in a default. |
 | D26 | Building `ingestion_jobs` now, reversing the original deferral | Keep extending `sources.status`/`sources.error_message`; increment `retry_count` in place on one row per source | The deferral (§4.1) assumed every fact the table would hold already existed in ARQ's `job_try` or on the `sources` row. That stopped holding once the error taxonomy needed per-attempt history: `job_try` only describes the attempt in flight, and `sources.error_message` is overwritten by each retry, so "what the first error was as opposed to the last" was unrecoverable the moment a second attempt ran. One row per *attempt* (not per source) makes `COUNT(*) WHERE source_id=?` the attempt count and `ORDER BY queued_at ASC LIMIT 1` the first error, for free. The duplication the original reasoning warned about is accepted because it is now history, not live state — Redis still owns the attempt in flight. |
+| D27 | The LLM wrapper lives in `services/llm/` and `rag/` imports it directly — a named exception to the dependency rule | Keep `LLMClient` in `rag/llm/` (the original §8.3); keep it in `services/llm/` but have `rag/` depend on a protocol it declares | One client shared by every caller, the engine included, means one place for pricing, retries and logging, and no parallel interface to keep in step with a single implementation. Keeping it in `rag/` would make summary routes and admin tooling import the engine just to reach a chat model. The exception costs a discipline on `services/llm/`: it must stay a leaf (no FastAPI, SQLAlchemy, `api/`/`workers/`/`models/`/other `services/` imports, no `get_settings()`), because whatever it imports, `rag/` and `eval/` import too — and an import-linter contract should say so, not a review comment. |
 
 ---
 

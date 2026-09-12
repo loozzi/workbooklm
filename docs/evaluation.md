@@ -242,7 +242,7 @@ eval/
 │   └── resolve.py              Evidence spans → chunk IDs (§3.1)
 ├── judge/
 │   ├── rubrics.py              Prompt templates
-│   └── client.py               Pinned model, temp 0, retry; wraps rag/llm LLMClient
+│   └── client.py               Pinned model, temp 0, retry; wraps services/llm LLMClient
 ├── run_eval.py                 Entrypoint
 ├── compare.py                  Paired comparison + bootstrap CI
 └── results/                    Versioned result JSON

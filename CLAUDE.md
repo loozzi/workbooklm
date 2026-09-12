@@ -54,7 +54,7 @@ The docs are the design's source of truth and are ahead of the code.
 > `src/rag/` depends on nothing else in the project. Everything else may depend on it.
 
 `rag/` imports no `fastapi`, no `sqlalchemy`, and nothing from `api/`, `workers/`, `services/` or
-`models/`. It takes plain Pydantic objects from `rag/schemas.py` and returns them; the caller owns
+`models/` — with one named exception, `services/llm/`, the shared LLM client (see Key seams). It takes plain Pydantic objects from `rag/schemas.py` and returns them; the caller owns
 all infrastructure. This is what lets `eval/`, `scripts/` and an API route exercise the identical
 retrieval code, so an offline quality number describes production. `workers/` is the only place
 `rag/` meets infrastructure. Never pass an ORM object across the `rag/` boundary — map it in the
@@ -110,6 +110,13 @@ These are rules, not preferences (`docs/software-architecture.md` §10):
   and `load()` parses whatever was archived. Adding a method is a branch in `fetch()` plus an
   enum member, never a new loader class — the loader still returns one `LoadedDocument`, and
   the guards (address blocklist, size cap, redirect cap) must apply to every method (D25).
+- `src/services/llm/` — the one door to a chat model (`architecture.md` §8.3, D27): `LLMClient`
+  times, prices and records every call into an injected `UsageSink`. It is shared by `api/`,
+  `workers/`, `eval/` **and `rag/`** — the only `services/` package `rag/` may import. The exception
+  holds only while the package stays a leaf: no FastAPI, no SQLAlchemy, no import from `api/`,
+  `workers/`, `models/` or another `services/` module, and no `get_settings()` call (taking a
+  `Settings` argument is fine). Whatever it imports, `rag/` and therefore `eval/` import too. Inside
+  `rag/`, take the client as a constructor argument rather than building it, so tests pass a fake.
 - `src/services/identity.py` — the word "Firebase" stays in this file. `DevIdentityVerifier` accepts
   `dev:<email>` (and `dev-expired:<email>` to test the refresh path), which is what keeps the suite
   and CLIs free of a network and a Firebase project.
@@ -117,8 +124,9 @@ These are rules, not preferences (`docs/software-architecture.md` §10):
 ### Interfaces are `typing.Protocol`
 
 Written today: `LoaderProtocol` (`rag/ingestion/loaders/base.py`), `ChunkerProtocol`
-(`rag/ingestion/chunkers/base.py`), `IdentityVerifier` (`services/identity.py`). `RerankerProtocol`
-and `UsageSink` are specified in the docs but not written yet. There is **no** `ObjectStorageProtocol`
+(`rag/ingestion/chunkers/base.py`), `RerankerProtocol` (`rag/retrieval/reranker.py`),
+`QueryRewriterProtocol` (`rag/retrieval/query_rewriter.py`), `IdentityVerifier`
+(`services/identity.py`) and `UsageSink` (`services/llm/usage.py`). There is **no** `ObjectStorageProtocol`
 — object storage is one concrete boto3 class (`services/storage.py`), because MinIO and S3 differ by
 an endpoint setting rather than by behavior.
 

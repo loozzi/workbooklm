@@ -110,7 +110,7 @@ def build(**overrides) -> tuple[RetrievalPipeline, dict]:
 
 
 SPARSE_ONLY = RetrievalConfig(
-    retrieval_strategy="none",
+    rewrite_strategy="none",
     dense_enabled=False,
     sparse_enabled=True,
     fusion_strategy="none",
@@ -175,7 +175,7 @@ async def test_rewrites_search_concurrently_and_merge_to_one_chunk_per_point():
         vector_store=store,
         rewriter=FakeRewriter(["q1", "q2", "q3"]),
     )
-    config = SPARSE_ONLY.model_copy(update={"retrieval_strategy": "multi-query"})
+    config = SPARSE_ONLY.model_copy(update={"rewrite_strategy": "multi-query"}) 
 
     result = await pipeline.aretrieve(uuid.uuid4(), "original", config=config)
 
@@ -193,7 +193,7 @@ async def test_rerank_receives_the_original_query_and_the_config_top_k():
     pipeline, _ = build(rewriter=FakeRewriter(["rewritten"]), reranker=reranker)
     config = SPARSE_ONLY.model_copy(
         update={
-            "retrieval_strategy": "multi-query",
+            "rewrite_strategy": "multi-query",
             "rerank_strategy": "bge",
             "rerank_top_k": 2,
             "final_top_k": 1,
@@ -241,7 +241,7 @@ async def test_timings_are_recorded_in_milliseconds():
     ("overrides", "update", "message"),
     [
         ({"sparse_encoder": None}, {}, "SparseEncoder"),
-        ({}, {"retrieval_strategy": "hyde"}, "query rewriter"),
+        ({}, {"rewrite_strategy": "hyde"}, "query rewriter"),
         ({}, {"rerank_strategy": "cohere"}, "reranker"),
     ],
 )

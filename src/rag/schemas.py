@@ -323,7 +323,7 @@ class RetrievalConfig(BaseModel):
     like production without repeating the mapping.
     """
 
-    retrieval_strategy: Literal["hyde", "multi-query", "none"] = "hyde"
+    rewrite_strategy: Literal["hyde", "multi-query", "none"] = "hyde"
     multi_query_count: int = 3
 
     dense_enabled: bool = True
