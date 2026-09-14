@@ -313,6 +313,18 @@ class ScoredChunk(BaseModel):
     source: Literal['dense', 'sparse', 'rrf', 'rerank', 'graph']
 
 
+class ChatTurn(BaseModel):
+    """One message of a conversation, as the engine sees it.
+
+    The route maps its `ChatMessage` rows onto this (constraint 5: no ORM object
+    crosses into `rag/`). Role and text only — citations, ids and timestamps are
+    application state the engine has no use for when reading a conversation back.
+    """
+
+    role: Literal["user", "assistant"]
+    content: str
+
+
 class RetrievalConfig(BaseModel):
     """The rules a retriever obeys, injected rather than read from the environment.
 
@@ -322,6 +334,11 @@ class RetrievalConfig(BaseModel):
     The defaults mirror `InferenceSettings` so `eval/` and a CLI backfill behave
     like production without repeating the mapping.
     """
+
+    # How much of the conversation (cl100k tokens, newest first) the condenser may read
+    # to make a follow-up self-contained. 0 turns condensing off — a config field rather
+    # than a missing collaborator, so eval can run the same pipeline both ways.
+    condense_history_max_tokens: int = 2000
 
     rewrite_strategy: Literal["hyde", "multi-query", "none"] = "hyde"
     multi_query_count: int = 3
@@ -415,13 +432,14 @@ class StageTimings(BaseModel):
     duration of something that did not happen, not a missing measurement.
     """
 
+    condense_ms: float = 0.0
     rewrite_ms: float = 0.0
     search_ms: float = 0.0
     rerank_ms: float = 0.0
 
     @property
     def total_ms(self) -> float:
-        return self.rewrite_ms + self.search_ms + self.rerank_ms
+        return self.condense_ms + self.rewrite_ms + self.search_ms + self.rerank_ms
 
 
 class RetrievalState(TypedDict):
@@ -452,6 +470,9 @@ class RetrievalResult(BaseModel):
 
     chunks: list[ScoredChunk]
     original_query: str
+    # What was rewritten and reranked against: `original_query` made self-contained
+    # from the conversation, or `original_query` itself when nothing was condensed.
+    standalone_query: str
     rewritten_query: list[str]
     config: RetrievalConfig
     timings: StageTimings

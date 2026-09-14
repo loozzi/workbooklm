@@ -125,6 +125,7 @@ These are rules, not preferences (`docs/software-architecture.md` §10):
 
 Written today: `LoaderProtocol` (`rag/ingestion/loaders/base.py`), `ChunkerProtocol`
 (`rag/ingestion/chunkers/base.py`), `RerankerProtocol` (`rag/retrieval/reranker.py`),
+`QueryCondenserProtocol` (`rag/retrieval/query_condenser.py`),
 `QueryRewriterProtocol` (`rag/retrieval/query_rewriter.py`), `IdentityVerifier`
 (`services/identity.py`) and `UsageSink` (`services/llm/usage.py`). There is **no** `ObjectStorageProtocol`
 — object storage is one concrete boto3 class (`services/storage.py`), because MinIO and S3 differ by

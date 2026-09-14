@@ -1,5 +1,5 @@
 # /src/rag/retrieval/pipeline.py
-"""rewrite -> search -> fuse -> rerank -> truncate, driven entirely by `RetrievalConfig`.
+"""condense -> rewrite -> search -> fuse -> rerank -> truncate, driven by `RetrievalConfig`.
 
 Async only. A synchronous twin looks harmless and is not: `VectorStore` is an
 `AsyncQdrantClient`, so a sync path would need a second client, a second code path
@@ -18,11 +18,13 @@ import asyncio
 import time
 
 from rag.retrieval.embeddings import EmbeddingService
+from rag.retrieval.query_condenser import QueryCondenserProtocol
 from rag.retrieval.query_rewriter import QueryRewriterProtocol
 from rag.retrieval.reranker import RerankerProtocol
 from rag.retrieval.sparse_encoder import SparseEncoder
 from rag.retrieval.vector_store import VectorStore
 from rag.schemas import (
+    ChatTurn,
     RetrievalConfig,
     RetrievalResult,
     ScoredChunk,
@@ -55,6 +57,7 @@ class RetrievalPipeline:
         vector_store: VectorStore,
         embedding_dimension: int,
         sparse_encoder: SparseEncoder | None = None,
+        condenser: QueryCondenserProtocol | None = None,
         rewriter: QueryRewriterProtocol | None = None,
         reranker: RerankerProtocol | None = None,
     ) -> None:
@@ -65,6 +68,7 @@ class RetrievalPipeline:
         # misconfigured model look like a working one until the upsert failed.
         self._embedding_dimension = embedding_dimension
         self._sparse_encoder = sparse_encoder
+        self._condenser = condenser
         self._rewriter = rewriter
         self._reranker = reranker
 
@@ -73,17 +77,22 @@ class RetrievalPipeline:
         notebook_id: object,
         query: str,
         config: RetrievalConfig | None = None,
+        history: list[ChatTurn] | None = None,
     ) -> RetrievalResult:
         """Run one retrieval, returning the chunks and how they were produced.
 
         Args:
             notebook_id (object): The notebook whose collection is searched.
-            query (str): The user's question, verbatim. Rewrites derive from it; it is
-                also what a reranker scores against, because the rewrites are a
-                retrieval device and not what the user asked.
+            query (str): The user's question, verbatim. With history it may be a
+                follow-up ("and the second one?"), so rewrites and the reranker work
+                from its standalone form: the rewrites are a retrieval device, the
+                standalone question is what the user asked, made self-contained.
             config (RetrievalConfig | None): Which stages run. Defaults to
                 `RetrievalConfig()`, which is dense + sparse + RRF and therefore needs
                 a sparse encoder.
+            history (list[ChatTurn] | None): The conversation so far, oldest first,
+                excluding `query`. None or empty skips condensing — which is every
+                single-turn eval run, so their numbers do not move.
 
         Returns:
             RetrievalResult: The ranked chunks plus the config, rewrites and timings
@@ -97,11 +106,12 @@ class RetrievalPipeline:
                 number that is not the number the config names.
         """
         config = config or RetrievalConfig()
-        self._check_wiring(config)
+        self._check_wiring(config, history)
 
         timings = StageTimings()
 
-        queries = await self._rewrite(query, config, timings)
+        standalone_query = await self._condense(query, history, config, timings)
+        queries = await self._rewrite(standalone_query, config, timings)
 
         # No condition around this one: search is the stage that always runs, which is
         # why it is timed here rather than inside the helper like the optional two.
@@ -114,18 +124,19 @@ class RetrievalPipeline:
         # it is the number that says whether `rerank_top_k` is starving generation.
         candidate_count = len(candidates)
 
-        chunks = await self._rerank(query, candidates, config, timings)
+        chunks = await self._rerank(standalone_query, candidates, config, timings)
 
         return RetrievalResult(
             chunks=chunks[: config.final_top_k],
             original_query=query,
+            standalone_query=standalone_query,
             rewritten_query=queries,
             config=config,
             timings=timings,
             candidate_count=candidate_count,
         )
 
-    def _check_wiring(self, config: RetrievalConfig) -> None:
+    def _check_wiring(self, config: RetrievalConfig, history: list[ChatTurn] | None) -> None:
         """A config may not name a stage this instance cannot run.
 
         `RetrievalConfig`'s own validators check that the config is internally
@@ -138,6 +149,14 @@ class RetrievalPipeline:
             raise ValueError(
                 "config.sparse_enabled is True but this pipeline has no SparseEncoder"
             )
+        # Only when history is actually passed: an eval pipeline has no condenser and
+        # runs single-turn, and the default budget must not make it unusable.
+        if history and config.condense_history_max_tokens > 0 and self._condenser is None:
+            raise ValueError(
+                "history was passed and condensing is on "
+                f"(condense_history_max_tokens={config.condense_history_max_tokens}) "
+                "but this pipeline has no query condenser"
+            )
         if config.rewrite_strategy != "none" and self._rewriter is None:
             raise ValueError(
                 f"config.rewrite_strategy is {config.rewrite_strategy!r} "
@@ -148,6 +167,32 @@ class RetrievalPipeline:
                 f"config.rerank_strategy is {config.rerank_strategy!r} "
                 "but this pipeline has no reranker"
             )
+
+    async def _condense(
+        self,
+        query: str,
+        history: list[ChatTurn] | None,
+        config: RetrievalConfig,
+        timings: StageTimings,
+    ) -> str:
+        """The question to retrieve for: `query` itself, or its standalone form.
+
+        Skipped — and left at 0.0 ms, like any stage that did not run — when there is
+        no history or the budget is zero. With history present the call is always
+        made: only a model can tell a follow-up from a self-contained question, and
+        the prompt hands a self-contained one back unchanged.
+        """
+        if not history or config.condense_history_max_tokens <= 0:
+            return query
+
+        assert self._condenser is not None  # guaranteed by _check_wiring
+        started = time.perf_counter()
+        standalone = await self._condenser.acondense(
+            query, history, config.condense_history_max_tokens
+        )
+        timings.condense_ms = _elapsed_ms(started)
+        # A condenser that returns nothing must not turn into a search for nothing.
+        return standalone or query
 
     async def _rewrite(
         self,

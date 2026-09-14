@@ -15,7 +15,7 @@ import uuid
 import pytest
 
 from rag.retrieval.pipeline import RetrievalPipeline
-from rag.schemas import Chunk, RetrievalConfig, ScoredChunk, SparseVector
+from rag.schemas import ChatTurn, Chunk, RetrievalConfig, ScoredChunk, SparseVector
 
 DIMENSION = 2
 
@@ -74,11 +74,25 @@ class FakeVectorStore:
         return self._results[len(self.calls) - 1]
 
 
+class FakeCondenser:
+    def __init__(self, standalone: str) -> None:
+        self._standalone = standalone
+        self.calls: list[tuple[str, list[ChatTurn], int]] = []
+
+    async def acondense(
+        self, query: str, history: list[ChatTurn], max_history_tokens: int
+    ) -> str:
+        self.calls.append((query, history, max_history_tokens))
+        return self._standalone
+
+
 class FakeRewriter:
     def __init__(self, rewrites: list[str]) -> None:
         self._rewrites = rewrites
+        self.calls: list[tuple[str, str]] = []
 
     async def arewrite(self, query: str, strategy: str) -> list[str]:
+        self.calls.append((query, strategy))
         return self._rewrites
 
 
@@ -102,6 +116,7 @@ def build(**overrides) -> tuple[RetrievalPipeline, dict]:
         "vector_store": FakeVectorStore(),
         "embedding_dimension": DIMENSION,
         "sparse_encoder": FakeSparseEncoder(),
+        "condenser": None,
         "rewriter": None,
         "reranker": None,
     }
@@ -235,6 +250,78 @@ async def test_timings_are_recorded_in_milliseconds():
     # Stages that did not run stay at zero rather than being absent.
     assert result.timings.rerank_ms == 0.0
     assert result.timings.total_ms >= result.timings.search_ms
+
+
+HISTORY = [
+    ChatTurn(role="user", content="what speeds up Qdrant?"),
+    ChatTurn(role="assistant", content="1. HNSW tuning 2. scalar quantization"),
+]
+
+
+async def test_a_follow_up_is_searched_and_reranked_as_its_standalone_question():
+    """A follow-up means nothing to BM25 or a cross-encoder; the condensed question does."""
+    condenser = FakeCondenser("how does scalar quantization speed up Qdrant?")
+    reranker = FakeReranker()
+    pipeline, parts = build(condenser=condenser, reranker=reranker)
+    config = SPARSE_ONLY.model_copy(
+        update={"rerank_strategy": "bge", "rerank_top_k": 2, "final_top_k": 2}
+    )
+
+    result = await pipeline.aretrieve(
+        uuid.uuid4(), "how does the second one work?", config=config, history=HISTORY
+    )
+
+    assert condenser.calls == [("how does the second one work?", HISTORY, 2000)]
+    assert parts["sparse_encoder"].queries == ["how does scalar quantization speed up Qdrant?"]
+    assert reranker.calls == [("how does scalar quantization speed up Qdrant?", 2, 2)]
+    # The user's words are kept as asked; the condensed question sits beside them.
+    assert result.original_query == "how does the second one work?"
+    assert result.standalone_query == "how does scalar quantization speed up Qdrant?"
+    assert result.timings.condense_ms > 0
+    assert result.timings.total_ms >= result.timings.condense_ms + result.timings.search_ms
+
+
+async def test_the_rewriter_receives_the_standalone_question():
+    rewriter = FakeRewriter(["rewritten"])
+    pipeline, _ = build(condenser=FakeCondenser("standalone"), rewriter=rewriter)
+    config = SPARSE_ONLY.model_copy(update={"rewrite_strategy": "hyde"})
+
+    await pipeline.aretrieve(uuid.uuid4(), "and that?", config=config, history=HISTORY)
+
+    assert rewriter.calls == [("standalone", "hyde")]
+
+
+@pytest.mark.parametrize("history", [None, []])
+async def test_without_history_nothing_is_condensed(history):
+    """Single-turn eval runs must not pay for, or be changed by, a stage they cannot use."""
+    condenser = FakeCondenser("unused")
+    pipeline, parts = build(condenser=condenser)
+
+    result = await pipeline.aretrieve(
+        uuid.uuid4(), "cache miss", config=SPARSE_ONLY, history=history
+    )
+
+    assert condenser.calls == []
+    assert parts["sparse_encoder"].queries == ["cache miss"]
+    assert result.standalone_query == "cache miss"
+    assert result.timings.condense_ms == 0.0
+
+
+async def test_a_zero_history_budget_turns_condensing_off():
+    pipeline, parts = build()  # no condenser, and none needed
+    config = SPARSE_ONLY.model_copy(update={"condense_history_max_tokens": 0})
+
+    result = await pipeline.aretrieve(uuid.uuid4(), "and that?", config=config, history=HISTORY)
+
+    assert parts["sparse_encoder"].queries == ["and that?"]
+    assert result.standalone_query == "and that?"
+
+
+async def test_history_with_condensing_on_and_no_condenser_fails_loudly():
+    pipeline, _ = build()
+
+    with pytest.raises(ValueError, match="query condenser"):
+        await pipeline.aretrieve(uuid.uuid4(), "and that?", config=SPARSE_ONLY, history=HISTORY)
 
 
 @pytest.mark.parametrize(

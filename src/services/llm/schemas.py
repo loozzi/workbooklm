@@ -18,7 +18,7 @@ from pydantic import BaseModel
 # as a new, one-row operation in the usage report. Adding a caller (a deep agent, say)
 # means adding a value here; the ledger column is a VARCHAR, so no migration follows.
 Operation = Literal[
-    "query_rewrite", "hyde", "generate", "summarize",
+    "condense_query", "query_rewrite", "hyde", "generate", "summarize",
     "deep_search", "graph_extract", "judge",
 ]
 

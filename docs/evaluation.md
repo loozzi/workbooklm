@@ -173,7 +173,7 @@ Abstention is detected by the judge, not by string matching on "I don't know" â€
 
 ### 4.4 Operational
 
-Recorded on every run so quality changes are never evaluated without their cost: `p50` / `p95` latency for `rewrite_ms`, `search_ms`, `rerank_ms`, `generate_ms`; total tokens in/out; estimated USD; and for Phase 8, `graph_traverse_ms` and extraction cost per document.
+Recorded on every run so quality changes are never evaluated without their cost: `p50` / `p95` latency for `condense_ms` (0 on single-turn items), `rewrite_ms`, `search_ms`, `rerank_ms`, `generate_ms`; total tokens in/out; estimated USD; and for Phase 8, `graph_traverse_ms` and extraction cost per document.
 
 A configuration that gains 0.02 precision for 3Ã— latency is a regression. Only reporting both makes that visible.
 

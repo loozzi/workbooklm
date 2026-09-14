@@ -1,10 +1,12 @@
 # WorkbookLM — Architecture Detail Document
 
-> **Version:** 1.4
+> **Version:** 1.5
 > **Author:** Nguyen Quang Thao
-> **Date:** August 2026
+> **Date:** September 2026
 > **Parent Document:** WorkbookLM Project Proposal v1.1
 > **Status:** Living Document
+
+> **Changelog v1.5** — Added query condensing: `RetrievalPipeline.aretrieve` takes chat history as `list[ChatTurn]`, and a new `QueryCondenserProtocol` stage turns a follow-up into a standalone question before rewrite, search and rerank, reading history trimmed to `condense_history_max_tokens` (§5.2, §9.2, D28). New `condense_query` ledger operation (§4.1, §8.3) and `condense_ms` stage timing. `notebook_id` is now stamped on every `LLMUsage` by the client that made the call (§8.3).
 
 > **Changelog v1.4** — Moved the LLM wrapper (`LLMClient`, `LLMUsage`, `UsageSink`, pricing) from `rag/llm/` to `services/llm/` so every caller, the engine included, shares one client; `rag/` imports it directly as the single named exception to the dependency rule (§3.1, §5.3, §8.3, D27).
 
@@ -110,6 +112,7 @@ workbooklm/
 │   │   ├── retrieval/
 │   │   │   ├── __init__.py
 │   │   │   ├── pipeline.py         # RetrievalPipeline: rewrite → search → fuse → rerank
+│   │   │   ├── query_condenser.py  # Follow-up + chat history → standalone question
 │   │   │   ├── query_rewriter.py   # HyDE, multi-query expansion
 │   │   │   ├── hybrid_search.py    # Qdrant dense + sparse search, RRF fusion
 │   │   │   ├── reranker.py         # RerankerProtocol + Cohere/bge implementations
@@ -136,7 +139,9 @@ workbooklm/
 │   │   │       ├── qa_system.py    # System prompt for grounded Q&A
 │   │   │       ├── qa_citation.py  # Citation output format instructions
 │   │   │       ├── summary.py      # Summarization prompts (map + reduce)
-│   │   │       └── hyde.py         # HyDE hypothetical document prompt
+│   │   │       ├── hyde.py         # HyDE hypothetical document prompt
+│   │   │       ├── multi_query.py  # Multi-query expansion prompt
+│   │   │       └── condense.py     # Follow-up → standalone question prompt
 │   │   │
 │   │   └── schemas.py              # Pydantic models for rag/ I/O boundaries
 │   │                                 (Chunk, RetrievalResult, CitedAnswer, etc.)
@@ -364,7 +369,7 @@ The cost ledger. One row per attempted call to a text-generating model, written 
 | notebook_id | UUID | FK → notebooks.id, NULLABLE, ON DELETE SET NULL | Null for calls made outside a notebook (CLI, eval). Set null rather than cascade — spend history outlives the notebook it was spent on |
 | message_id | UUID | FK → chat_messages.id, NULLABLE, ON DELETE SET NULL | Set on the Q&A read path |
 | job_id | UUID | FK → ingestion_jobs.id, NULLABLE, ON DELETE SET NULL | Set for calls made inside a worker job |
-| operation | VARCHAR(32) | NOT NULL | `query_rewrite` \| `hyde` \| `generate` \| `summarize` \| `deep_search` \| `graph_extract` *(P8)* \| `judge` *(eval)* |
+| operation | VARCHAR(32) | NOT NULL | `condense_query` \| `query_rewrite` \| `hyde` \| `generate` \| `summarize` \| `deep_search` \| `graph_extract` *(P8)* \| `judge` *(eval)* |
 | provider | VARCHAR(32) | NOT NULL | `openai` \| `anthropic` \| `ollama` |
 | model | VARCHAR(100) | NOT NULL | Exact model string sent to the provider |
 | input_tokens | INTEGER | NOT NULL, default 0 | |
@@ -677,8 +682,16 @@ The retrieval pipeline is implemented as a LangGraph StateGraph with conditional
                 ┌────────────────┐
                 │  User Query    │
                 │  + notebook_id │
+                │  + chat history│
                 └───────┬────────┘
                         │
+                ┌───────▼────────┐
+                │  Condense      │
+                │  (history only)│
+                │  follow-up →   │
+                │  standalone    │
+                └───────┬────────┘
+                        │ standalone query
                 ┌───────▼────────┐
                 │  Query Rewrite │
                 │                │
@@ -734,6 +747,7 @@ class RetrievalState(TypedDict):
 
 ```python
 class RetrievalConfig(BaseModel):
+    condense_history_max_tokens: int = 2000  # cl100k budget of history to condense with; 0 = off
     rewrite_strategy: Literal["hyde", "multi_query", "none"] = "hyde"
     multi_query_count: int = 3            # Number of queries for multi_query strategy
     dense_top_k: int = 20                 # Candidates from dense search per query
@@ -743,6 +757,29 @@ class RetrievalConfig(BaseModel):
     rerank_model: str = "cohere"          # "cohere" or "bge"
     score_threshold: float = 0.0          # Minimum rerank score to include
 ```
+
+#### Query Condensing
+
+A follow-up — "and the second one?" — means nothing to BM25, to an embedding or to a cross-encoder. When the caller passes chat history, `RetrievalPipeline` first hands the question and the conversation to a `QueryCondenserProtocol` (`rag/retrieval/query_condenser.py`), which returns the question made self-contained. Everything after it works from that standalone question: the rewriter, the search itself when `rewrite_strategy = "none"`, and the reranker. `RetrievalResult` keeps both — `original_query` is what the user typed, `standalone_query` is what was retrieved for.
+
+```python
+class ChatTurn(BaseModel):                # rag/schemas.py — the route maps ChatMessage rows onto it
+    role: Literal["user", "assistant"]
+    content: str
+
+
+class QueryCondenserProtocol(Protocol):
+    async def acondense(
+        self, query: str, history: list[ChatTurn], max_history_tokens: int
+    ) -> str: ...
+```
+
+- **History budget.** `LLMQueryCondenser` reads the newest unbroken run of turns that fits `condense_history_max_tokens`, counted with tiktoken `cl100k_base` whatever the provider. It stops at the first turn that does not fit instead of skipping to an older one — a transcript with a hole reads as if nothing was said in between — and cuts a newest turn larger than the whole budget to its beginning rather than dropping the turn a follow-up most likely refers to.
+- **Skipped when it cannot help.** No history, or a budget of `0`, means no call and `condense_ms = 0.0`, so single-turn eval runs are unaffected. With history the call is always made; only a model can tell a follow-up from a self-contained question, and the prompt returns the latter unchanged.
+- **Degrades, never fails.** A failed or blank condense call falls back to the original question. The attempt is still in the ledger as operation `condense_query` (§8.3), because `LLMClient` recorded it before the exception reached the condenser.
+- **Wiring is checked up front.** History passed with condensing on and no condenser raises `ValueError` before any network call, like every other stage a pipeline was not given the collaborator for.
+
+Why this is a stage of its own rather than a mode of the rewriter, and why one tokenizer for every provider: D28.
 
 #### Hybrid Search + RRF Fusion
 
@@ -1522,6 +1559,8 @@ async def chat(
         query=request.message,
         collection_name=f"notebook_{notebook_id}",
         config=request.retrieval_config or RetrievalConfig(),
+        # Mapped, never passed as ORM rows (constraint 5); a follow-up is condensed from it.
+        history=[ChatTurn(role=turn.role, content=turn.content) for turn in history],
     )
 
     # 4. Call rag/ generation service (streaming)
@@ -1730,7 +1769,7 @@ The API layer catches `RAGError` subtypes and maps them to appropriate HTTP resp
 |---|---|---|
 | Structured logging | `structlog` | JSON output in production, pretty-print in dev. Every log line includes `notebook_id`, `source_id`, `job_id` where applicable. |
 | Ingestion metrics | Custom timing decorators | Log `load_ms`, `chunk_ms`, `embed_ms`, `upsert_ms` per source for bottleneck identification. |
-| Retrieval metrics | Custom timing decorators | Log `rewrite_ms`, `search_ms`, `rerank_ms`, `generate_ms` per query. |
+| Retrieval metrics | Custom timing decorators | Log `condense_ms`, `rewrite_ms`, `search_ms`, `rerank_ms`, `generate_ms` per query. |
 | LLM cost | `LLMClient` wrapper + `llm_calls` table | One `llm.call` log line and one ledger row per provider call: operation, model, token counts, `cost_usd`, `latency_ms`. See §8.3. |
 | Health checks | `/live` + `/health` | Liveness (the process answers) vs. dependency health (Postgres, Qdrant, object storage each reported by name; 503 if any is down). Redis joins once `services/queue.py` has a client. |
 | Graph metrics *(Phase 8)* | Custom timing decorators | Per source: `extract_ms`, `resolve_ms`, `graph_upsert_ms`, `community_ms`, `entities_extracted`, `relations_extracted`, `entities_merged`. Per query: `graph_traverse_ms`, `anchor_entities`, `subgraph_size`. Extraction token counts are logged explicitly — it is the one component whose cost scales with corpus size. |
@@ -1748,7 +1787,7 @@ Every call to a text-generating model is recorded: what it cost, how long it too
 # services/llm/schemas.py
 class LLMUsage(BaseModel):
     operation: Literal[
-        "query_rewrite", "hyde", "generate", "summarize",
+        "condense_query", "query_rewrite", "hyde", "generate", "summarize",
         "deep_search", "graph_extract", "judge",
     ]
     notebook_id: UUID | None            # From the client that made the call; None for eval/CLI
@@ -1841,6 +1880,7 @@ tests/
 │   ├── rag/
 │   │   ├── test_chunkers.py           # Deterministic: input text → expected chunks
 │   │   ├── test_loaders.py            # Mock file I/O, verify structural extraction
+│   │   ├── test_query_condenser.py    # Token-budget trimming; mock LLM, verify fallback
 │   │   ├── test_query_rewriter.py     # Mock LLM, verify prompt construction
 │   │   ├── test_verifier.py           # Mock embeddings, verify threshold logic
 │   │   ├── test_rrf_fusion.py         # Pure function: ranked lists → fused scores
@@ -1995,10 +2035,12 @@ User types question in React chat UI
   │   ├─ Validate notebook exists
   │   ├─ Load chat history from PostgreSQL (if session_id provided)
   │   ├─ Create ListUsageSink() — collects every LLM call made below
-  │   ├─ Call RetrievalPipeline.retrieve():
-  │   │   ├─ QueryRewriter.rewrite() → [hypothetical_doc] or [query1, query2, query3]
+  │   ├─ Map chat history rows → list[ChatTurn]
+  │   ├─ Call RetrievalPipeline.aretrieve(history=...):
+  │   │   ├─ QueryCondenser.acondense() → standalone question (skipped without history)
+  │   │   ├─ QueryRewriter.arewrite(standalone) → [hypothetical_doc] or [query1, query2, query3]
   │   │   ├─ HybridSearch.search() per query → candidate chunks (dense + sparse + RRF)
-  │   │   ├─ Reranker.rerank() → top-k ranked chunks
+  │   │   ├─ Reranker.rerank(standalone) → top-k ranked chunks
   │   │   └─ Return RetrievalResult
   │   ├─ Call GenerationService.generate_answer(stream=True):
   │   │   ├─ Build prompt: system + retrieved chunks + chat history + user query
@@ -2125,6 +2167,7 @@ Key architectural decisions and their rationale, for interview reference.
 | D25 | Web retrieval is a **method** on `WebLoader` — `manual` (httpx), `crawl4ai` (headless browser), `jina` (third-party reader) — with `manual` as the default | One method only (httpx + trafilatura); always render with a browser; a separate `JinaLoader`/`Crawl4AILoader` class per method | The three differ in *how the bytes are obtained*, not in what a loaded document is, so a separate loader class per method would duplicate the URL validation, the address blocklist, the size cap and the archive contract three times, and `_select_loader` would have to branch on something that is not `source_type`. Keeping one loader and one enum also means the choice is recorded per source (`metadata_json.fetch_method`) instead of being implied by which class ran. `manual` is the default because it is the only one with no browser and no third party: `crawl4ai` costs a Chromium process per fetch and gives page JavaScript a renderer inside the worker, and `jina` sends the URL and the page content to someone else. Both are real capabilities for JavaScript-only pages, and both are opt-in for reasons that belong in §8.5 rather than in a default. |
 | D26 | Building `ingestion_jobs` now, reversing the original deferral | Keep extending `sources.status`/`sources.error_message`; increment `retry_count` in place on one row per source | The deferral (§4.1) assumed every fact the table would hold already existed in ARQ's `job_try` or on the `sources` row. That stopped holding once the error taxonomy needed per-attempt history: `job_try` only describes the attempt in flight, and `sources.error_message` is overwritten by each retry, so "what the first error was as opposed to the last" was unrecoverable the moment a second attempt ran. One row per *attempt* (not per source) makes `COUNT(*) WHERE source_id=?` the attempt count and `ORDER BY queued_at ASC LIMIT 1` the first error, for free. The duplication the original reasoning warned about is accepted because it is now history, not live state — Redis still owns the attempt in flight. |
 | D27 | The LLM wrapper lives in `services/llm/` and `rag/` imports it directly — a named exception to the dependency rule | Keep `LLMClient` in `rag/llm/` (the original §8.3); keep it in `services/llm/` but have `rag/` depend on a protocol it declares | One client shared by every caller, the engine included, means one place for pricing, retries and logging, and no parallel interface to keep in step with a single implementation. Keeping it in `rag/` would make summary routes and admin tooling import the engine just to reach a chat model. The exception costs a discipline on `services/llm/`: it must stay a leaf (no FastAPI, SQLAlchemy, `api/`/`workers/`/`models/`/other `services/` imports, no `get_settings()`), because whatever it imports, `rag/` and `eval/` import too — and an import-linter contract should say so, not a review comment. |
+| D28 | Condensing a follow-up is its own pipeline stage (`QueryCondenserProtocol`) that runs before rewrite, reading history trimmed to a `cl100k_base` token budget | Fold history into the HyDE / multi-query prompts; make condensing a mode of the rewriter; condense in the route before calling `rag/`; count tokens with each model's own tokenizer | History inside the rewrite prompts saves one call but leaves two paths broken: `rewrite_strategy = "none"` would still search the literal follow-up, and the reranker would still score it — a HyDE rewrite is a passage, not a question a cross-encoder can use. Making it a rewriter mode would turn `"none"` into "call the LLM when there is history", force the rewriter to return a standalone question beside its rewrites, and blend two stages into one `rewrite_ms` and one ledger operation — the attribution eval exists to make (`evaluation.md` §8.1). Condensing in the route would put eval and the CLIs on a different code path from production. One tokenizer for every provider because the budget guards cost and context, not billing (money comes from `usage_metadata`), and asking a non-OpenAI model to count falls back to a `transformers` GPT-2 tokenizer that is not installed. |
 
 ---
 

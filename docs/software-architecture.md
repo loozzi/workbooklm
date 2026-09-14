@@ -97,8 +97,8 @@ src/
 │   ├── ingestion/       service.py orchestrates: load → chunk → embed → upsert
 │   │   ├── loaders/       PDF · web · text        (LoaderProtocol)
 │   │   └── chunkers/      structural · recursive · table · semantic (ChunkerProtocol)
-│   ├── retrieval/       pipeline.py: rewrite → hybrid search → fuse → rerank
-│   │                      query_rewriter · hybrid_search · reranker · embeddings
+│   ├── retrieval/       pipeline.py: condense → rewrite → hybrid search → fuse → rerank
+│   │                      query_condenser · query_rewriter · hybrid_search · reranker · embeddings
 │   ├── generation/      service.py → LLM → structured citations
 │   │                      verifier.py · summarizer.py · prompts/
 │   ├── graph/           ◇ Phase 8 — extractor · resolver · store · retriever
