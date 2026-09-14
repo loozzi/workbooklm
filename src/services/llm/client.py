@@ -1,27 +1,135 @@
-# /src/services/llm/client.py   
+# /src/services/llm/client.py
+"""The one door to a chat model (architecture.md §8.3, D14, D27).
 
+Nothing else in the codebase calls a provider SDK or a LangChain chat model directly,
+which is what makes cost coverage structural: a component that forgets to report
+usage cannot exist, because it has no other way to reach a model.
+
+`rag/` imports this module, so it must stay a leaf — no FastAPI, no SQLAlchemy, no
+`config`, nothing from `api/`, `workers/`, `models/` or another `services/` module.
+Building the chat model from `Settings` lives in `factory.py` for exactly that reason:
+importing the client must not import `config` or a provider SDK into the engine.
+"""
+
+import uuid
+from collections.abc import Sequence
+from time import perf_counter
+from typing import Any
+
+import structlog
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_openai import ChatOpenAI
+from langchain_core.messages import AIMessage, BaseMessage, UsageMetadata
 
-from config import Settings
+from services.llm.pricing import PRICING_VERSION, price
+from services.llm.schemas import LLMUsage, Operation
+from services.llm.usage import UsageSink
+
+log = structlog.get_logger(__name__)
 
 
-def create_openai_client(settings: Settings) -> ChatOpenAI:
-    """Return a langchain LLM instance for the configured provider."""
-    api_key = settings.llm.api_key
+class LLMClient:
+    """Times, prices, logs and records every call; persists nothing.
 
-    return ChatOpenAI(
-        api_key=api_key,
-        base_url=settings.llm.base_url,
-        model_name=settings.llm.model,
-        temperature=settings.llm.temperature,
-        max_completion_tokens=settings.llm.max_tokens,
-    )   
+    Cheap to construct, so build one per request or job around a long-lived chat
+    model: the sink is per-request state, the model's connection pool is not.
+    """
 
-def get_llm(settings: Settings) -> BaseChatModel:
-    """Return a langchain LLM instance for the configured provider."""
+    def __init__(
+        self,
+        model: BaseChatModel,
+        provider: str,
+        model_name: str,
+        sink: UsageSink | None = None,  # None -> usage is logged but not collected
+        notebook_id: uuid.UUID | None = None,
+    ) -> None:
+        self._model = model
+        self._provider = provider
+        # Passed in rather than read off the model: LangChain chat classes disagree on
+        # the attribute (`model_name`, `model`, `model_id`), and this string is the key
+        # into the price table and the ledger's `model` column.
+        self._model_name = model_name
+        self._sink = sink
+        # On the constructor, not on `ainvoke`: the entry point knows the notebook when
+        # it builds this per-request client, and `rag/` code calling `ainvoke` should
+        # not have to thread an id it has no other use for (architecture.md §8.3).
+        self._notebook_id = notebook_id
 
-    if settings.llm.provider == "openai":
-        return create_openai_client(settings)
-    else:
-        raise ValueError(f"Unsupported LLM provider: {settings.llm.provider}")
+    async def ainvoke(
+        self,
+        operation: Operation,
+        messages: Sequence[BaseMessage],
+        *,
+        attempt: int = 1,
+        **kwargs: Any,
+    ) -> AIMessage:
+        """Call the model once and record exactly one `LLMUsage`, whatever happens.
+
+        Args:
+            operation (Operation): The pipeline step responsible for this call.
+            messages (Sequence[BaseMessage]): Sent to the model unchanged.
+            attempt (int): This call's ordinal when the caller retries; each attempt
+                is its own ledger row.
+            **kwargs: Forwarded to the model's `ainvoke` (`stop`, `config`, ...).
+
+        Raises:
+            Whatever the model raised, after the failed attempt has been recorded.
+        """
+        started = perf_counter()
+        try:
+            response = await self._model.ainvoke(messages, **kwargs)
+        # BaseException, not Exception: a request cancelled mid-call (a client that
+        # disconnected) raises CancelledError, and the provider bills that call anyway.
+        except BaseException as exc:
+            self._emit(operation, None, started, attempt, error=exc)
+            raise
+        self._emit(operation, response.usage_metadata, started, attempt)
+        return response
+
+    def _emit(
+        self,
+        operation: Operation,
+        usage_metadata: UsageMetadata | None,
+        started: float,
+        attempt: int,
+        error: BaseException | None = None,
+    ) -> None:
+        """Price, log and record one call. Never raises.
+
+        A failure in cost accounting must not fail the request that triggered it: a
+        swallowed exception here costs one ledger row, a propagated one costs the user
+        their answer.
+        """
+        try:
+            latency_ms = int((perf_counter() - started) * 1000)
+            # Providers that report nothing (and every failed call) are recorded with
+            # zero tokens rather than skipped — the row still says the call happened.
+            metadata = usage_metadata or {}
+            input_tokens = metadata.get("input_tokens", 0)
+            output_tokens = metadata.get("output_tokens", 0)
+            cached_input_tokens = metadata.get("input_token_details", {}).get("cache_read", 0)
+
+            cost = price(self._model_name, input_tokens, output_tokens, cached_input_tokens)
+            if cost is None:
+                log.warning("llm.unpriced_model", model=self._model_name)
+
+            usage = LLMUsage(
+                operation=operation,
+                notebook_id=self._notebook_id,
+                provider=self._provider,
+                model=self._model_name,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cached_input_tokens=cached_input_tokens,
+                cost_usd=cost,
+                pricing_version=PRICING_VERSION if cost is not None else None,
+                latency_ms=latency_ms,
+                status="ok" if error is None else "error",
+                error_type=type(error).__name__ if error is not None else None,
+                attempt=attempt,
+            )
+            # Counts and money only: prompt and completion text never reach this line.
+            log.info("llm.call", **usage.model_dump(mode="json"))
+            if self._sink is not None:
+                self._sink.record(usage)
+        except Exception:
+            log.exception("llm.usage_record_failed", operation=operation, model=self._model_name)

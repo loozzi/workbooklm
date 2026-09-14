@@ -1,55 +1,26 @@
 # /src/services/llm/factory.py
+"""Settings -> a LangChain chat model, for entry points to wrap in `LLMClient`.
 
-from time import perf_counter
+Kept apart from `client.py` so the engine never imports it: `rag/` needs the wrapper,
+not `config` or a provider SDK. Taking `Settings` as an argument is within the leaf
+rule (D27); calling `get_settings()` here would not be.
+"""
 
-from langchain_core.schema import BaseMessage
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_openai import ChatOpenAI
 
 from config import Settings
-from services.llm.client import get_llm
 
 
-class LLMClient:
-    """A factory for creating LLM clients based on the configured provider."""
-
-    def __init__(self, settings: Settings):
-        self.settings = settings
-        self._client = None
-
-    def _get_client(self):
-        """Return a langchain LLM instance for the configured provider."""
-        if self._client is None:
-            self._client = get_llm(self.settings)
-        return self._client
-
-    async def ainvoke(self, operation: str, messages: list[BaseMessage], **kwargs):
-        """Invoke the LLM with the given operation and messages."""
-        client = self._get_client()
-        t0 = perf_counter()
-        try:
-            response = await client.ainvoke(messages, **kwargs)
-        except Exception as e:
-            print(f"Error occurred while invoking LLM: {e}")
-            raise e
-        self._emit(operation, response.usage_metadata, t0=t0)
-        return response
-
-    def invoke(self, operation: dict, messages: list[BaseMessage], **kwargs):
-        """Invoke the LLM with the given operation and messages."""
-        client = self._get_client()
-        t0 = perf_counter()
-        try:
-            response = client.invoke(messages, **kwargs)
-        except Exception as e:
-            print(f"Error occurred while invoking LLM: {e}")
-            raise e
-        self._emit(operation, response.usage_metadata, t0=t0)
-        return response
-
-    def _emit(self, operation: dict, usage: dict, t0: float):
-        """Emit usage metrics for the LLM request."""
-        latency_ms = int((perf_counter() - t0) * 1000)
-        usage["latency_ms"] = latency_ms
-        # TODO: Here you would typically log or send the usage metrics to a monitoring system
-        print(f"LLM Usage: {usage}")
-
-    
+def build_chat_model(settings: Settings) -> BaseChatModel:
+    """Build the configured chat model. Long-lived: it owns the HTTP connection pool."""
+    llm = settings.llm
+    if llm.provider == "openai":
+        return ChatOpenAI(
+            api_key=llm.api_key,
+            base_url=llm.base_url,
+            model=llm.model,
+            temperature=llm.temperature,
+            max_completion_tokens=llm.max_tokens,
+        )
+    raise ValueError(f"Unsupported LLM provider: {llm.provider}")

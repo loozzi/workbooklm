@@ -78,7 +78,7 @@ class FakeRewriter:
     def __init__(self, rewrites: list[str]) -> None:
         self._rewrites = rewrites
 
-    async def arewrite(self, query: str) -> list[str]:
+    async def arewrite(self, query: str, strategy: str) -> list[str]:
         return self._rewrites
 
 

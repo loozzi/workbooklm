@@ -90,6 +90,8 @@ src/
 ├── models/            SQLAlchemy ORM: User, AdminAction, Notebook, Source, IngestionJob, Chat*
 ├── services/          Thin infra wrappers, no business logic
 │                        database.py · storage.py · queue.py · identity.py
+│   └── llm/             the only door to a provider, shared with rag/ (D27):
+│                          client.py · pricing.py · schemas.py · usage.py · factory.py
 │
 ├── rag/               ◆ THE ENGINE
 │   ├── ingestion/       service.py orchestrates: load → chunk → embed → upsert
@@ -99,7 +101,6 @@ src/
 │   │                      query_rewriter · hybrid_search · reranker · embeddings
 │   ├── generation/      service.py → LLM → structured citations
 │   │                      verifier.py · summarizer.py · prompts/
-│   ├── llm/             the only door to a provider: client.py · pricing.py · schemas.py
 │   ├── graph/           ◇ Phase 8 — extractor · resolver · store · retriever
 │   └── schemas.py       Pydantic I/O boundary: Chunk, ScoredChunk, CitedAnswer…
 │

@@ -1751,6 +1751,7 @@ class LLMUsage(BaseModel):
         "query_rewrite", "hyde", "generate", "summarize",
         "deep_search", "graph_extract", "judge",
     ]
+    notebook_id: UUID | None            # From the client that made the call; None for eval/CLI
     provider: str
     model: str
     input_tokens: int = 0
@@ -1787,6 +1788,7 @@ class LLMClient:
         provider: str,
         model_name: str,
         sink: UsageSink | None = None,      # None → usage is logged but not collected
+        notebook_id: UUID | None = None,    # Stamped on every LLMUsage and llm.call line
     ): ...
 
     async def invoke(self, operation: str, messages, attempt: int = 1, **kwargs):
@@ -1815,6 +1817,8 @@ PRICING: dict[str, ModelPrice] = {
 ```
 
 Prices in `.env` would drift silently between environments and could not be unit-tested; in code they are reviewed, diffed, and pinned by `pricing_version` to the rows they produced, so a price change does not retroactively rewrite history. An unknown model produces `cost_usd = None` plus a warning log — token counts are still recorded, and the gap surfaces as `unpriced_calls` in the usage report instead of hiding behind a confidently wrong number. Local models are priced at zero explicitly, which is a different fact from "unknown" and is stored as one.
+
+**Attribution known up front travels on the record.** The entry point builds one `LLMClient` per request or job, and by then it already knows the notebook, so `notebook_id` is a constructor argument that `_emit` stamps on every `LLMUsage` and every `llm.call` log line. A record is therefore self-describing wherever it ends up — a log search, a sink shared by a multi-step agent — instead of being attributable only while it sits in the sink its request created. It goes on the constructor, not on `ainvoke`, so nothing inside `rag/` has to thread an id through calls it has no other use for. Linkage that exists only later — `message_id` is created when the answer is persisted, after the calls — is still added by the caller at write time.
 
 **Persistence belongs to the caller.** `rag/` may not import `sqlalchemy` (§3.1), so it never writes the ledger — it only produces `LLMUsage` objects and hands them to whatever sink the caller supplied. Each entry point owns the write:
 
