@@ -6,6 +6,7 @@ from qdrant_client import AsyncQdrantClient, models
 from qdrant_client.models import (
     Distance,
     Modifier,
+    PayloadSchemaType,
     PointStruct,
     SparseVectorParams,
     VectorParams,
@@ -15,6 +16,10 @@ from qdrant_client.models import SparseVector as QdrantSparseVector
 from rag.schemas import Chunk, ScoredChunk, SparseVector
 
 LIMIT_FACTOR = 3
+
+# Every search filters on these (see `search`), so each gets a payload index. An
+# unindexed filter is still correct, only slower — which is why it has to be said here.
+PAYLOAD_INDEXED_FIELDS = ("notebook_id", "source_id")
 
 
 class VectorStore:
@@ -81,7 +86,14 @@ class VectorStore:
         await self.close()
 
     async def ensure_collection(self, notebook_id: object, dense_size: int) -> None:
-        """Create a notebook's collection if it doesn't exist yet.
+        """Create a notebook's collection if it doesn't exist yet, and its payload indexes.
+
+        The indexes are ensured on every call, not only on creation: a collection made
+        before they existed would otherwise never get them, and a filtered search
+        without an index still returns the right points — it just scans for them, which
+        is the kind of regression nobody sees until a notebook is large.
+        `create_payload_index` on a field that already has the same index is a no-op
+        on the server, so the extra round trip per ingest is the whole cost.
 
         Args:
             notebook_id (object): The notebook's ID.
@@ -100,12 +112,14 @@ class VectorStore:
                 },
             )
 
-            # TODO: indexing here
-            # await self._client.create_payload_index(
-            #     collection_name=collection_name,
-            #     field_name="source_id",
-            #     field_schema=PayloadFieldSchema(type="keyword"),
-            # )
+        # `UUID` rather than `KEYWORD`: both fields only ever hold UUIDs, and the UUID
+        # index stores them as 128-bit values instead of 36-byte strings (Qdrant ≥ 1.11).
+        for field_name in PAYLOAD_INDEXED_FIELDS:
+            await self.client.create_payload_index(
+                collection_name=collection_name,
+                field_name=field_name,
+                field_schema=PayloadSchemaType.UUID,
+            )
 
     async def upsert_chunks(
         self,
@@ -134,7 +148,7 @@ class VectorStore:
             PointStruct(
                 id=str(chunk.point_id),
                 vector=self._named_vectors(vector, sparse_vector),
-                payload=chunk.model_dump(mode="json"),
+                payload=self._payload(notebook_id, chunk),
             )
             for chunk, vector, sparse_vector in zip(chunks, vectors, sparse, strict=True)
         ]
@@ -142,6 +156,22 @@ class VectorStore:
             collection_name=collection_name,
             points=points,
         )
+
+    @staticmethod
+    def _payload(notebook_id: object, chunk: Chunk) -> dict[str, object]:
+        """The chunk as stored, stamped with the notebook it belongs to.
+
+        The collection already scopes a point to one notebook (D7); the stamp is what
+        lets every search *also* filter on it inside Qdrant, so a bug that resolves the
+        wrong collection returns nothing instead of another notebook's chunks.
+
+        Stamped here rather than added to `Chunk`: a chunker has no notebook to put
+        there, and `VectorStore` is already handed `notebook_id` on every write. It is
+        not part of the point ID either (D4), so re-ingesting a source still overwrites
+        its points in place. `_to_scored_chunks` validates the payload back into a
+        `Chunk`, which ignores the extra key.
+        """
+        return {**chunk.model_dump(mode="json"), "notebook_id": str(notebook_id)}
 
     @staticmethod
     def _named_vectors(
