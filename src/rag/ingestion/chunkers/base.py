@@ -60,6 +60,18 @@ def validate_chunk(chunk: Chunk) -> None:
     if chunk.source_type == "web" and chunk.url is None:
         raise ChunkerError(f"{label}: web chunk has no url")
 
+    # Offsets are optional (points stored before they existed), but half a range is
+    # never a legitimate state — it is a chunker that set one field and forgot the
+    # other, and evaluation would read it as a chunk that overlaps nothing.
+    if (chunk.char_start is None) != (chunk.char_end is None):
+        raise ChunkerError(f"{label}: char_start and char_end must be set together")
+    if (
+        chunk.char_start is not None
+        and chunk.char_end is not None
+        and not 0 <= chunk.char_start < chunk.char_end
+    ):
+        raise ChunkerError(f"{label}: invalid char range [{chunk.char_start}, {chunk.char_end})")
+
     # "section_path populated for every chunk" holds literally for pdf and web: a
     # chunk no heading governs (a cover page, a whole flat web page) is rooted at the
     # document title by `rooted_section_path`, so an empty path here means a chunker

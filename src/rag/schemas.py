@@ -102,6 +102,27 @@ class SourceMetadata(BaseModel):
     url: str | None = None
 
 
+# What joins two blocks in a document's canonical text. Its own constant rather than
+# the chunkers' `JOIN`: that one decides how a chunk *reads*, this one fixes what an
+# evidence offset *means*, and changing the first must never move the second.
+CANONICAL_SEPARATOR = "\n\n"
+
+
+class CanonicalText(BaseModel):
+    """A document's blocks as one string, and where each block starts in it.
+
+    The coordinate system for `Chunk.char_start`/`char_end` and for evaluation
+    evidence spans (`evaluation.md` §3.1). It depends only on the loader's output,
+    never on a chunker, which is what lets a label survive re-chunking: two
+    chunkers over the same frozen document report offsets into the same string.
+    """
+
+    text: str
+    # block_starts[i] is where document.blocks[i].text begins; it runs for
+    # len(block.text) characters, verbatim.
+    block_starts: list[int]
+
+
 class LoadedDocument(BaseModel):
     """A parsed source: ordered blocks plus the document-level facts worth keeping."""
 
@@ -126,6 +147,21 @@ class LoadedDocument(BaseModel):
         loader filters or a test constructs a document by hand.
         """
         return any(block.block_type is BlockType.TABLE for block in self.blocks)
+
+    def canonical(self) -> CanonicalText:
+        """Every `block.text`, verbatim and in order, joined by `CANONICAL_SEPARATOR`.
+
+        Verbatim — not stripped, not re-joined the way a chunk is — so an offset
+        means the same character to every chunker. Blank blocks are kept for the
+        same reason: dropping one would shift every later offset.
+        """
+        starts: list[int] = []
+        cursor = 0
+        for block in self.blocks:
+            starts.append(cursor)
+            cursor += len(block.text) + len(CANONICAL_SEPARATOR)
+        text = CANONICAL_SEPARATOR.join(block.text for block in self.blocks)
+        return CanonicalText(text=text, block_starts=starts)
 
 
 # ---------------------------------------------------------------------------
@@ -236,6 +272,17 @@ class Chunk(BaseModel):
     section_path: list[str]
     page_number: int | None = None
     url: str | None = None
+    # The half-open range `[char_start, char_end)` of `LoadedDocument.canonical()`
+    # this chunk was cut from — what evaluation overlaps evidence spans against
+    # (`evaluation.md` §3.1). Optional so points stored before offsets existed still
+    # validate back into a `Chunk`; every chunker sets both.
+    #
+    # The range covers the chunk's *source*, which is not always its exact text: a
+    # chunk re-joins pieces with "\n\n" where the document had other whitespace,
+    # and a table piece repeats a caption and header row that live elsewhere in the
+    # document. Carried-over overlap IS inside the range — it is contiguous source.
+    char_start: int | None = None
+    char_end: int | None = None
 
     @property
     def point_id(self) -> uuid.UUID:

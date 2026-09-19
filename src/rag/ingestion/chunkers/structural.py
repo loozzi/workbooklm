@@ -33,7 +33,8 @@ the defect structural chunking exists to fix:
 - **Nothing is dropped for being short.** A one-line section ("Deadline: 5 March")
   is exactly what a factoid question targets; it is merged, never discarded.
 
-What is NOT here yet: `char_start`/`char_end` (§6).
+Every chunk carries `char_start`/`char_end` into `LoadedDocument.canonical()` (§6),
+recorded as each piece is cut — see `recursive.Span` for why never by `find`.
 """
 
 from dataclasses import dataclass, field
@@ -42,7 +43,16 @@ from typing import Literal
 import tiktoken
 
 from rag.ingestion.chunkers.base import ChunkerProtocol, rooted_section_path
-from rag.ingestion.chunkers.recursive import JOIN, _encoding, _split, _tail
+from rag.ingestion.chunkers.recursive import (
+    JOIN,
+    Span,
+    _assemble,
+    _encoding,
+    _join,
+    _split,
+    _strip,
+    _tail,
+)
 from rag.ingestion.chunkers.table import split_table
 from rag.schemas import BlockType, Chunk, ChunkConfig, ChunkerError, ContentBlock, LoadedDocument
 
@@ -119,7 +129,16 @@ class StructuralChunker(ChunkerProtocol):
                 f"chunk_size ({config.chunk_size})"
             )
 
-        pieces: list[tuple[str, list[str], int | None]] = []
+        # Where each block starts in the canonical text, keyed by identity: blocks
+        # are pydantic models compared by value, and two identical running headers
+        # on different pages must not share an offset.
+        canonical = document.canonical()
+        starts = {
+            id(block): start
+            for block, start in zip(document.blocks, canonical.block_starts, strict=True)
+        }
+
+        pieces: list[tuple[str, int, int, list[str], int | None]] = []
         group: list[Section] = []
         group_tokens = 0
 
@@ -135,12 +154,21 @@ class StructuralChunker(ChunkerProtocol):
                 # order is kept. A table section is excluded from merging even when
                 # it is small, because a merge would put its table in one chunk with
                 # a sibling's prose — the one thing a table chunk must not be.
-                if group and not _is_caption_of(group, section):
-                    pieces.append(_emit_group(group))
+                absorbed: int | None = None
+                if group and _is_caption_of(group, section):
+                    # The dropped headings' text lives on in the caption, so their
+                    # source is attributed to the section's first chunk: every
+                    # character of the document stays inside some chunk's range.
+                    absorbed = _group_span(group, starts)[1]
+                elif group:
+                    pieces.append(_emit_group(group, starts))
                 group, group_tokens = [], 0
+                windows = _section_windows(section, config, encoding, starts)
+                if absorbed is not None and windows:
+                    text, _start, end, page = windows[0]
+                    windows[0] = (text, absorbed, end, page)
                 pieces.extend(
-                    (window, section.path, page)
-                    for window, page in _section_windows(section, config, encoding)
+                    (text, start, end, section.path, page) for text, start, end, page in windows
                 )
                 continue
 
@@ -150,11 +178,11 @@ class StructuralChunker(ChunkerProtocol):
                 continue
 
             if group:
-                pieces.append(_emit_group(group))
+                pieces.append(_emit_group(group, starts))
             group, group_tokens = [section], tokens
 
         if group:
-            pieces.append(_emit_group(group))
+            pieces.append(_emit_group(group, starts))
 
         if document.blocks and not pieces:
             raise ChunkerError(
@@ -174,8 +202,10 @@ class StructuralChunker(ChunkerProtocol):
                 section_path=rooted_section_path(path, self._source_type, document.title),
                 page_number=page,
                 url=document.url,
+                char_start=start,
+                char_end=end,
             )
-            for index, (text, path, page) in enumerate(pieces)
+            for index, (text, start, end, path, page) in enumerate(pieces)
         ]
 
 
@@ -213,10 +243,20 @@ def _can_merge(
     return section.parent in (last.parent, last.path)
 
 
-def _emit_group(group: list[Section]) -> tuple[str, list[str], int | None]:
+# A chunk before it gets its index: text, canonical start and end, page.
+Window = tuple[str, int, int, int | None]
+
+
+def _emit_group(
+    group: list[Section], starts: dict[int, int]
+) -> tuple[str, int, int, list[str], int | None]:
     """One chunk from a run of merged sections, attributed to their common parent."""
-    text = JOIN.join(_section_text(section) for section in group)
-    return text, _common_prefix([section.path for section in group]), _first_page(group)
+    text, start, end = _group_span(group, starts)
+    return text, start, end, _common_prefix([section.path for section in group]), _first_page(group)
+
+
+def _group_span(group: list[Section], starts: dict[int, int]) -> tuple[str, int, int]:
+    return _assemble(_block_spans([b for section in group for b in section.blocks], starts))
 
 
 def _common_prefix(paths: list[list[str]]) -> list[str]:
@@ -242,11 +282,19 @@ def _first_page(group: list[Section]) -> int | None:
 
 
 def _section_text(section: Section) -> str:
-    return _blocks_text(section.blocks)
+    return _join(_block_spans(section.blocks, None))
 
 
-def _blocks_text(blocks: list[ContentBlock]) -> str:
-    return JOIN.join(text for text in (block.text.strip() for block in blocks) if text)
+def _block_spans(blocks: list[ContentBlock], starts: dict[int, int] | None) -> list[Span]:
+    """Each non-blank block, stripped, positioned in the canonical text.
+
+    `starts=None` positions nothing (offsets 0) — for callers that only want text.
+    """
+    return [
+        span
+        for block in blocks
+        for span in _strip(block.text, starts[id(block)] if starts is not None else 0)
+    ]
 
 
 def _is_caption_of(group: list[Section], section: Section) -> bool:
@@ -280,27 +328,32 @@ def _section_windows(
     section: Section,
     config: ChunkConfig,
     encoding: tiktoken.Encoding,
-) -> list[tuple[str, int | None]]:
+    starts: dict[int, int],
+) -> list[Window]:
     """The section as runs of prose separated by its tables, each run chunked alone.
 
     A heading followed directly by a table is not emitted as a prose run: its text
     is already the last element of the caption every table piece opens with, and on
-    its own it would be a one-word chunk that matches everything weakly.
+    its own it would be a one-word chunk that matches everything weakly. Its source
+    range is folded into the table's first piece instead.
     """
-    windows: list[tuple[str, int | None]] = []
+    windows: list[Window] = []
     prose: list[ContentBlock] = []
 
     for block in section.blocks:
         if block.block_type is not BlockType.TABLE:
             prose.append(block)
             continue
+        lead: int | None = None
         if len(prose) == 1 and prose[0].block_type is BlockType.HEADING:
+            heading = _block_spans(prose, starts)
+            lead = heading[0][1] if heading else None
             prose = []
-        windows.extend(_prose_windows(prose, config, encoding))
-        windows.extend(_table_windows(block, section.path, config, encoding))
+        windows.extend(_prose_windows(prose, config, encoding, starts))
+        windows.extend(_table_windows(block, section.path, config, encoding, starts, lead))
         prose = []
 
-    windows.extend(_prose_windows(prose, config, encoding))
+    windows.extend(_prose_windows(prose, config, encoding, starts))
     return windows
 
 
@@ -308,14 +361,16 @@ def _prose_windows(
     blocks: list[ContentBlock],
     config: ChunkConfig,
     encoding: tiktoken.Encoding,
-) -> list[tuple[str, int | None]]:
+    starts: dict[int, int],
+) -> list[Window]:
     """One chunk if the run fits, otherwise overlapping windows inside the run."""
-    text = _blocks_text(blocks)
-    if not text:
+    spans = _block_spans(blocks, starts)
+    if not spans:
         return []
+    text, start, end = _assemble(spans)
     if len(encoding.encode(text)) <= config.chunk_size:
-        return [(text, blocks[0].page_number)]
-    return _split_blocks(blocks, config, encoding)
+        return [(text, start, end, blocks[0].page_number)]
+    return _split_blocks(blocks, config, encoding, starts)
 
 
 def _table_windows(
@@ -323,7 +378,9 @@ def _table_windows(
     path: list[str],
     config: ChunkConfig,
     encoding: tiktoken.Encoding,
-) -> list[tuple[str, int | None]]:
+    starts: dict[int, int],
+    lead: int | None = None,
+) -> list[Window]:
     """The table, whole or cut by row, each piece prefixed with its caption.
 
     The caption is repeated on every piece, not just the first, for the same reason
@@ -331,31 +388,45 @@ def _table_windows(
     no hint of what the table is about. No overlap between pieces — the repeated
     header and caption are the context a following piece needs, and an overlapping
     row would be a duplicate fact in two chunks.
+
+    Each piece's range is its own rows (`TablePiece`); `lead`, the start of a
+    heading absorbed into the caption, extends the first piece back over it.
     """
     caption = " > ".join(path)
     reserved = len(encoding.encode(caption)) + len(encoding.encode(JOIN)) if caption else 0
-    pieces = split_table(block.text, config.chunk_size - reserved, encoding)
-    return [
-        (f"{caption}{JOIN}{piece}" if caption else piece, block.page_number) for piece in pieces
+    base = starts[id(block)]
+    windows: list[Window] = [
+        (
+            f"{caption}{JOIN}{piece.text}" if caption else piece.text,
+            base + piece.start,
+            base + piece.end,
+            block.page_number,
+        )
+        for piece in split_table(block.text, config.chunk_size - reserved, encoding)
     ]
+    if lead is not None and windows:
+        text, _start, end, page = windows[0]
+        windows[0] = (text, lead, end, page)
+    return windows
 
 
 def _split_blocks(
     blocks: list[ContentBlock],
     config: ChunkConfig,
     encoding: tiktoken.Encoding,
-) -> list[tuple[str, int | None]]:
+    starts: dict[int, int],
+) -> list[Window]:
     """Greedy windows over a run of prose blocks, overlapping only with each other.
 
     Paragraph boundaries come for free: each block is its own piece, and `_split`
     only cuts a block that alone exceeds the budget. The carry is reset per call, so
     the overlap can never reach into the next section, nor across a table.
     """
-    windows: list[tuple[str, int | None]] = []
-    buffer: list[str] = []
+    windows: list[Window] = []
+    buffer: list[Span] = []
     page: int | None = None
     used = 0
-    carry = ""
+    carry: list[Span] = []
     join_cost = len(encoding.encode(JOIN))
     # Parts are cut to leave room for the carried tail: a part cut at the full
     # `chunk_size` could never share a window with the overlap, so every window after
@@ -363,22 +434,22 @@ def _split_blocks(
     limit = config.chunk_size - config.chunk_overlap - join_cost
 
     for block in blocks:
-        for part in _split(block.text, limit, encoding):
-            tokens = len(encoding.encode(part))
+        for span in _split(block.text, limit, encoding, starts[id(block)]):
+            tokens = len(encoding.encode(span[0]))
             cost = tokens + (join_cost if buffer or carry else 0)
             if buffer and used + cost > config.chunk_size:
-                emitted = JOIN.join([carry, *buffer] if carry else buffer)
-                windows.append((emitted, page))
-                carry = _tail(emitted, config.chunk_overlap, encoding)
-                buffer, page, used = [], None, len(encoding.encode(carry))
+                parts = [*carry, *buffer]
+                windows.append((*_assemble(parts), page))
+                carry = _tail(parts, config.chunk_overlap, encoding)
+                buffer, page, used = [], None, len(encoding.encode(_join(carry)))
                 cost = tokens + (join_cost if carry else 0)
 
             if not buffer:
                 page = block.page_number
-            buffer.append(part)
+            buffer.append(span)
             used += cost
 
     if buffer:
-        windows.append((JOIN.join([carry, *buffer] if carry else buffer), page))
+        windows.append((*_assemble([*carry, *buffer]), page))
 
     return windows

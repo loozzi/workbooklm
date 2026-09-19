@@ -44,6 +44,14 @@ SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
 # 512-token window, and always in the safe direction only by one token per boundary.
 JOIN = "\n\n"
 
+# A piece of the document with its place in `LoadedDocument.canonical()`: `text`,
+# `start`, `end`, where `canonical.text[start:end] == text` holds exactly. Offsets are
+# recorded while splitting and carried with the text from then on — never recovered
+# afterwards with `canonical.find(chunk.text)`, which fails silently twice over: a
+# re-joined chunk is no longer a substring, and repeated text (a running page header,
+# a repeated table header) matches the first occurrence instead of the right one.
+Span = tuple[str, int, int]
+
 
 @lru_cache(maxsize=8)
 def _encoding(name: str) -> tiktoken.Encoding:
@@ -124,8 +132,10 @@ class RecursiveChunker(ChunkerProtocol):
                 # Only meaningful for web, and None everywhere else because that is
                 # what LoadedDocument.url holds for a pdf or a text file.
                 url=document.url,
+                char_start=start,
+                char_end=end,
             )
-            for index, (text, block) in enumerate(kept)
+            for index, (text, start, end, block) in enumerate(kept)
         ]
 
     # ------------------------------------------------------------------
@@ -137,7 +147,7 @@ class RecursiveChunker(ChunkerProtocol):
         document: LoadedDocument,
         config: ChunkConfig,
         encoding: tiktoken.Encoding,
-    ) -> list[tuple[str, int, ContentBlock]]:
+    ) -> list[tuple[Span, int, ContentBlock]]:
         """Every block, split down to parts that fit, each still knowing its block.
 
         The block travels with its text rather than being looked up again later: it
@@ -145,54 +155,59 @@ class RecursiveChunker(ChunkerProtocol):
         block a window started in from character offsets is exactly the kind of
         bookkeeping that goes wrong silently.
         """
-        pieces: list[tuple[str, int, ContentBlock]] = []
-        for block in document.blocks:
-            for part in _split(block.text, config.chunk_size, encoding):
-                pieces.append((part, len(encoding.encode(part)), block))
+        canonical = document.canonical()
+        pieces: list[tuple[Span, int, ContentBlock]] = []
+        for block, start in zip(document.blocks, canonical.block_starts, strict=True):
+            for span in _split(block.text, config.chunk_size, encoding, start):
+                pieces.append((span, len(encoding.encode(span[0])), block))
         return pieces
 
     def _windows(
         self,
-        pieces: list[tuple[str, int, ContentBlock]],
+        pieces: list[tuple[Span, int, ContentBlock]],
         config: ChunkConfig,
         encoding: tiktoken.Encoding,
-    ) -> list[tuple[str, ContentBlock]]:
-        """Greedily fill windows, seeding each with the previous one's tail."""
-        windows: list[tuple[str, ContentBlock]] = []
-        buffer: list[str] = []
+    ) -> list[tuple[str, int, int, ContentBlock]]:
+        """Greedily fill windows, seeding each with the previous one's tail.
+
+        The carry is a list of spans, not a string: a tail that reaches back across
+        a JOIN is two pieces of source with a gap between them, and only keeping
+        them as spans lets the next window's `char_start` point at the right place.
+        """
+        windows: list[tuple[str, int, int, ContentBlock]] = []
+        buffer: list[Span] = []
         anchor: ContentBlock | None = None
         used = 0
-        carry = ""
+        carry: list[Span] = []
 
-        for text, tokens, block in pieces:
+        for span, tokens, block in pieces:
             if buffer and used + tokens > config.chunk_size:
-                emitted = f"{carry}{JOIN}{JOIN.join(buffer)}" if carry else JOIN.join(buffer)
                 # anchor is set whenever buffer is non-empty; the assert is for the
                 # type checker's benefit, not a runtime concern.
                 assert anchor is not None
-                windows.append((emitted, anchor))
+                parts = [*carry, *buffer]
+                windows.append((*_assemble(parts), anchor))
 
-                carry = _tail(emitted, config.chunk_overlap, encoding)
-                buffer, anchor, used = [], None, len(encoding.encode(carry))
+                carry = _tail(parts, config.chunk_overlap, encoding)
+                buffer, anchor, used = [], None, len(encoding.encode(_join(carry)))
 
             if anchor is None:
                 anchor = block
-            buffer.append(text)
+            buffer.append(span)
             used += tokens
 
         if buffer:
-            emitted = f"{carry}{JOIN}{JOIN.join(buffer)}" if carry else JOIN.join(buffer)
             assert anchor is not None
-            windows.append((emitted, anchor))
+            windows.append((*_assemble([*carry, *buffer]), anchor))
 
         return windows
 
     def _drop_runts(
         self,
-        windows: list[tuple[str, ContentBlock]],
+        windows: list[tuple[str, int, int, ContentBlock]],
         config: ChunkConfig,
         encoding: tiktoken.Encoding,
-    ) -> list[tuple[str, ContentBlock]]:
+    ) -> list[tuple[str, int, int, ContentBlock]]:
         """Discard windows below `min_chunk_size` — unless that discards everything.
 
         Greedy packing fills every window to the brim except the last, so "a window
@@ -220,7 +235,7 @@ class RecursiveChunker(ChunkerProtocol):
 # ---------------------------------------------------------------------------
 
 
-def _split(text: str, limit: int, encoding: tiktoken.Encoding) -> list[str]:
+def _split(text: str, limit: int, encoding: tiktoken.Encoding, offset: int = 0) -> list[Span]:
     """`text` as parts of at most `limit` tokens, cutting at the widest boundary.
 
     Recursion is the whole point: a paragraph that is still too long is offered to
@@ -228,38 +243,106 @@ def _split(text: str, limit: int, encoding: tiktoken.Encoding) -> list[str]:
     line, a base64 blob, a language this regex has no periods to find — falls through
     to a raw token slice. Each level only runs on what the level above could not
     make fit.
+
+    `offset` is where `text` starts in the canonical text; every returned span is
+    positioned in that same coordinate system, and its text is an exact slice of it.
     """
-    text = text.strip()
-    if not text:
+    spans = _strip(text, offset)
+    if not spans:
         return []
-    if len(encoding.encode(text)) <= limit:
-        return [text]
+    (stripped, start, _end) = spans[0]
+    if len(encoding.encode(stripped)) <= limit:
+        return spans
 
     for separator in (PARAGRAPH_RE, SENTENCE_RE):
-        parts = [part for part in (p.strip() for p in separator.split(text)) if part]
-        if len(parts) > 1:
-            return [piece for part in parts for piece in _split(part, limit, encoding)]
+        segments = _segments(stripped, separator)
+        if sum(1 for segment, _ in segments if segment.strip()) > 1:
+            return [
+                piece
+                for segment, at in segments
+                for piece in _split(segment, limit, encoding, start + at)
+            ]
 
-    return _hard_split(text, limit, encoding)
+    return _hard_split(stripped, limit, encoding, start)
 
 
-def _hard_split(text: str, limit: int, encoding: tiktoken.Encoding) -> list[str]:
-    """Cut mid-sentence, by token count. The last resort, never the first choice."""
+def _segments(text: str, separator: re.Pattern[str]) -> list[tuple[str, int]]:
+    """`separator.split(text)`, but each part keeps where it started."""
+    segments: list[tuple[str, int]] = []
+    cursor = 0
+    for match in separator.finditer(text):
+        segments.append((text[cursor : match.start()], cursor))
+        cursor = match.end()
+    segments.append((text[cursor:], cursor))
+    return segments
+
+
+def _hard_split(text: str, limit: int, encoding: tiktoken.Encoding, offset: int = 0) -> list[Span]:
+    """Cut mid-sentence, by token count. The last resort, never the first choice.
+
+    Cut in the *text* at the character where each token slice begins
+    (`decode_with_offsets`), not by decoding the slices: a slice that starts inside
+    a multi-byte character decodes to a replacement glyph that is in no source and
+    shifts every offset after it. Slicing the string keeps each part an exact piece
+    of the document — at worst one character moves to the neighbouring part.
+    """
     tokens = encoding.encode(text)
-    slices = (tokens[start : start + limit] for start in range(0, len(tokens), limit))
-    # decode() replaces a token slice that lands mid-character rather than raising,
-    # which is the right trade here: one mangled glyph at a cut point, not a failed
-    # ingest of an otherwise readable document.
-    return [part for part in (encoding.decode(s).strip() for s in slices) if part]
+    _, starts = encoding.decode_with_offsets(tokens)
+    bounds = [starts[index] for index in range(0, len(tokens), limit)] + [len(text)]
+    return [
+        span
+        for cut, next_cut in zip(bounds, bounds[1:], strict=False)
+        for span in _strip(text[cut:next_cut], offset + cut)
+    ]
 
 
-def _tail(text: str, overlap: int, encoding: tiktoken.Encoding) -> str:
-    """The last `overlap` tokens of a window, which open the next one.
+def _strip(text: str, offset: int) -> list[Span]:
+    """`text.strip()` as a span, or nothing if only whitespace is left."""
+    stripped = text.strip()
+    if not stripped:
+        return []
+    start = offset + len(text) - len(text.lstrip())
+    return [(stripped, start, start + len(stripped))]
 
-    Taken from the emitted text rather than from the pieces that built it, so the
-    overlap is exactly what the previous chunk ends with — including its own carried
-    tail when the window held a single long piece.
+
+def _join(parts: list[Span]) -> str:
+    return JOIN.join(text for text, _, _ in parts)
+
+
+def _assemble(parts: list[Span]) -> tuple[str, int, int]:
+    """A window's text and the canonical range it covers.
+
+    The range runs from the first part's start to the last part's end: parts are in
+    document order and adjacent, so what lies between them (a separator, whitespace
+    the splitter dropped) is source the chunk spans, not a gap in it.
+    """
+    return _join(parts), parts[0][1], parts[-1][2]
+
+
+def _tail(parts: list[Span], overlap: int, encoding: tiktoken.Encoding) -> list[Span]:
+    """The last `overlap` tokens of a window, as the spans that open the next one.
+
+    Measured on the window as emitted, so the overlap is exactly what the previous
+    chunk ends with — including its own carried tail when the window held a single
+    long piece — and then mapped back onto `parts`, so a tail that crosses a JOIN
+    comes back as two spans with their own offsets instead of one string with none.
     """
     if overlap <= 0:
-        return ""
-    return encoding.decode(encoding.encode(text)[-overlap:]).strip()
+        return []
+    text = _join(parts)
+    tokens = encoding.encode(text)
+    if len(tokens) <= overlap:
+        position = 0
+    else:
+        _, starts = encoding.decode_with_offsets(tokens)
+        position = starts[-overlap]
+
+    tail: list[Span] = []
+    cursor = 0
+    for part_text, start, _end in parts:
+        end = cursor + len(part_text)
+        if end > position:
+            cut = max(0, position - cursor)
+            tail.extend(_strip(part_text[cut:], start + cut))
+        cursor = end + len(JOIN)
+    return tail

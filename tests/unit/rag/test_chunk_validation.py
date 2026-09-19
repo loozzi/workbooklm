@@ -95,3 +95,17 @@ def test_rooting_uses_the_title_only_for_an_empty_pdf_or_web_path():
     assert rooted_section_path([], "web", "Page") == ["Page"]
     assert rooted_section_path(["A", "B"], "pdf", "Report") == ["A", "B"]
     assert rooted_section_path([], "text", "notes.txt") == []
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [(0, None), (None, 5), (5, 5), (7, 3), (-1, 4)],
+)
+def test_a_half_set_or_empty_char_range_is_rejected(start, end):
+    with pytest.raises(ChunkerError, match="char"):
+        validate_chunk(make_chunk(char_start=start, char_end=end))
+
+
+def test_a_chunk_without_offsets_still_validates():
+    # Points stored before offsets existed validate back into a Chunk with None.
+    validate_chunk(make_chunk(char_start=None, char_end=None))
