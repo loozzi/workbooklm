@@ -132,7 +132,12 @@ async def test_a_web_chunk_missing_its_url_is_filled_in_from_the_document_before
     path = write(tmp_path, "source.html", PAGE)
     meta = web_metadata(source_id, "https://example.com/final")
     chunk = Chunk(
-        source_id=source_id, source_type="web", chunk_index=0, text="a", section_path=[], url=None
+        source_id=source_id,
+        source_type="web",
+        chunk_index=0,
+        text="a",
+        section_path=["Intro"],
+        url=None,
     )
 
     (result,) = await service().ingest(

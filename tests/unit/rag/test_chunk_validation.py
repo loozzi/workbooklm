@@ -12,7 +12,7 @@ import uuid
 
 import pytest
 
-from rag.ingestion.chunkers.base import validate_chunk
+from rag.ingestion.chunkers.base import rooted_section_path, validate_chunk
 from rag.schemas import Chunk, ChunkerError
 
 
@@ -46,7 +46,7 @@ def test_a_pdf_chunk_without_a_page_number_is_rejected():
 
 
 def test_a_pdf_chunk_with_a_page_number_passes():
-    validate_chunk(make_chunk(source_type="pdf", page_number=3))
+    validate_chunk(make_chunk(source_type="pdf", page_number=3, section_path=["Intro"]))
 
 
 def test_a_web_chunk_without_a_url_is_rejected():
@@ -57,7 +57,9 @@ def test_a_web_chunk_without_a_url_is_rejected():
 
 
 def test_a_web_chunk_with_a_url_passes():
-    validate_chunk(make_chunk(source_type="web", url="https://example.com/page"))
+    validate_chunk(
+        make_chunk(source_type="web", url="https://example.com/page", section_path=["Intro"])
+    )
 
 
 def test_a_negative_chunk_index_is_rejected():
@@ -72,3 +74,24 @@ def test_blank_text_is_rejected():
 
     with pytest.raises(ChunkerError, match="text"):
         validate_chunk(chunk)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"source_type": "pdf", "page_number": 1},
+        {"source_type": "web", "url": "https://example.com/page"},
+    ],
+)
+def test_a_pdf_or_web_chunk_with_an_empty_section_path_is_rejected(overrides):
+    # pdf/web chunks no heading governs are rooted at the document title, so an
+    # empty path means the chunker skipped rooted_section_path.
+    with pytest.raises(ChunkerError, match="section_path"):
+        validate_chunk(make_chunk(section_path=[], **overrides))
+
+
+def test_rooting_uses_the_title_only_for_an_empty_pdf_or_web_path():
+    assert rooted_section_path([], "pdf", "Report") == ["Report"]
+    assert rooted_section_path([], "web", "Page") == ["Page"]
+    assert rooted_section_path(["A", "B"], "pdf", "Report") == ["A", "B"]
+    assert rooted_section_path([], "text", "notes.txt") == []

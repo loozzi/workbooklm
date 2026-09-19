@@ -33,8 +33,7 @@ the defect structural chunking exists to fix:
 - **Nothing is dropped for being short.** A one-line section ("Deadline: 5 March")
   is exactly what a factoid question targets; it is merged, never discarded.
 
-What is NOT here yet: a `[document.title]` root for text before the first heading
-(§4), and `char_start`/`char_end` (§6).
+What is NOT here yet: `char_start`/`char_end` (§6).
 """
 
 from dataclasses import dataclass, field
@@ -42,7 +41,7 @@ from typing import Literal
 
 import tiktoken
 
-from rag.ingestion.chunkers.base import ChunkerProtocol
+from rag.ingestion.chunkers.base import ChunkerProtocol, rooted_section_path
 from rag.ingestion.chunkers.recursive import JOIN, _encoding, _split, _tail
 from rag.ingestion.chunkers.table import split_table
 from rag.schemas import BlockType, Chunk, ChunkConfig, ChunkerError, ContentBlock, LoadedDocument
@@ -169,7 +168,10 @@ class StructuralChunker(ChunkerProtocol):
                 source_type=self._source_type,
                 chunk_index=index,
                 text=text,
-                section_path=path,
+                # Rooted at emission, not in `group_sections`: a merge of two root
+                # siblings has an empty common parent too, and rooting after the
+                # merge covers that case and the preamble with one rule.
+                section_path=rooted_section_path(path, self._source_type, document.title),
                 page_number=page,
                 url=document.url,
             )

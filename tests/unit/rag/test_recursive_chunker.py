@@ -98,6 +98,16 @@ def test_a_chunk_carries_the_provenance_of_the_block_it_starts_in():
     assert chunk.point_id == chunk.point_id
 
 
+def test_the_baseline_roots_an_unheaded_pdf_or_web_chunk_at_the_title_but_not_text():
+    """So eval can force the baseline onto pdf/web and still pass validate_chunk."""
+    doc = LoadedDocument(
+        source_id=uuid.uuid4(), blocks=[paragraph("Cover page.", page_number=1)], title="Report"
+    )
+
+    assert RecursiveChunker("pdf").chunk(doc, ChunkConfig())[0].section_path == ["Report"]
+    assert RecursiveChunker("text").chunk(doc, ChunkConfig())[0].section_path == []
+
+
 def test_a_web_chunk_gets_the_url_the_document_was_read_from():
     doc = document(paragraph("Body text."), url="https://example.com/final")
 

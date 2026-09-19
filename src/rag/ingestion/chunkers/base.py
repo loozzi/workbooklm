@@ -60,5 +60,25 @@ def validate_chunk(chunk: Chunk) -> None:
     if chunk.source_type == "web" and chunk.url is None:
         raise ChunkerError(f"{label}: web chunk has no url")
 
-    # section_path is always present (Chunk requires it), and an empty list is a
-    # legitimate fact about a flat document — not something to reject here.
+    # "section_path populated for every chunk" holds literally for pdf and web: a
+    # chunk no heading governs (a cover page, a whole flat web page) is rooted at the
+    # document title by `rooted_section_path`, so an empty path here means a chunker
+    # forgot to do that. `text` is exempt — a .txt file has no headings and its title
+    # is only its filename, so `[]` stays the honest answer there.
+    if chunk.source_type in ("pdf", "web") and not chunk.section_path:
+        raise ChunkerError(f"{label}: {chunk.source_type} chunk has an empty section_path")
+
+
+def rooted_section_path(
+    path: list[str], source_type: str, title: str | None
+) -> list[str]:
+    """`path`, or `[title]` when no heading governs a pdf/web chunk.
+
+    Only the empty case is rooted: prefixing the title to every path would put the
+    document's name in front of each section heading for nothing, since `source_id`
+    already says which document a chunk came from. What the root buys is a citation
+    that can still say *where* for the text before the first heading.
+    """
+    if path or source_type == "text" or not title:
+        return list(path)
+    return [title]

@@ -47,8 +47,10 @@ def pipe_table(rows: int) -> str:
     return "\n".join(["| name | value |", "|---|---|", *(f"| r{i} | {i} |" for i in range(rows))])
 
 
-def document(*blocks: ContentBlock, url: str | None = None) -> LoadedDocument:
-    return LoadedDocument(source_id=uuid.uuid4(), blocks=list(blocks), url=url)
+def document(
+    *blocks: ContentBlock, url: str | None = None, title: str | None = None
+) -> LoadedDocument:
+    return LoadedDocument(source_id=uuid.uuid4(), blocks=list(blocks), url=url, title=title)
 
 
 def words(prefix: str, count: int) -> str:
@@ -260,6 +262,61 @@ def test_every_piece_of_an_oversized_table_repeats_caption_and_header():
 
 
 # ---------------------------------------------------------------------------
+# section_path root (source-aware-chunking.md §4)
+# ---------------------------------------------------------------------------
+
+
+def test_a_preamble_chunk_is_rooted_at_the_document_title_for_pdf_and_web():
+    config = ChunkConfig(chunk_size=200, chunk_overlap=0, min_chunk_size=5)
+    doc = document(
+        paragraph(words("cover", 30), [], page=1),
+        heading("Intro", ["Intro"], page=2),
+        paragraph(words("i", 30), ["Intro"], page=2),
+        title="Annual Report",
+        url="https://example.com/r",
+    )
+
+    for source_type in ("pdf", "web"):
+        chunks = StructuralChunker(source_type).chunk(doc, config)
+        assert [c.section_path for c in chunks] == [["Annual Report"], ["Intro"]]
+
+
+def test_a_flat_web_page_is_rooted_at_its_title_on_every_chunk():
+    config = ChunkConfig(chunk_size=64, chunk_overlap=8)
+    doc = document(
+        paragraph(sentences("s", 40), []), title="A Flat Page", url="https://example.com/"
+    )
+
+    chunks = StructuralChunker("web").chunk(doc, config)
+
+    assert len(chunks) > 1
+    assert all(c.section_path == ["A Flat Page"] for c in chunks)
+
+
+def test_merged_root_siblings_are_rooted_at_the_title_too():
+    config = ChunkConfig(chunk_size=200, chunk_overlap=0, min_chunk_size=50)
+    doc = document(
+        heading("A", ["A"], page=1),
+        paragraph("tiny", ["A"], page=1),
+        heading("B", ["B"], page=1),
+        paragraph("tiny too", ["B"], page=1),
+        title="Doc",
+    )
+
+    (chunk,) = StructuralChunker("pdf").chunk(doc, config)
+
+    assert chunk.section_path == ["Doc"]
+
+
+def test_a_text_source_keeps_its_empty_section_path():
+    doc = document(paragraph("A short note.", []), title="notes.txt")
+
+    (chunk,) = StructuralChunker("text").chunk(doc, ChunkConfig())
+
+    assert chunk.section_path == []
+
+
+# ---------------------------------------------------------------------------
 # Contract
 # ---------------------------------------------------------------------------
 
@@ -275,7 +332,7 @@ def test_nothing_is_lost_every_chunk_validates_and_indexes_are_contiguous():
         heading("B", ["B"], page=3),
         paragraph(words("b", 20), ["B"], page=3),
     ]
-    doc = document(*blocks)
+    doc = document(*blocks, title="Report")
 
     chunks = StructuralChunker("pdf").chunk(doc, config)
     joined = " ".join(c.text for c in chunks).split()

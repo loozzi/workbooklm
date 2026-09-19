@@ -28,7 +28,7 @@ from typing import Literal
 
 import tiktoken
 
-from rag.ingestion.chunkers.base import ChunkerProtocol
+from rag.ingestion.chunkers.base import ChunkerProtocol, rooted_section_path
 from rag.schemas import Chunk, ChunkConfig, ChunkerError, ContentBlock, LoadedDocument
 
 # The two boundaries worth trying before cutting by token count. Paragraph first
@@ -115,7 +115,11 @@ class RecursiveChunker(ChunkerProtocol):
                 # heading boundary, and attributing it to where it begins is the
                 # cheap answer; improving it is what StructuralChunker is for, and
                 # that only becomes worth doing once a number says it matters.
-                section_path=list(block.section_path),
+                # Rooted for pdf/web like StructuralChunker's, so the baseline passes
+                # the same validate_chunk when eval forces it onto those sources.
+                section_path=rooted_section_path(
+                    block.section_path, self._source_type, document.title
+                ),
                 page_number=block.page_number,
                 # Only meaningful for web, and None everywhere else because that is
                 # what LoadedDocument.url holds for a pdf or a text file.
