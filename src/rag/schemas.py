@@ -456,7 +456,9 @@ class RetrievalState(TypedDict):
     search_results: list[ScoredChunk]
     reranked_results: list[ScoredChunk]
     final_results: list[ScoredChunk]
-    metadata_filter: dict | None
+    # A source subset applied inside Qdrant (D29), not a free-form filter dict: a dict
+    # invites conditions that get applied to results afterwards, which breaks top-k.
+    source_ids: list[uuid.UUID] | None
     retrieval_config: RetrievalConfig
 
 
