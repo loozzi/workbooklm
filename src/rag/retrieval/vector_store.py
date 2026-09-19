@@ -214,9 +214,13 @@ class VectorStore:
         thin answer from a thin notebook. Filtering in the engine means `limit` counts
         only points that were allowed to match in the first place.
 
-        The filter goes on each `Prefetch` explicitly, not only on the outer query:
-        a prefetch that ran unfiltered would spend its `limit * LIMIT_FACTOR`
-        candidates on other sources, and RRF would fuse what little was left.
+        For RRF the filter goes on each `Prefetch` *and* on the outer query. What must
+        not happen is a prefetch that runs unfiltered: it would spend its
+        `limit * LIMIT_FACTOR` candidates on other sources, and RRF would fuse what
+        little was left. Qdrant 1.12 does propagate the outer filter into prefetches,
+        and either placement alone passes `tests/integration/test_notebook_scoping.py`
+        (only removing both fails it) — but that propagation is server behaviour this
+        code would otherwise depend on silently, so each prefetch states its own.
 
         Which legs run is decided by which vectors arrive, not by a flag — the caller
         already made that decision when it chose to encode a query or not, and a
@@ -308,8 +312,7 @@ class VectorStore:
                 ),
             ],
             query=models.FusionQuery(fusion=models.Fusion.RRF),
-            # Redundant with the prefetch filters — fusion only sees what they let
-            # through — and kept so the outer query reads as scoped on its own.
+            # Redundant with the prefetch filters, deliberately: see the docstring.
             query_filter=query_filter,
             limit=limit,
             with_payload=True,
