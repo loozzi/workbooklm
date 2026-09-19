@@ -29,7 +29,7 @@
       "url": "https://aclanthology.org/2024.eacl-demo.16.pdf",
       "license": "CC BY 4.0",
       "attribution": "Es, James, Espinosa-Anke, Schockaert. RAGAS: Automated Evaluation of Retrieval Augmented Generation. EACL 2024 System Demonstrations, pp. 150-158.",
-      "note": "Two-column layout (the multi-column requirement of evaluation.md 3.6). Reading order is correct today, but page numbers and the proceedings footer land between the halves of a sentence that spans a page break; a chunk boundary there splits the sentence around noise.",
+      "note": "Two-column layout (the multi-column requirement of evaluation.md 3.6). Reading order is mostly right but not fully: the tail of a sentence about JSON formatting ('erate outputs in structured JSON format...') is placed after the Table 4 caption, cut off from its first half, and page numbers and the proceedings footer land between the halves of sentences that span a page break. Its example tables (Tables 1-3) split one wrapped cell across two Markdown rows; Table 4's numbers survive intact.",
       "source_id": "af936b3b-69b5-5e38-a757-4e0300cedbc9",
       "sha256": "e2038b8cff7574bf5302e1ceb6bfbac6d2471c352073b27f21460910936febce",
       "bytes": 377888
