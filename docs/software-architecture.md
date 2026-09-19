@@ -281,6 +281,7 @@ Rules that should fail a build, not a review comment:
 5. `rag/` functions accept and return types from `rag/schemas.py` — no ORM objects cross the boundary in either direction.
 6. No comparison of `user.role` and no comparison of a `user_id` outside `src/api/auth.py` — greppable, and the thing that keeps constraint 7 checkable.
 7. Every route except `/health` and `/live` declares one of the three auth dependencies. A route with none is a hole, not a public endpoint, and a test enumerates the app's routes to prove it.
+8. Every Qdrant search filters on `notebook_id` inside the engine, on every leg including each RRF prefetch, and a source subset is a filter on the same query (D29). Retrieved results are never filtered in Python — post-filtering shrinks top-k without any signal. `tests/integration/test_notebook_scoping.py` fails if the notebook condition is dropped.
 
 Constraint 7 exists because the failure is silent: an unauthenticated route does not raise, log, or fail a test — it simply works for everyone. Enumerating routes is the only way that shows up before a user finds it.
 
@@ -298,7 +299,7 @@ Constraint 5 is the one most likely to erode: passing a `Source` ORM object into
 | Protocol signatures and service internals | `architecture.md` §5 |
 | Endpoints, payloads, SSE event formats | `architecture.md` §6 |
 | Compose file and `Settings` fields | `architecture.md` §7 |
-| Decision rationale (D1–D20) | `architecture.md` §11 |
+| Decision rationale (D1–D29) | `architecture.md` §11 |
 | Auth, roles, and the ownership boundary | `architecture.md` §5.6 |
 | Class diagrams | `design.md` §7 |
 | Runtime sequences and state machines | `design.md` §4–5 |

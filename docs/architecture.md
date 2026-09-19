@@ -1,10 +1,12 @@
 # WorkbookLM — Architecture Detail Document
 
-> **Version:** 1.5
+> **Version:** 1.6
 > **Author:** Nguyen Quang Thao
 > **Date:** September 2026
 > **Parent Document:** WorkbookLM Project Proposal v1.1
 > **Status:** Living Document
+
+> **Changelog v1.6** — Every Qdrant search is now scoped by a filter inside the engine as well as by its collection: points carry `notebook_id` in the payload, `notebook_id` and `source_id` get UUID payload indexes, and each leg — including each RRF prefetch — filters on `notebook_id` plus an optional `source_ids` subset (§4.2, §5.2, D29). `RetrievalPipeline.aretrieve` and `RetrievalResult` gain `source_ids`. The post-rerank "Metadata Filter" stage is removed from the pipeline diagram: filtering results after retrieval breaks top-k silently. Points ingested before v1.6 carry no `notebook_id` and must be re-ingested.
 
 > **Changelog v1.5** — Added query condensing: `RetrievalPipeline.aretrieve` takes chat history as `list[ChatTurn]`, and a new `QueryCondenserProtocol` stage turns a follow-up into a standalone question before rewrite, search and rerank, reading history trimmed to `condense_history_max_tokens` (§5.2, §9.2, D28). New `condense_query` ledger operation (§4.1, §8.3) and `condense_ms` stage timing. `notebook_id` is now stamped on every `LLMUsage` by the client that made the call (§8.3).
 
@@ -413,6 +415,7 @@ sparse_vectors_config={
 
 ```json
 {
+  "notebook_id": "uuid",
   "source_id": "uuid",
   "source_type": "pdf | web | text",
   "chunk_index": 0,
@@ -428,6 +431,12 @@ sparse_vectors_config={
 ```
 
 **Point ID:** Deterministic UUID generated from `source_id + chunk_index` using UUID5 namespace. This ensures idempotent upserts — re-ingesting the same source replaces chunks in place.
+
+`notebook_id` is stamped by `VectorStore.upsert_chunks`, not carried on `Chunk`: a chunker has no notebook to put there, and the store is handed one on every write. It is deliberately **not** part of the point ID (D4).
+
+**Payload indexes:** `notebook_id` and `source_id`, both `PayloadSchemaType.UUID` (Qdrant ≥ 1.11). `ensure_collection` creates them on every call rather than only on creation, so a collection made before they existed gains them on its next ingest; re-creating an existing index is a no-op on the server.
+
+**Scoping (D29):** every search carries `must: [notebook_id == <id>]`, plus `source_id ∈ source_ids` when a subset is requested, on every leg — the dense query, the sparse query, and each RRF prefetch as well as the fused query. The collection already isolates the notebook (D7); the filter is the second layer, so a wrongly resolved collection returns nothing rather than another notebook's chunks. Results are never filtered afterwards in Python: asking Qdrant for 10 and dropping 7 would return 3, and nothing downstream could tell a thin answer from a thin notebook. `source_ids=[]` selects nothing and returns no chunks without querying.
 
 ### 4.3 Object Storage Layout
 
@@ -682,6 +691,7 @@ The retrieval pipeline is implemented as a LangGraph StateGraph with conditional
                 ┌────────────────┐
                 │  User Query    │
                 │  + notebook_id │
+                │  + source_ids? │
                 │  + chat history│
                 └───────┬────────┘
                         │
@@ -707,6 +717,10 @@ The retrieval pipeline is implemented as a LangGraph StateGraph with conditional
                 │  ├─ Dense search│
                 │  ├─ Sparse/BM25│
                 │  └─ RRF fusion │
+                │  Filter (in    │
+                │  Qdrant, every │
+                │  leg): notebook│
+                │  + source_ids? │
                 └───────┬────────┘
                         │ candidate chunks[] (deduplicated)
                 ┌───────▼────────┐
@@ -717,15 +731,11 @@ The retrieval pipeline is implemented as a LangGraph StateGraph with conditional
                 │  Top-k filter  │
                 └───────┬────────┘
                         │ ranked chunks[] (top-k)
-                ┌───────▼────────┐
-                │  Metadata      │
-                │  Filter        │
-                │  (optional)    │
-                └───────┬────────┘
-                        │
                         ▼
                   RetrievalResult
 ```
+
+There is no filter stage after search. Scoping — the notebook always, a source subset when `source_ids` is given — is a condition on the Qdrant query itself (§4.2, D29), so `dense_top_k` / `sparse_top_k` count only chunks that were allowed to match. An earlier version of this diagram placed a "Metadata Filter" after reranking; that is post-filtering, and it shrinks the result below top-k without any signal that it did.
 
 **No human gate exists in this pipeline.** Q&A is synchronous and token-streamed (D8), so a node that suspended the run to ask a question would terminate the stream mid-sentence. Retrieval uncertainty surfaces as flagged citations (§5.3) and, once the response completes, as a `low_confidence_answer` observation in the review queue (`hitl.md` §6.4). Gates appear only in the ingestion and graph-build pipelines.
 
@@ -738,8 +748,8 @@ class RetrievalState(TypedDict):
     rewritten_queries: list[str]
     search_results: list[ScoredChunk]     # After hybrid search + RRF
     reranked_results: list[ScoredChunk]   # After cross-encoder
-    final_results: list[ScoredChunk]      # After metadata filter + top-k cut
-    metadata_filters: dict | None         # Optional: source_type, source_id, etc.
+    final_results: list[ScoredChunk]      # After the top-k cut
+    source_ids: list[str] | None          # Source subset, applied inside Qdrant (D29); None = all
     config: RetrievalConfig
 ```
 
@@ -1180,7 +1190,7 @@ Expiry is a separate code from invalidity on purpose. They are both 401, but one
 | Store | Scoping that already existed | Established by |
 |---|---|---|
 | PostgreSQL | `sources`, `ingestion_jobs`, `chat_sessions`, `llm_calls` all carry `notebook_id` | §4.1 |
-| Qdrant | One collection per notebook, `notebook_{id}` | D7 |
+| Qdrant | One collection per notebook, `notebook_{id}`, and a `notebook_id` filter on every search | D7, D29 |
 | Object storage | Key prefix `{notebook_id}/{source_id}/…` | §4.3 |
 | Neo4j *(Phase 8)* | Every node carries `notebook_id`; every query is scoped by it | D13 |
 
@@ -2168,6 +2178,7 @@ Key architectural decisions and their rationale, for interview reference.
 | D26 | Building `ingestion_jobs` now, reversing the original deferral | Keep extending `sources.status`/`sources.error_message`; increment `retry_count` in place on one row per source | The deferral (§4.1) assumed every fact the table would hold already existed in ARQ's `job_try` or on the `sources` row. That stopped holding once the error taxonomy needed per-attempt history: `job_try` only describes the attempt in flight, and `sources.error_message` is overwritten by each retry, so "what the first error was as opposed to the last" was unrecoverable the moment a second attempt ran. One row per *attempt* (not per source) makes `COUNT(*) WHERE source_id=?` the attempt count and `ORDER BY queued_at ASC LIMIT 1` the first error, for free. The duplication the original reasoning warned about is accepted because it is now history, not live state — Redis still owns the attempt in flight. |
 | D27 | The LLM wrapper lives in `services/llm/` and `rag/` imports it directly — a named exception to the dependency rule | Keep `LLMClient` in `rag/llm/` (the original §8.3); keep it in `services/llm/` but have `rag/` depend on a protocol it declares | One client shared by every caller, the engine included, means one place for pricing, retries and logging, and no parallel interface to keep in step with a single implementation. Keeping it in `rag/` would make summary routes and admin tooling import the engine just to reach a chat model. The exception costs a discipline on `services/llm/`: it must stay a leaf (no FastAPI, SQLAlchemy, `api/`/`workers/`/`models/`/other `services/` imports, no `get_settings()`), because whatever it imports, `rag/` and `eval/` import too — and an import-linter contract should say so, not a review comment. |
 | D28 | Condensing a follow-up is its own pipeline stage (`QueryCondenserProtocol`) that runs before rewrite, reading history trimmed to a `cl100k_base` token budget | Fold history into the HyDE / multi-query prompts; make condensing a mode of the rewriter; condense in the route before calling `rag/`; count tokens with each model's own tokenizer | History inside the rewrite prompts saves one call but leaves two paths broken: `rewrite_strategy = "none"` would still search the literal follow-up, and the reranker would still score it — a HyDE rewrite is a passage, not a question a cross-encoder can use. Making it a rewriter mode would turn `"none"` into "call the LLM when there is history", force the rewriter to return a standalone question beside its rewrites, and blend two stages into one `rewrite_ms` and one ledger operation — the attribution eval exists to make (`evaluation.md` §8.1). Condensing in the route would put eval and the CLIs on a different code path from production. One tokenizer for every provider because the budget guards cost and context, not billing (money comes from `usage_metadata`), and asking a non-OpenAI model to count falls back to a `transformers` GPT-2 tokenizer that is not installed. |
+| D29 | Keep per-notebook collections (D7) **and** filter every search on a `notebook_id` payload field, inside Qdrant | Collections alone (D7 as written); one shared collection with the filter as the only boundary; scoping or source selection by filtering results in Python | A collection name is derived from a caller's argument, so D7 isolates only as long as that derivation is right; the filter turns a wrong collection into an empty result instead of a leak, at the cost of a payload field and an index (the "no filter overhead" line in D7 no longer holds, and is accepted). A shared collection would reverse D7's deletion story for no gain at this scale. Filtering in Python is rejected outright: it breaks top-k silently — ask for 10, keep 3 — and a source subset is exactly the case where most candidates belong to other sources. The filter sits on every RRF prefetch as well as the fused query; Qdrant 1.12 propagates the outer filter to prefetches, but relying on that silently is avoidable. `tests/integration/test_notebook_scoping.py` proves each property against a real Qdrant, including a foreign-stamped point planted inside the collection. Cost: points written before the stamp are unreachable until re-ingested. |
 
 ---
 
