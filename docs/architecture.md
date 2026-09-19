@@ -1,10 +1,12 @@
 # WorkbookLM — Architecture Detail Document
 
-> **Version:** 1.6
+> **Version:** 1.7
 > **Author:** Nguyen Quang Thao
 > **Date:** September 2026
 > **Parent Document:** WorkbookLM Project Proposal v1.1
 > **Status:** Living Document
+
+> **Changelog v1.7** — Tables are chunked inside `StructuralChunker` rather than by a composed `TableChunker` (§5.1, D30): a TABLE block is always its own chunk, captioned by its `section_path`, and an oversized one is cut by row with the header repeated on every piece (`chunkers/table.py::split_table`). `StructuralChunker` now serves both pdf and web.
 
 > **Changelog v1.6** — Every Qdrant search is now scoped by a filter inside the engine as well as by its collection: points carry `notebook_id` in the payload, `notebook_id` and `source_id` get UUID payload indexes, and each leg — including each RRF prefetch — filters on `notebook_id` plus an optional `source_ids` subset (§4.2, §5.2, D29). `RetrievalPipeline.aretrieve` and `RetrievalResult` gain `source_ids`. The post-rerank "Metadata Filter" stage is removed from the pipeline diagram: filtering results after retrieval breaks top-k silently. Points ingested before v1.6 carry no `notebook_id` and must be re-ingested.
 
@@ -106,9 +108,9 @@ workbooklm/
 │   │   │   └── chunkers/
 │   │   │       ├── __init__.py
 │   │   │       ├── base.py         # ChunkerProtocol
-│   │   │       ├── structural.py   # Heading-aware (PDF)
+│   │   │       ├── structural.py   # Heading-aware, tables atomic (PDF + web)
 │   │   │       ├── recursive.py    # Recursive character/token splitter
-│   │   │       ├── table.py        # Table-as-chunk
+│   │   │       ├── table.py        # split_table: row-wise, header repeated (helper, D30)
 │   │   │       └── semantic.py     # Embedding-similarity boundary detection
 │   │   │
 │   │   ├── retrieval/
@@ -627,15 +629,14 @@ class ChunkerProtocol(Protocol):
 
 ```python
 def _select_chunker(self, source_type: str, document: LoadedDocument) -> ChunkerProtocol:
-    if source_type == "pdf" and document.has_tables:
-        return CompositeChunker([StructuralChunker(), TableChunker()])
-    elif source_type == "pdf":
-        return StructuralChunker()
-    elif source_type == "web":
-        return RecursiveChunker()  # Content already cleaned by WebLoader
-    else:
-        return RecursiveChunker()
+    if source_type in ("pdf", "web"):
+        return StructuralChunker(source_type)  # tables handled inside (D30)
+    return RecursiveChunker(source_type)
 ```
+
+PDF and web share one chunker because both loaders produce blocks through the same `markdown.to_blocks`: the chunker sees the same typed HEADING / PARAGRAPH / TABLE input from either, and only `page_number` vs `url` differs. `text` stays on `RecursiveChunker` — a plain-text file has no headings to follow.
+
+**Tables are atomic inside `StructuralChunker` (D30).** A TABLE block never shares a chunk with prose. One that fits the budget is its own chunk; one that does not is cut between rows by `table.split_table`, with the header row and the `|---|` separator repeated on every piece and no overlap between pieces. Every table chunk opens with its `section_path` rendered as `A > B` — the nearest thing to a caption the loader provides (proposal §7.3); no paragraph is guessed to be the caption. A single row longer than the budget is kept whole and over budget rather than cut into something that is no longer a row.
 
 #### ChunkConfig
 
@@ -2179,6 +2180,7 @@ Key architectural decisions and their rationale, for interview reference.
 | D27 | The LLM wrapper lives in `services/llm/` and `rag/` imports it directly — a named exception to the dependency rule | Keep `LLMClient` in `rag/llm/` (the original §8.3); keep it in `services/llm/` but have `rag/` depend on a protocol it declares | One client shared by every caller, the engine included, means one place for pricing, retries and logging, and no parallel interface to keep in step with a single implementation. Keeping it in `rag/` would make summary routes and admin tooling import the engine just to reach a chat model. The exception costs a discipline on `services/llm/`: it must stay a leaf (no FastAPI, SQLAlchemy, `api/`/`workers/`/`models/`/other `services/` imports, no `get_settings()`), because whatever it imports, `rag/` and `eval/` import too — and an import-linter contract should say so, not a review comment. |
 | D28 | Condensing a follow-up is its own pipeline stage (`QueryCondenserProtocol`) that runs before rewrite, reading history trimmed to a `cl100k_base` token budget | Fold history into the HyDE / multi-query prompts; make condensing a mode of the rewriter; condense in the route before calling `rag/`; count tokens with each model's own tokenizer | History inside the rewrite prompts saves one call but leaves two paths broken: `rewrite_strategy = "none"` would still search the literal follow-up, and the reranker would still score it — a HyDE rewrite is a passage, not a question a cross-encoder can use. Making it a rewriter mode would turn `"none"` into "call the LLM when there is history", force the rewriter to return a standalone question beside its rewrites, and blend two stages into one `rewrite_ms` and one ledger operation — the attribution eval exists to make (`evaluation.md` §8.1). Condensing in the route would put eval and the CLIs on a different code path from production. One tokenizer for every provider because the budget guards cost and context, not billing (money comes from `usage_metadata`), and asking a non-OpenAI model to count falls back to a `transformers` GPT-2 tokenizer that is not installed. |
 | D29 | Keep per-notebook collections (D7) **and** filter every search on a `notebook_id` payload field, inside Qdrant | Collections alone (D7 as written); one shared collection with the filter as the only boundary; scoping or source selection by filtering results in Python | A collection name is derived from a caller's argument, so D7 isolates only as long as that derivation is right; the filter turns a wrong collection into an empty result instead of a leak, at the cost of a payload field and an index (the "no filter overhead" line in D7 no longer holds, and is accepted). A shared collection would reverse D7's deletion story for no gain at this scale. Filtering in Python is rejected outright: it breaks top-k silently — ask for 10, keep 3 — and a source subset is exactly the case where most candidates belong to other sources. The filter sits on every RRF prefetch as well as the fused query; Qdrant 1.12 propagates the outer filter to prefetches, but relying on that silently is avoidable. `tests/integration/test_notebook_scoping.py` proves each property against a real Qdrant, including a foreign-stamped point planted inside the collection. Cost: points written before the stamp are unreachable until re-ingested. |
+| D30 | Tables are handled inside `StructuralChunker`, with `table.py` reduced to a row-splitting helper | `CompositeChunker([StructuralChunker(), TableChunker()])` as §5.1 originally sketched; a TABLE-aware branch in `RecursiveChunker` | The loader already types every block, so the one chunker that walks the document knows a table when it reaches one. A composite of two chunkers over the same document leaves questions with no good answer — which of them owns `chunk_index` (and therefore the point IDs, D4), how their outputs interleave in document order, and whether a table is chunked twice. Caption = `section_path`, repeated with the header on every piece of a split table; guessing a caption paragraph was rejected because a wrong heuristic glues unrelated prose onto every table. |
 
 ---
 

@@ -15,19 +15,26 @@ The algorithm, per section in document order:
     tiny                  → merge with the neighbouring sibling (same parent)
                             until the budget is full
 
-Three things this deliberately does differently from the baseline, because each is
+Tables are atomic (§2): a TABLE block never shares a chunk with prose. One that fits
+is its own chunk; an oversized one is cut by row in `table.split_table`, repeating
+the header. Every table chunk opens with its `section_path` as a caption, since that
+is the only caption the loader gives us — guessing which paragraph is the caption
+would glue unrelated prose onto every table.
+
+Four things this deliberately does differently from the baseline, because each is
 the defect structural chunking exists to fix:
 
 - **No overlap across a heading boundary.** Overlap is applied only between the
   windows of one oversized section; a new section always starts clean.
 - **`section_path` is the section's, not the first block's.** A chunk never leaves
   its section (or, when merged, its siblings' common parent), so the path is exact.
+- **A table is never cut in half.** The baseline slices a table wherever its window
+  ends; here a table is cut only between rows, and every piece keeps its header.
 - **Nothing is dropped for being short.** A one-line section ("Deadline: 5 March")
   is exactly what a factoid question targets; it is merged, never discarded.
 
-What is NOT here yet: row-aware table splitting (§2 — a TABLE block is packed like a
-paragraph today), a `[document.title]` root for text before the first heading (§4),
-and `char_start`/`char_end` (§6).
+What is NOT here yet: a `[document.title]` root for text before the first heading
+(§4), and `char_start`/`char_end` (§6).
 """
 
 from dataclasses import dataclass, field
@@ -37,6 +44,7 @@ import tiktoken
 
 from rag.ingestion.chunkers.base import ChunkerProtocol
 from rag.ingestion.chunkers.recursive import JOIN, _encoding, _split, _tail
+from rag.ingestion.chunkers.table import split_table
 from rag.schemas import BlockType, Chunk, ChunkConfig, ChunkerError, ContentBlock, LoadedDocument
 
 
@@ -122,15 +130,18 @@ class StructuralChunker(ChunkerProtocol):
                 continue
             tokens = len(encoding.encode(text))
 
-            if tokens > config.chunk_size:
-                # Oversized: never merged with anything, split on its own, and the
-                # pending group is flushed first so document order is kept.
-                if group:
+            if tokens > config.chunk_size or _has_table(section):
+                # Oversized, or holding a table: never merged with anything, chunked
+                # on its own, and the pending group is flushed first so document
+                # order is kept. A table section is excluded from merging even when
+                # it is small, because a merge would put its table in one chunk with
+                # a sibling's prose — the one thing a table chunk must not be.
+                if group and not _is_caption_of(group, section):
                     pieces.append(_emit_group(group))
-                    group, group_tokens = [], 0
+                group, group_tokens = [], 0
                 pieces.extend(
                     (window, section.path, page)
-                    for window, page in _split_section(section, config, encoding)
+                    for window, page in _section_windows(section, config, encoding)
                 )
                 continue
 
@@ -229,24 +240,114 @@ def _first_page(group: list[Section]) -> int | None:
 
 
 def _section_text(section: Section) -> str:
-    return JOIN.join(text for text in (block.text.strip() for block in section.blocks) if text)
+    return _blocks_text(section.blocks)
+
+
+def _blocks_text(blocks: list[ContentBlock]) -> str:
+    return JOIN.join(text for text in (block.text.strip() for block in blocks) if text)
+
+
+def _is_caption_of(group: list[Section], section: Section) -> bool:
+    """Whether the pending group is nothing but headings above a table section.
+
+    `# Appendix` then `## Rates` then a table: `Appendix` has no body, and a table
+    section cannot be merged into, so without this it would be emitted as a
+    one-word chunk. Its text is not lost by dropping it — it is the first element of
+    the `Appendix > Rates` caption every piece of that table opens with. Only for a
+    table section: a prose chunk carries its path in the payload, not in its text,
+    so there the heading would really disappear.
+    """
+    return _has_table(section) and all(
+        len(member.blocks) == 1
+        and member.blocks[0].block_type is BlockType.HEADING
+        and section.path[: len(member.path)] == member.path
+        for member in group
+    )
+
+
+def _has_table(section: Section) -> bool:
+    return any(block.block_type is BlockType.TABLE for block in section.blocks)
 
 
 # ---------------------------------------------------------------------------
-# Splitting one oversized section
+# Chunking one section on its own: oversized, or holding a table
 # ---------------------------------------------------------------------------
 
 
-def _split_section(
+def _section_windows(
     section: Section,
     config: ChunkConfig,
     encoding: tiktoken.Encoding,
 ) -> list[tuple[str, int | None]]:
-    """Greedy windows over one section's blocks, overlapping only with each other.
+    """The section as runs of prose separated by its tables, each run chunked alone.
+
+    A heading followed directly by a table is not emitted as a prose run: its text
+    is already the last element of the caption every table piece opens with, and on
+    its own it would be a one-word chunk that matches everything weakly.
+    """
+    windows: list[tuple[str, int | None]] = []
+    prose: list[ContentBlock] = []
+
+    for block in section.blocks:
+        if block.block_type is not BlockType.TABLE:
+            prose.append(block)
+            continue
+        if len(prose) == 1 and prose[0].block_type is BlockType.HEADING:
+            prose = []
+        windows.extend(_prose_windows(prose, config, encoding))
+        windows.extend(_table_windows(block, section.path, config, encoding))
+        prose = []
+
+    windows.extend(_prose_windows(prose, config, encoding))
+    return windows
+
+
+def _prose_windows(
+    blocks: list[ContentBlock],
+    config: ChunkConfig,
+    encoding: tiktoken.Encoding,
+) -> list[tuple[str, int | None]]:
+    """One chunk if the run fits, otherwise overlapping windows inside the run."""
+    text = _blocks_text(blocks)
+    if not text:
+        return []
+    if len(encoding.encode(text)) <= config.chunk_size:
+        return [(text, blocks[0].page_number)]
+    return _split_blocks(blocks, config, encoding)
+
+
+def _table_windows(
+    block: ContentBlock,
+    path: list[str],
+    config: ChunkConfig,
+    encoding: tiktoken.Encoding,
+) -> list[tuple[str, int | None]]:
+    """The table, whole or cut by row, each piece prefixed with its caption.
+
+    The caption is repeated on every piece, not just the first, for the same reason
+    the header row is: piece two of a split table otherwise carries column names but
+    no hint of what the table is about. No overlap between pieces — the repeated
+    header and caption are the context a following piece needs, and an overlapping
+    row would be a duplicate fact in two chunks.
+    """
+    caption = " > ".join(path)
+    reserved = len(encoding.encode(caption)) + len(encoding.encode(JOIN)) if caption else 0
+    pieces = split_table(block.text, config.chunk_size - reserved, encoding)
+    return [
+        (f"{caption}{JOIN}{piece}" if caption else piece, block.page_number) for piece in pieces
+    ]
+
+
+def _split_blocks(
+    blocks: list[ContentBlock],
+    config: ChunkConfig,
+    encoding: tiktoken.Encoding,
+) -> list[tuple[str, int | None]]:
+    """Greedy windows over a run of prose blocks, overlapping only with each other.
 
     Paragraph boundaries come for free: each block is its own piece, and `_split`
     only cuts a block that alone exceeds the budget. The carry is reset per call, so
-    the overlap can never reach into the next section.
+    the overlap can never reach into the next section, nor across a table.
     """
     windows: list[tuple[str, int | None]] = []
     buffer: list[str] = []
@@ -259,7 +360,7 @@ def _split_section(
     # the first would silently overflow the budget by `chunk_overlap` tokens.
     limit = config.chunk_size - config.chunk_overlap - join_cost
 
-    for block in section.blocks:
+    for block in blocks:
         for part in _split(block.text, limit, encoding):
             tokens = len(encoding.encode(part))
             cost = tokens + (join_cost if buffer or carry else 0)

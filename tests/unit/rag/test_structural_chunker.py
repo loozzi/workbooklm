@@ -39,6 +39,14 @@ def paragraph(text: str, path: list[str], page: int | None = None) -> ContentBlo
     )
 
 
+def table(text: str, path: list[str], page: int | None = None) -> ContentBlock:
+    return ContentBlock(text=text, block_type=BlockType.TABLE, section_path=path, page_number=page)
+
+
+def pipe_table(rows: int) -> str:
+    return "\n".join(["| name | value |", "|---|---|", *(f"| r{i} | {i} |" for i in range(rows))])
+
+
 def document(*blocks: ContentBlock, url: str | None = None) -> LoadedDocument:
     return LoadedDocument(source_id=uuid.uuid4(), blocks=list(blocks), url=url)
 
@@ -183,6 +191,72 @@ def test_a_short_section_is_never_dropped():
     chunks = StructuralChunker("text").chunk(doc, config)
 
     assert any("5 March" in c.text for c in chunks)
+
+
+# ---------------------------------------------------------------------------
+# Tables
+# ---------------------------------------------------------------------------
+
+
+def test_a_table_that_fits_is_its_own_chunk_captioned_by_its_section():
+    config = ChunkConfig(chunk_size=300, chunk_overlap=0, min_chunk_size=20)
+    doc = document(
+        heading("Results", ["Results"], page=4),
+        paragraph("Revenue grew in every quarter.", ["Results"], page=4),
+        table(pipe_table(3), ["Results"], page=5),
+        paragraph("Costs were flat.", ["Results"], page=5),
+    )
+
+    chunks = StructuralChunker("pdf").chunk(doc, config)
+    tables = [c for c in chunks if "|---|" in c.text]
+
+    assert len(tables) == 1
+    assert tables[0].text == f"Results\n\n{pipe_table(3)}"
+    assert tables[0].page_number == 5
+    # Never glued to prose on either side.
+    assert "Revenue" not in tables[0].text and "Costs" not in tables[0].text
+    assert any("Costs were flat." in c.text for c in chunks)
+
+
+def test_a_small_table_section_is_not_merged_into_a_tiny_sibling():
+    config = ChunkConfig(chunk_size=300, chunk_overlap=0, min_chunk_size=50)
+    doc = document(
+        heading("Note", ["Note"]),
+        paragraph("tiny", ["Note"]),
+        heading("Data", ["Data"]),
+        table(pipe_table(2), ["Data"]),
+    )
+
+    chunks = StructuralChunker("text").chunk(doc, config)
+
+    assert [c.text for c in chunks if "|---|" in c.text] == [f"Data\n\n{pipe_table(2)}"]
+
+
+def test_a_heading_directly_above_a_table_is_its_caption_not_a_chunk_of_its_own():
+    doc = document(heading("Prices", ["Prices"]), table(pipe_table(2), ["Prices"]))
+
+    chunks = StructuralChunker("text").chunk(doc, ChunkConfig())
+
+    assert [c.text for c in chunks] == [f"Prices\n\n{pipe_table(2)}"]
+
+
+def test_every_piece_of_an_oversized_table_repeats_caption_and_header():
+    config = ChunkConfig(chunk_size=64, chunk_overlap=8, min_chunk_size=10)
+    doc = document(
+        heading("Appendix", ["Appendix"]),
+        heading("Rates", ["Appendix", "Rates"]),
+        table(pipe_table(80), ["Appendix", "Rates"]),
+    )
+
+    chunks = StructuralChunker("text").chunk(doc, config)
+
+    assert len(chunks) > 1
+    for chunk in chunks:
+        assert chunk.text.startswith("Appendix > Rates\n\n| name | value |\n|---|---|")
+        assert chunk.section_path == ["Appendix", "Rates"]
+        assert tokens(chunk.text) <= 64
+    rows = [line for c in chunks for line in c.text.splitlines()[4:]]
+    assert rows == pipe_table(80).splitlines()[2:]
 
 
 # ---------------------------------------------------------------------------
