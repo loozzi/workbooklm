@@ -11,8 +11,17 @@ from pathlib import Path
 
 import pytest
 
+from rag.ingestion.chunkers.recursive import RecursiveChunker
+from rag.ingestion.chunkers.structural import StructuralChunker
 from rag.ingestion.service import IngestionService
-from rag.schemas import Chunk, ChunkConfig, ChunkerError, SourceMetadata, SparseVector
+from rag.schemas import (
+    Chunk,
+    ChunkConfig,
+    ChunkerError,
+    LoadedDocument,
+    SourceMetadata,
+    SparseVector,
+)
 
 PAGE = b"""<html><head><title>The Page</title></head><body><article>
 <h1>Intro</h1>
@@ -47,12 +56,20 @@ class StubVectorStore:
     def __init__(self) -> None:
         self.ensured: list[tuple] = []
         self.upserted: list[tuple] = []
+        self.deleted: list[tuple] = []
+        # Every write in order, so a test can assert the trim follows the upsert.
+        self.calls: list[str] = []
 
     async def ensure_collection(self, notebook_id, dense_size: int) -> None:
         self.ensured.append((notebook_id, dense_size))
 
     async def upsert_chunks(self, notebook_id, chunks, vectors, sparse_vectors=None) -> None:
         self.upserted.append((notebook_id, chunks, vectors, sparse_vectors))
+        self.calls.append("upsert")
+
+    async def delete_source(self, notebook_id, source_id, *, from_index: int = 0) -> None:
+        self.deleted.append((notebook_id, source_id, from_index))
+        self.calls.append("delete")
 
 
 class StubSparseEncoder:
@@ -195,3 +212,43 @@ async def test_ingest_without_a_sparse_encoder_upserts_dense_only(tmp_path):
     )
 
     assert store.upserted[0][3] is None
+
+
+# ---------------------------------------------------------------------------
+# Chunker selection and re-ingest cleanup
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("source_type", "expected"),
+    [("pdf", StructuralChunker), ("web", StructuralChunker), ("text", RecursiveChunker)],
+)
+def test_the_selector_picks_structural_for_pdf_and_web_and_the_baseline_for_text(
+    source_type, expected
+):
+    chunker = service()._select_chunker(source_type, LoadedDocument(source_id=uuid.uuid4()))
+
+    assert isinstance(chunker, expected)
+    assert chunker._source_type == source_type
+
+
+async def test_ingest_trims_leftover_points_after_the_upsert_not_before(tmp_path):
+    """D4 point IDs mean a shorter re-ingest overwrites 0..M-1 and orphans the rest."""
+    source_id = uuid.uuid4()
+    notebook_id = uuid.uuid4()
+    store = StubVectorStore()
+    chunks = [
+        Chunk(source_id=source_id, source_type="text", chunk_index=i, text=t, section_path=[])
+        for i, t in enumerate(["a", "b", "c"])
+    ]
+
+    await service(vector_store=store).ingest(
+        write(tmp_path, "notes.txt", b"Body text."),
+        text_metadata(source_id),
+        ChunkConfig(),
+        chunker=StubChunker(chunks),
+        notebook_id=notebook_id,
+    )
+
+    assert store.calls == ["upsert", "delete"]
+    assert store.deleted == [(notebook_id, source_id, 3)]

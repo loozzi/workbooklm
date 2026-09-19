@@ -6,6 +6,7 @@ from pathlib import Path
 
 from rag.ingestion.chunkers.base import ChunkerProtocol, validate_chunk
 from rag.ingestion.chunkers.recursive import RecursiveChunker
+from rag.ingestion.chunkers.structural import StructuralChunker
 from rag.ingestion.loaders.base import LoaderProtocol
 from rag.ingestion.loaders.pdf_loader import PdfLoader
 from rag.ingestion.loaders.text_loader import TextLoader
@@ -53,13 +54,17 @@ class IngestionService:
     def _select_chunker(self, source_type: str, document: LoadedDocument) -> ChunkerProtocol:
         """Map a source_type to the chunker that splits it (architecture.md §5.1).
 
-        One branch, because one chunker exists. `document` is already a parameter
-        because the dispatch the architecture doc describes turns on it —
-        `pdf and document.has_tables` picks a table-aware composite — and taking it
-        now means the eventual widening is a new `case`, not a new signature every
-        caller has to follow.
+        pdf and web share `StructuralChunker`: both loaders go through
+        `markdown.to_blocks`, so the chunker sees the same typed blocks from either,
+        tables included (D30). `text` has no headings to follow and stays on the
+        baseline. `document` is unused today and kept in the signature so a dispatch
+        that does turn on content is a new `case`, not a change every caller follows.
         """
-        return RecursiveChunker(source_type)  # type: ignore[arg-type]  # Literal, checked by SourceMetadata
+        match source_type:
+            case "pdf" | "web":
+                return StructuralChunker(source_type)
+            case _:
+                return RecursiveChunker(source_type)  # type: ignore[arg-type]  # Literal, checked by SourceMetadata
 
     async def ingest(
         self,
@@ -126,6 +131,17 @@ class IngestionService:
             chunks=chunks,
             vectors=vectors,
             sparse_vectors=sparse_vectors,
+        )
+        # Trim what the upsert could not overwrite: a previous ingest of this source
+        # that produced more chunks (another chunker, another chunk_size) left points
+        # past the new last index. After the upsert rather than a full delete before
+        # it, so a re-ingest never has a window where the source has no points at
+        # all, and a failed upsert leaves the previous version whole instead of
+        # leaving nothing.
+        await self._vector_store.delete_source(
+            notebook_id,
+            source_metadata.source_id,
+            from_index=len(chunks),
         )
 
         return chunks

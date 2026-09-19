@@ -159,6 +159,44 @@ class VectorStore:
             points=points,
         )
 
+    async def delete_source(
+        self,
+        notebook_id: object,
+        source_id: uuid.UUID,
+        *,
+        from_index: int = 0,
+    ) -> None:
+        """Delete a source's points whose `chunk_index` is at least `from_index`.
+
+        `from_index=0` removes the whole source. `IngestionService.ingest` passes the
+        new chunk count after upserting, which removes exactly what the upsert could
+        not overwrite: point IDs are `uuid5(source_id:chunk_index)` (D4), so a
+        re-ingest producing M chunks where there were N > M overwrites 0..M-1 and
+        leaves M..N-1 behind — no error, just a search that returns two chunkers'
+        output side by side.
+
+        Filtered by `_scope_filter`, the same notebook + source condition every search
+        uses, so a delete cannot reach past the notebook any more than a read can.
+        A missing collection is a no-op: nothing to delete is not a failure.
+        """
+        collection_name = self.collection_name(notebook_id)
+        await self.connect()
+        if not await self.client.collection_exists(collection_name=collection_name):
+            return
+
+        scope = self._scope_filter(notebook_id, [source_id])
+        if from_index > 0:
+            scope.must.append(  # type: ignore[union-attr]  # _scope_filter builds a list
+                models.FieldCondition(key="chunk_index", range=models.Range(gte=from_index))
+            )
+        await self.client.delete(
+            collection_name=collection_name,
+            points_selector=models.FilterSelector(filter=scope),
+            # Waited on so a caller that counts or searches next sees the result, the
+            # same guarantee `upsert` gives by default.
+            wait=True,
+        )
+
     @staticmethod
     def _payload(notebook_id: object, chunk: Chunk) -> dict[str, object]:
         """The chunk as stored, stamped with the notebook it belongs to.
