@@ -451,7 +451,7 @@ bucket: workbooklm-uploads
 │   ├── {source_id}/
 │   │   └── source.html                # Web source (manual): the page, unmodified
 │   ├── {source_id}/
-│   │   └── source.md                  # Web source (jina / crawl4ai): Markdown, as returned
+│   │   └── source.md                  # Web source (jina / crawl4ai): Markdown, boilerplate already stripped
 │   └── ...
 ```
 
@@ -558,7 +558,7 @@ class LoaderProtocol(Protocol):
 | Method | How | Costs | Use it when |
 |---|---|---|---|
 | `manual` *(default)* | httpx GET → raw HTML → trafilatura | None. No third party, no browser, ~200ms | The page ships its content in the HTML. Most articles, docs and papers |
-| `crawl4ai` | Headless Chromium renders the page, returns cleaned Markdown | A browser per fetch: seconds, hundreds of MB of RAM, a much larger local attack surface | The HTML is an empty shell and the text arrives by JavaScript |
+| `crawl4ai` | Headless Chromium renders the page; boilerplate is pruned by a `PruningContentFilter` and `fit_markdown` is archived, falling back to `raw_markdown` when the filter leaves nothing (crawl4ai does **not** clean its default output — `str(result.markdown)` is the raw page, nav and all) | A browser per fetch: seconds, hundreds of MB of RAM, a much larger local attack surface | The HTML is an empty shell and the text arrives by JavaScript |
 | `jina` | GET `https://r.jina.ai/{url}` → Markdown | **The URL and the page content pass through a third party.** Network dependency, rate limits, possibly a key | Rendering is needed but running a browser is not wanted — and the content is not sensitive |
 
 ```python

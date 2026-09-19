@@ -10,6 +10,7 @@ train.
 
 import ipaddress
 import sys
+import types
 import uuid
 
 import httpx
@@ -215,6 +216,74 @@ async def test_crawl4ai_says_so_when_the_package_cannot_be_imported(monkeypatch)
         await loader(lambda request: httpx.Response(200)).fetch(
             "https://example.com/p", method=WebLoaderMethod.CRAWL4AI
         )
+
+
+def fake_crawl4ai(monkeypatch, markdown) -> dict:
+    """Install a stand-in `crawl4ai` module; returns what `arun` was called with.
+
+    Only the four names `_fetch_crawl4ai` imports. The config objects just record
+    their arguments, so a test can assert the filter was actually configured —
+    which is the whole fix, and the part a run against real Chromium would not
+    isolate.
+    """
+    seen: dict = {}
+
+    class Recorder:
+        def __init__(self, *args, **kwargs):
+            self.args, self.kwargs = args, kwargs
+
+    class Crawler:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def arun(self, url, config):
+            seen["url"], seen["config"] = url, config
+            return types.SimpleNamespace(success=True, url=url, markdown=markdown)
+
+    module = types.ModuleType("crawl4ai")
+    module.AsyncWebCrawler = Crawler
+    module.CrawlerRunConfig = Recorder
+    module.DefaultMarkdownGenerator = Recorder
+    module.PruningContentFilter = Recorder
+    monkeypatch.setitem(sys.modules, "crawl4ai", module)
+    return seen
+
+
+def markdown_result(raw: str, fit: str) -> types.SimpleNamespace:
+    return types.SimpleNamespace(raw_markdown=raw, fit_markdown=fit)
+
+
+async def test_crawl4ai_archives_the_pruned_markdown_not_the_raw_page(monkeypatch):
+    raw = "## Home\n\n## Blog\n\n# Article\n\nBody.\n\nCookie banner."
+    seen = fake_crawl4ai(monkeypatch, markdown_result(raw, "# Article\n\nBody."))
+
+    page = await loader(lambda request: httpx.Response(200)).fetch(
+        "https://example.com/p", method=WebLoaderMethod.CRAWL4AI
+    )
+
+    assert page.content == b"# Article\n\nBody."
+    generator = seen["config"].kwargs["markdown_generator"]
+    content_filter = generator.kwargs["content_filter"]
+    assert content_filter.kwargs["preserve_tags"] == web_loader.HEADING_TAGS
+    assert generator.kwargs["options"] == {"ignore_links": True}
+
+
+def test_raw_markdown_is_the_fallback_when_pruning_removed_everything():
+    assert web_loader._crawl4ai_markdown(markdown_result("# A\n\nBody.", "  ")) == "# A\n\nBody."
+
+
+def test_the_pages_h1_is_restored_when_pruning_dropped_it():
+    """Wikipedia's <h1> is pruned; without it the title becomes the first section."""
+    result = markdown_result("# Title\n\n## Contents\n\n## Part\n\nBody.", "## Part\n\nBody.")
+
+    assert web_loader._crawl4ai_markdown(result) == "# Title\n\n## Part\n\nBody."
+
+
+def test_a_plain_string_markdown_is_accepted_as_it_was_from_older_crawl4ai():
+    assert web_loader._crawl4ai_markdown("# A\n\nBody.") == "# A\n\nBody."
 
 
 # ---------------------------------------------------------------------------
