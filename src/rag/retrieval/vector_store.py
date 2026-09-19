@@ -1,5 +1,7 @@
 # /src/rag/retrieval/vector_store.py
 
+import uuid
+from collections.abc import Sequence
 from typing import Literal
 
 from qdrant_client import AsyncQdrantClient, models
@@ -201,8 +203,20 @@ class VectorStore:
         query_vector: list[float] | None = None,
         query_sparse_vector: SparseVector | None = None,
         limit: int = 10,
+        source_ids: Sequence[uuid.UUID] | None = None,
     ) -> list[ScoredChunk]:
         """Search a notebook's collection: dense, sparse, or both fused with RRF.
+
+        Scoped inside Qdrant, never in Python. Every leg — each prefetch as well as the
+        final query — carries a filter on `notebook_id` and, when given, `source_ids`.
+        Filtering the results afterwards would break top-k silently: ask for 10, keep
+        the 3 that belong to the selected sources, and nothing downstream can tell a
+        thin answer from a thin notebook. Filtering in the engine means `limit` counts
+        only points that were allowed to match in the first place.
+
+        The filter goes on each `Prefetch` explicitly, not only on the outer query:
+        a prefetch that ran unfiltered would spend its `limit * LIMIT_FACTOR`
+        candidates on other sources, and RRF would fuse what little was left.
 
         Which legs run is decided by which vectors arrive, not by a flag — the caller
         already made that decision when it chose to encode a query or not, and a
@@ -225,6 +239,11 @@ class VectorStore:
                 and not an oversight — `dense_enabled=True, sparse_enabled=False` is a
                 real ablation config.
             limit (int): The maximum number of results to return.
+            source_ids (Sequence[uuid.UUID] | None): Restrict the search to these
+                sources. `None` searches every source in the notebook. An empty
+                sequence selects no source, so it returns `[]` without a query —
+                treating it as "no restriction" would turn an empty selection in
+                the UI into the widest possible search.
 
         Returns:
             list[ScoredChunk]: The chunks that matched, ordered by score, each tagged
@@ -250,16 +269,24 @@ class VectorStore:
             # an empty result is the honest answer rather than an error.
             return []
 
+        if source_ids is not None and not source_ids:
+            return []
+
         collection_name = self.collection_name(notebook_id)
+        query_filter = self._scope_filter(notebook_id, source_ids)
 
         await self.connect()
 
         if sparse is None:
-            return await self._query(collection_name, query_vector, "dense", limit, "dense")
+            return await self._query(
+                collection_name, query_vector, "dense", limit, "dense", query_filter
+            )
 
         if query_vector is None:
             sparse_query = QdrantSparseVector(indices=sparse.indices, values=sparse.values)
-            return await self._query(collection_name, sparse_query, "sparse", limit, "sparse")
+            return await self._query(
+                collection_name, sparse_query, "sparse", limit, "sparse", query_filter
+            )
 
         response = await self.client.query_points(
             collection_name=collection_name,
@@ -267,6 +294,7 @@ class VectorStore:
                 models.Prefetch(
                     query=query_vector,
                     using="dense",
+                    filter=query_filter,
                     limit=limit * LIMIT_FACTOR,
                 ),
                 models.Prefetch(
@@ -275,10 +303,14 @@ class VectorStore:
                         values=sparse.values,
                     ),
                     using="sparse",
+                    filter=query_filter,
                     limit=limit * LIMIT_FACTOR,
                 ),
             ],
             query=models.FusionQuery(fusion=models.Fusion.RRF),
+            # Redundant with the prefetch filters — fusion only sees what they let
+            # through — and kept so the outer query reads as scoped on its own.
+            query_filter=query_filter,
             limit=limit,
             with_payload=True,
         )
@@ -292,16 +324,46 @@ class VectorStore:
         using: str,
         limit: int,
         source: Literal["dense", "sparse"],
+        query_filter: models.Filter,
     ) -> list[ScoredChunk]:
         """One single-leg query. `using` names the slot; omitting it queries the wrong one."""
         response = await self.client.query_points(
             collection_name=collection_name,
             query=query,
             using=using,
+            query_filter=query_filter,
             limit=limit,
             with_payload=True,
         )
         return self._to_scored_chunks(response, source)
+
+    @staticmethod
+    def _scope_filter(
+        notebook_id: object,
+        source_ids: Sequence[uuid.UUID] | None,
+    ) -> models.Filter:
+        """The filter every leg of `search` carries, built in exactly one place.
+
+        `notebook_id` is always a `must`, even though the collection is already the
+        notebook's (D7): the collection name is derived from a caller's argument, and
+        if that derivation ever resolves the wrong collection, this condition turns a
+        cross-notebook leak into an empty result. It matches the stamp `_payload`
+        writes, so the two must stay the same string form.
+        """
+        conditions: list[models.Condition] = [
+            models.FieldCondition(
+                key="notebook_id",
+                match=models.MatchValue(value=str(notebook_id)),
+            )
+        ]
+        if source_ids is not None:
+            conditions.append(
+                models.FieldCondition(
+                    key="source_id",
+                    match=models.MatchAny(any=[str(source_id) for source_id in source_ids]),
+                )
+            )
+        return models.Filter(must=conditions)
 
     @staticmethod
     def _to_scored_chunks(

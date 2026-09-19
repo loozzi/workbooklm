@@ -130,3 +130,94 @@ async def test_no_vector_at_all_is_a_caller_bug(store):
     """Returning [] here would read downstream as "the collection is empty"."""
     with pytest.raises(ValueError, match="dense vector"):
         await store.search(notebook_id=uuid.uuid4(), limit=5)
+
+
+# ---------------------------------------------------------------------------
+# Scoping: every leg is filtered inside Qdrant, never afterwards in Python
+# ---------------------------------------------------------------------------
+
+
+def conditions(query_filter) -> dict[str, object]:
+    """A filter's `must` conditions as {field: match}, so a test reads the scope directly."""
+    return {condition.key: condition.match for condition in query_filter.must}
+
+
+def all_filters(query: dict) -> list:
+    """Every filter one query_points call carries: the outer one plus each prefetch's."""
+    return [query["query_filter"]] + [
+        prefetch.filter for prefetch in query.get("prefetch", [])
+    ]
+
+
+LEGS = {
+    "dense": {"query_vector": [0.1, 0.2]},
+    "sparse": {"query_sparse_vector": SparseVector(indices=[7], values=[1.0])},
+    "rrf": {
+        "query_vector": [0.1, 0.2],
+        "query_sparse_vector": SparseVector(indices=[7], values=[1.0]),
+    },
+}
+
+
+@pytest.mark.parametrize("leg", LEGS)
+async def test_every_leg_is_filtered_to_the_notebook(store, leg):
+    notebook_id = uuid.uuid4()
+
+    await store.search(notebook_id=notebook_id, limit=5, **LEGS[leg])
+
+    (query,) = store.client.queries
+    filters = all_filters(query)
+    # dense/sparse carry one filter; RRF carries three (outer + two prefetches).
+    assert len(filters) == (3 if leg == "rrf" else 1)
+    for query_filter in filters:
+        assert conditions(query_filter)["notebook_id"].value == str(notebook_id)
+        assert "source_id" not in conditions(query_filter)
+
+
+@pytest.mark.parametrize("leg", LEGS)
+async def test_source_ids_reach_every_leg_as_an_engine_filter(store, leg):
+    """A prefetch left unfiltered would spend its candidates on other sources."""
+    source_ids = [uuid.uuid4(), uuid.uuid4()]
+
+    await store.search(notebook_id=uuid.uuid4(), limit=5, source_ids=source_ids, **LEGS[leg])
+
+    (query,) = store.client.queries
+    for query_filter in all_filters(query):
+        assert conditions(query_filter)["source_id"].any == [str(s) for s in source_ids]
+
+
+async def test_the_limit_reaches_qdrant_unchanged_when_filtering_by_source(store):
+    """Filtering in the engine means `limit` is not inflated to survive a Python filter."""
+    await store.search(
+        notebook_id=uuid.uuid4(), query_vector=[0.1, 0.2], limit=5, source_ids=[uuid.uuid4()]
+    )
+
+    (query,) = store.client.queries
+    assert query["limit"] == 5
+
+
+async def test_results_are_returned_as_qdrant_ranked_them_without_a_python_filter():
+    """Points Qdrant returns are passed through untouched — no second filter in Python.
+
+    The fake ignores the filter on purpose and returns a point from a source outside the
+    selection. If `search` post-filtered, this point would vanish; it must not, because
+    the only place scoping may happen is the query Qdrant receives.
+    """
+    vector_store = VectorStore(url="http://localhost:6333")
+    vector_store._client = FakeQdrantClient([FakePoint(payload(0), score=1.0)])
+
+    results = await vector_store.search(
+        notebook_id=uuid.uuid4(), query_vector=[0.1, 0.2], limit=5, source_ids=[uuid.uuid4()]
+    )
+
+    assert len(results) == 1
+
+
+async def test_an_empty_source_selection_returns_nothing_without_querying(store):
+    """Empty means "no source selected", not "no restriction" — the widest search."""
+    results = await store.search(
+        notebook_id=uuid.uuid4(), query_vector=[0.1, 0.2], limit=5, source_ids=[]
+    )
+
+    assert results == []
+    assert store.client.queries == []
