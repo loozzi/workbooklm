@@ -16,6 +16,8 @@ would make "same engine, different config" false.
 
 import asyncio
 import time
+import uuid
+from collections.abc import Sequence
 
 from rag.retrieval.embeddings import EmbeddingService
 from rag.retrieval.query_condenser import QueryCondenserProtocol
@@ -78,6 +80,7 @@ class RetrievalPipeline:
         query: str,
         config: RetrievalConfig | None = None,
         history: list[ChatTurn] | None = None,
+        source_ids: Sequence[uuid.UUID] | None = None,
     ) -> RetrievalResult:
         """Run one retrieval, returning the chunks and how they were produced.
 
@@ -93,6 +96,12 @@ class RetrievalPipeline:
             history (list[ChatTurn] | None): The conversation so far, oldest first,
                 excluding `query`. None or empty skips condensing — which is every
                 single-turn eval run, so their numbers do not move.
+            source_ids (Sequence[uuid.UUID] | None): Restrict retrieval to these
+                sources of the notebook. `None` searches all of them. Passed to
+                `VectorStore.search`, which filters inside Qdrant on every leg, so
+                `dense_top_k` / `sparse_top_k` still count only selected sources.
+                An empty sequence selects nothing and returns no chunks without
+                running any stage (see below).
 
         Returns:
             RetrievalResult: The ranked chunks plus the config, rewrites and timings
@@ -110,13 +119,25 @@ class RetrievalPipeline:
 
         timings = StageTimings()
 
+        if source_ids is not None and not source_ids:
+            return RetrievalResult(
+                chunks=[],
+                original_query=query,
+                standalone_query=query,
+                rewritten_query=[],
+                config=config,
+                timings=timings,
+                candidate_count=0,
+                source_ids=[],
+            )
+
         standalone_query = await self._condense(query, history, config, timings)
         queries = await self._rewrite(standalone_query, config, timings)
 
         # No condition around this one: search is the stage that always runs, which is
         # why it is timed here rather than inside the helper like the optional two.
         started = time.perf_counter()
-        candidates = await self._search(notebook_id, queries, config)
+        candidates = await self._search(notebook_id, queries, config, source_ids)
         timings.search_ms = _elapsed_ms(started)
 
         # Before reranking and the final cut, per `RetrievalResult.candidate_count`:
@@ -134,6 +155,7 @@ class RetrievalPipeline:
             config=config,
             timings=timings,
             candidate_count=candidate_count,
+            source_ids=list(source_ids) if source_ids is not None else None,
         )
 
     def _check_wiring(self, config: RetrievalConfig, history: list[ChatTurn] | None) -> None:
@@ -224,8 +246,14 @@ class RetrievalPipeline:
         notebook_id: object,
         queries: list[str],
         config: RetrievalConfig,
+        source_ids: Sequence[uuid.UUID] | None,
     ) -> list[ScoredChunk]:
-        """Encode every query, search them concurrently, merge what comes back."""
+        """Encode every query, search them concurrently, merge what comes back.
+
+        `source_ids` goes to the store as-is and nothing here filters the results: the
+        scope is applied inside Qdrant, and a second filter in Python would only hide
+        a store that stopped applying it.
+        """
         dense_vectors: list[list[float] | None] = [None] * len(queries)
         if config.dense_enabled:
             dense_vectors = list(
@@ -257,6 +285,7 @@ class RetrievalPipeline:
                     query_vector=dense_vector,
                     query_sparse_vector=sparse_vector,
                     limit=limit,
+                    source_ids=source_ids,
                 )
                 for dense_vector, sparse_vector in zip(
                     dense_vectors, sparse_vectors, strict=True

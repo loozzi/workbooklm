@@ -477,3 +477,4 @@ class RetrievalResult(BaseModel):
     config: RetrievalConfig
     timings: StageTimings
     candidate_count: int # The number of candidates retrieved before reranking and final filtering.
+    source_ids: list[uuid.UUID] | None = None

@@ -342,3 +342,69 @@ async def test_a_config_naming_a_stage_this_pipeline_cannot_run_fails_loudly(
 
     with pytest.raises(ValueError, match=message):
         await pipeline.aretrieve(uuid.uuid4(), "cache miss", config=config)
+
+
+# ---------------------------------------------------------------------------
+# Source scoping: handed to the store, never re-applied here
+# ---------------------------------------------------------------------------
+
+
+async def test_source_ids_reach_every_search_call():
+    """With rewrites, each concurrent search must carry the scope, not just the first."""
+    source_ids = [uuid.uuid4(), uuid.uuid4()]
+    pipeline, parts = build(rewriter=FakeRewriter(["a", "b", "c"]))
+    config = SPARSE_ONLY.model_copy(update={"rewrite_strategy": "multi-query"})
+
+    result = await pipeline.aretrieve(
+        uuid.uuid4(), "original", config=config, source_ids=source_ids
+    )
+
+    calls = parts["vector_store"].calls
+    assert len(calls) == 3
+    assert all(call["source_ids"] == source_ids for call in calls)
+    assert result.source_ids == source_ids
+
+
+async def test_no_source_ids_searches_the_whole_notebook():
+    pipeline, parts = build()
+
+    result = await pipeline.aretrieve(uuid.uuid4(), "cache miss", config=SPARSE_ONLY)
+
+    (call,) = parts["vector_store"].calls
+    assert call["source_ids"] is None
+    assert result.source_ids is None
+
+
+async def test_the_pipeline_does_not_filter_what_the_store_returns():
+    """Scoping lives in Qdrant. A second filter here would hide a store that dropped it.
+
+    The fake store ignores `source_ids` and returns a chunk from outside the selection;
+    the pipeline must pass it through rather than quietly repairing the result.
+    """
+    pipeline, _ = build()
+
+    result = await pipeline.aretrieve(
+        uuid.uuid4(), "cache miss", config=SPARSE_ONLY, source_ids=[uuid.uuid4()]
+    )
+
+    assert [item.chunk.chunk_index for item in result.chunks] == [0, 1]
+
+
+async def test_an_empty_source_selection_runs_no_stage_at_all():
+    """Nothing can match, so no LLM call is spent condensing or rewriting for it."""
+    condenser = FakeCondenser("standalone")
+    rewriter = FakeRewriter(["a", "b"])
+    pipeline, parts = build(condenser=condenser, rewriter=rewriter)
+    config = SPARSE_ONLY.model_copy(update={"rewrite_strategy": "multi-query"})
+
+    result = await pipeline.aretrieve(
+        uuid.uuid4(), "and that?", config=config, history=HISTORY, source_ids=[]
+    )
+
+    assert result.chunks == []
+    assert result.candidate_count == 0
+    assert result.source_ids == []
+    assert condenser.calls == []
+    assert rewriter.calls == []
+    assert parts["embedding_service"].batches == []
+    assert parts["vector_store"].calls == []

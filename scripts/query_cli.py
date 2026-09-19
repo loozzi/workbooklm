@@ -81,6 +81,10 @@ def preview(text: str) -> str:
 def render(result: RetrievalResult, collection: str) -> None:
     print(f"\ncollection : {collection}")
     print(f"query      : {result.original_query!r}")
+    scope = "all sources" if result.source_ids is None else ", ".join(
+        str(source_id)[:8] for source_id in result.source_ids
+    )
+    print(f"scope      : {scope}")
     print(
         f"timings    : search {result.timings.search_ms:.0f} ms"
         f"  |  rerank {result.timings.rerank_ms:.0f} ms"
@@ -96,6 +100,8 @@ def render(result: RetrievalResult, collection: str) -> None:
             "\n  If this is --mode sparse, the likely cause is points stored without a\n"
             "  sparse vector: ingested before WORKBOOKLM_SPARSE_EMBEDDING__ENABLED was\n"
             "  on. Sparse search skips them silently. Re-ingest to fill the slot.\n"
+            "\n  In any mode: points ingested before notebook_id was stamped on the\n"
+            "  payload never match the notebook filter every search carries. Re-ingest.\n"
         )
         return
 
@@ -171,6 +177,7 @@ async def run(args: argparse.Namespace) -> int:
             notebook_id=args.notebook_id,
             query=args.query,
             config=build_config(args.mode, args.top_k),
+            source_ids=args.source_ids,
         )
 
     render(result, collection)
@@ -196,6 +203,13 @@ def main() -> int:
         help="which retrieval leg(s) to run; sparse makes no embedding call",
     )
     parser.add_argument("--top-k", type=int, default=10, help="how many chunks to return")
+    parser.add_argument(
+        "--source-id",
+        dest="source_ids",
+        type=uuid.UUID,
+        action="append",
+        help="restrict the search to this source (repeatable); unset searches every source",
+    )
 
     return asyncio.run(run(parser.parse_args()))
 
