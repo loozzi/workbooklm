@@ -58,6 +58,7 @@ async def an_answer(
 
     message = ChatMessage(
         session_id=chat_session.id,
+        position=1,
         role=ChatRole.ASSISTANT,
         content="It scored 91.2 [1].",
         model_name="claude-sonnet-5",
