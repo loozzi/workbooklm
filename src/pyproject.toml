@@ -27,6 +27,10 @@ dependencies = [
     "pymupdf4llm>=1.28.2",
     "python-multipart>=0.0.32",
     "qdrant-client>=1.12.0",
+    # Arrives transitively with arq, but the chat gateway drives Redis streams
+    # (XADD/XREAD) directly rather than through the job queue — an undeclared
+    # dependency that disappears the day the queue library changes.
+    "redis>=5.0.0",
     "sqlalchemy[asyncio]>=2.0.52",
     "structlog>=25.4.0",
     # Arrives transitively with langchain-openai, but the chunker imports it
