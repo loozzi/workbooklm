@@ -1,0 +1,110 @@
+# /src/services/chat_runner.py
+"""Runs an answer in the background and publishes it to the thread's stream.
+
+The gateway moves generation out of the request (D35), which means the run is now a
+task in the API process that nobody is awaiting. That is exactly the shape that leaks
+— `asyncio.create_task` returns a handle the event loop holds only weakly, so a task
+nobody keeps a reference to can be garbage collected mid-run — so every task started
+here is held in `_running` until it finishes, and every exit path removes it again.
+
+Two guarantees this class owes a reader parked on the stream:
+
+1. **A thread always ends.** Crash, cancellation or a producer that simply stops all
+   finish with a terminal event. A client waiting for `done` that never comes is
+   worse than an error, because nothing tells it to stop waiting.
+2. **Reading never affects running.** There is no reader count, no cancellation on
+   disconnect. That is the property the whole gateway exists for.
+"""
+
+import asyncio
+import uuid
+from collections.abc import AsyncIterator, Callable
+
+import structlog
+
+from services.chat_stream import EVENT_ERROR, ChatStream
+
+log = structlog.get_logger(__name__)
+
+# What a producer is: something that yields (event name, payload) pairs. A Protocol
+# would add nothing — the shape is one callable returning one async iterator.
+AnswerProducer = Callable[[], AsyncIterator[tuple[str, dict]]]
+
+
+class ChatRunner:
+    """Owns the in-flight answer tasks of this process."""
+
+    def __init__(self, stream: ChatStream) -> None:
+        self._stream = stream
+        self._running: dict[uuid.UUID, asyncio.Task] = {}
+
+    @property
+    def active(self) -> int:
+        """How many runs are in flight. Zero after every run ends — a number that only
+        grows is the leak this class is written to prevent, and is assertable."""
+        return len(self._running)
+
+    async def start(self, thread_id: uuid.UUID, produce: AnswerProducer) -> None:
+        """Begin an answer. Returns as soon as the task is scheduled.
+
+        Refuses a thread that is already running: two producers writing one stream
+        would interleave their tokens into a single unreadable answer, and the reader
+        has no way to tell them apart.
+        """
+        if thread_id in self._running:
+            raise ValueError(f"thread {thread_id} is already running")
+
+        task = asyncio.create_task(self._run(thread_id, produce), name=f"chat-run-{thread_id}")
+        self._running[thread_id] = task
+        # Removed by the callback rather than at the end of _run: a task cancelled
+        # before its body resumes never reaches its own code, and the registry has to
+        # empty anyway.
+        task.add_done_callback(lambda _: self._running.pop(thread_id, None))
+
+    async def wait_for(self, thread_id: uuid.UUID) -> None:
+        """Await one run if it is still in flight. For tests and for shutdown."""
+        task = self._running.get(thread_id)
+        if task is not None:
+            # return_exceptions so a failed run does not re-raise here: the failure
+            # was already turned into an `error` event, which is where a caller is
+            # meant to read it.
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def shutdown(self) -> None:
+        """Cancel every run and wait for each to finish cancelling.
+
+        Waiting is the point: cancel() only *requests* cancellation, and a process
+        that exits without awaiting leaves "Task was destroyed but it is pending" and,
+        worse, a half-written thread no client can distinguish from a slow one.
+        """
+        tasks = list(self._running.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._running.clear()
+
+    async def _run(self, thread_id: uuid.UUID, produce: AnswerProducer) -> None:
+        saw_terminal = False
+        try:
+            async for event, data in produce():
+                await self._stream.publish(thread_id, event, data)
+                saw_terminal = ChatStream.is_terminal(event)
+            if not saw_terminal:
+                # The producer returned without saying how it ended. That is its bug,
+                # but the reader is the one who would hang for it.
+                await self._fail(thread_id, "The answer ended without completing.")
+        except asyncio.CancelledError:
+            # Best effort: the loop may already be closing, and a failure to publish
+            # here must not replace the cancellation with a different exception.
+            try:
+                await self._fail(thread_id, "The answer was cancelled by a server shutdown.")
+            except Exception:  # noqa: BLE001 - nothing useful to do while being cancelled
+                log.warning("chat.run.cancel_notice_failed", thread_id=str(thread_id))
+            raise
+        except Exception as exc:
+            log.exception("chat.run.failed", thread_id=str(thread_id))
+            await self._fail(thread_id, str(exc))
+
+    async def _fail(self, thread_id: uuid.UUID, message: str) -> None:
+        await self._stream.publish(thread_id, EVENT_ERROR, {"message": message})

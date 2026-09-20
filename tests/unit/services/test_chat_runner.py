@@ -1,0 +1,171 @@
+# /tests/unit/services/test_chat_runner.py
+"""ChatRunner: the background half of the gateway, and the ways it must not leak.
+
+The run lives in the API process now, not in the request. That buys the property the
+gateway exists for — a disconnect loses nothing — and takes on the one it must prove:
+a task nobody is waiting for is still a task somebody has to own. Every test below is
+about ownership: the registry empties, a crash still ends the thread, and shutdown
+leaves nothing pending.
+"""
+
+import asyncio
+import uuid
+from collections.abc import AsyncIterator
+
+import pytest
+
+from services.chat_runner import ChatRunner
+
+
+class FakeStream:
+    """Records published events. `is_terminal` mirrors ChatStream's vocabulary."""
+
+    def __init__(self) -> None:
+        self.published: list[tuple[uuid.UUID, str, dict]] = []
+
+    async def publish(self, thread_id: uuid.UUID, event: str, data: dict) -> str:
+        self.published.append((thread_id, event, data))
+        return f"1-{len(self.published)}"
+
+    def events_for(self, thread_id: uuid.UUID) -> list[str]:
+        return [event for tid, event, _ in self.published if tid == thread_id]
+
+
+@pytest.fixture
+def stream() -> FakeStream:
+    return FakeStream()
+
+
+@pytest.fixture
+async def runner(stream: FakeStream) -> AsyncIterator[ChatRunner]:
+    chat_runner = ChatRunner(stream)
+    yield chat_runner
+    await chat_runner.shutdown()
+
+
+async def an_answer() -> AsyncIterator[tuple[str, dict]]:
+    yield "status", {"stage": "generating"}
+    yield "token", {"text": "hello"}
+    yield "done", {"message_id": str(uuid.uuid4())}
+
+
+@pytest.mark.asyncio
+async def test_the_producers_events_reach_the_stream_in_order(
+    runner: ChatRunner, stream: FakeStream
+) -> None:
+    thread_id = uuid.uuid4()
+
+    await runner.start(thread_id, an_answer)
+    await runner.wait_for(thread_id)
+
+    assert stream.events_for(thread_id) == ["status", "token", "done"]
+
+
+@pytest.mark.asyncio
+async def test_a_finished_run_is_no_longer_held(runner: ChatRunner) -> None:
+    """The registry is the leak: a set that only ever grows is the bug this guards."""
+    thread_id = uuid.uuid4()
+
+    await runner.start(thread_id, an_answer)
+    await runner.wait_for(thread_id)
+
+    assert runner.active == 0
+
+
+@pytest.mark.asyncio
+async def test_a_crashing_producer_still_ends_the_thread(
+    runner: ChatRunner, stream: FakeStream
+) -> None:
+    """A client parked on the stream must never wait forever for an answer that died."""
+
+    async def explodes() -> AsyncIterator[tuple[str, dict]]:
+        yield "token", {"text": "half an ans"}
+        raise RuntimeError("the model hung up")
+
+    thread_id = uuid.uuid4()
+    await runner.start(thread_id, explodes)
+    await runner.wait_for(thread_id)
+
+    assert stream.events_for(thread_id) == ["token", "error"]
+    assert runner.active == 0
+
+
+@pytest.mark.asyncio
+async def test_a_producer_that_just_stops_is_reported_as_an_error(
+    runner: ChatRunner, stream: FakeStream
+) -> None:
+    """Ending without `done` is a bug in the producer, not a silently fine outcome."""
+
+    async def forgets_to_finish() -> AsyncIterator[tuple[str, dict]]:
+        yield "token", {"text": "..."}
+
+    thread_id = uuid.uuid4()
+    await runner.start(thread_id, forgets_to_finish)
+    await runner.wait_for(thread_id)
+
+    assert stream.events_for(thread_id) == ["token", "error"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_a_run_in_flight_and_waits_for_it(
+    runner: ChatRunner, stream: FakeStream
+) -> None:
+    """The other leak: a task still pending when the process goes down."""
+    started = asyncio.Event()
+
+    async def never_finishes() -> AsyncIterator[tuple[str, dict]]:
+        yield "token", {"text": "first"}
+        started.set()
+        await asyncio.sleep(3600)
+        yield "done", {}
+
+    thread_id = uuid.uuid4()
+    await runner.start(thread_id, never_finishes)
+    await started.wait()
+    assert runner.active == 1
+
+    await runner.shutdown()
+
+    assert runner.active == 0
+    # A cancelled run still gets a terminal event, so a client reconnecting after a
+    # deploy is told the answer is gone rather than hanging on a dead thread.
+    assert stream.events_for(thread_id)[-1] == "error"
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_does_not_reach_the_run(
+    runner: ChatRunner, stream: FakeStream
+) -> None:
+    """The point of the whole design: nothing about reading affects the running.
+
+    There is no reader here at all — the run is started and never watched — and it
+    still completes and writes every event.
+    """
+    thread_id = uuid.uuid4()
+
+    await runner.start(thread_id, an_answer)
+    await runner.wait_for(thread_id)
+
+    assert stream.events_for(thread_id)[-1] == "done"
+
+
+@pytest.mark.asyncio
+async def test_starting_the_same_thread_twice_is_refused(runner: ChatRunner) -> None:
+    """Two runs on one thread would interleave their tokens into one unreadable answer."""
+    thread_id = uuid.uuid4()
+
+    async def slow() -> AsyncIterator[tuple[str, dict]]:
+        await asyncio.sleep(3600)
+        yield "done", {}
+
+    await runner.start(thread_id, slow)
+
+    with pytest.raises(ValueError):
+        await runner.start(thread_id, slow)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_is_safe_with_nothing_running(runner: ChatRunner) -> None:
+    await runner.shutdown()
+
+    assert runner.active == 0
