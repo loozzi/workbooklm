@@ -87,6 +87,9 @@ workbooklm/
 │   │   └── chat.py                 # ChatSession, ChatMessage, ChatCitation, ChatCitationChunk
 │   │
 │   ├── services/                   # Thin infra wrappers (no business logic)
+│   │   ├── chat_stream.py          # Redis Stream per thread: publish, replay, TTL
+│   │   ├── chat_runner.py          # Owns in-flight answer tasks; drain/cancel on shutdown
+│   │   ├── chat_answers.py         # AnswerEngineProtocol + persistence around a run
 │   │   ├── __init__.py
 │   │   ├── database.py             # async engine, sessionmaker, get_db dependency
 │   │   ├── storage.py              # ObjectStorage protocol + MinIO/S3/FS implementations
@@ -1253,7 +1256,8 @@ All routes are prefixed with `/api/v1`. Every route requires `Authorization: Bea
 | GET | `/sources/{id}/download` | owner | Redirect to a short-lived presigned URL for the stored bytes — the fetched page for a web source | 307 |
 | DELETE | `/sources/{id}` | owner | Delete source + its chunks from Qdrant + its object-storage prefix, external stores first (D33) | 204 |
 | POST | `/sources/{id}/reingest` | owner | Re-enqueue ingestion from any terminal state — `failed` (retry) or `processed` (re-chunk, D32). `pending`/`processing` → 409 `SOURCE_IN_PROGRESS` | 202 + `{source_id, status}` |
-| POST | `/notebooks/{id}/chat` | owner | Send a question (SSE stream) | 200 + SSE stream |
+| POST | `/notebooks/{id}/chat` | owner | Ask a question; starts a run and returns the thread to read (D35) | 202 + `{thread_id, session_id}` |
+| GET | `/chat/threads/{id}/events` | owner | Read a thread as SSE; `Last-Event-ID` resumes after a disconnect | 200 + SSE stream |
 | POST | `/notebooks/{id}/chat/sessions` | owner | Open a conversation (title optional — normally written from the first question) | 201 + ChatSession |
 | GET | `/notebooks/{id}/chat/sessions` | owner | List chat sessions, paged, newest first | 200 + Page[ChatSession] |
 | GET | `/chat/sessions/{id}/messages` | owner | Get the whole conversation in `position` order, citations nested in each message | 200 + Page[ChatMessage] |
@@ -1335,37 +1339,78 @@ The rest of the query string is kept: on a large part of the web, `?id=7` *is* t
 
 #### POST /notebooks/{id}/chat
 
+Starts an answer. It does **not** carry one: the run is decoupled from the request
+that asked for it (D35), so this returns the thread to read and nothing else.
+
 ```json
 {
   "message": "What are the key architectural decisions?",
-  "session_id": "uuid | null",
-  "retrieval_config": {
-    "rewrite_strategy": "hyde",
-    "rerank_top_k": 5
-  }
+  "session_id": "uuid | null"
 }
 ```
+
+**Response (202):**
+
+```json
+{
+  "thread_id": "uuid",
+  "session_id": "uuid"
+}
+```
+
+The question is committed before the run starts, so a client that refreshes
+immediately sees what it asked rather than an empty session.
+
+#### GET /chat/threads/{thread_id}/events
+
+The thread as SSE. Sends `Last-Event-ID` to resume — `EventSource` does this
+automatically on reconnect — or omits it to replay from the beginning. Every frame
+carries an `id:`, which is the value that comes back in that header.
 
 **Response (SSE stream):**
 
 ```
+id: 1728044100000-0
+event: status
+data: {"stage": "retrieving"}
+
+id: 1728044100100-0
 event: token
 data: {"text": "The"}
 
+id: 1728044100140-0
 event: token
 data: {"text": " key"}
 
-event: token
-data: {"text": " architectural"}
-
 ...
 
+id: 1728044103100-0
 event: citation
 data: {"index": 1, "claim": "The system uses event-driven architecture", "source_chunk_ids": ["chunk_uuid"], "source_id": "source_uuid", "confidence": 0.92, "verified": true}
 
+id: 1728044103200-0
 event: done
 data: {"session_id": "uuid", "message_id": "uuid", "generation_time_ms": 3200, "model_name": "gpt-4o-mini", "chunks_used_count": 5}
 ```
+
+**The five events.** A client that handles these handles every answer.
+
+| Event | Payload | Meaning |
+|---|---|---|
+| `status` | `{"stage": "retrieving" \| "generating"}` | Progress, for a UI that wants to say what is happening. Optional and repeatable; never required to appear |
+| `token` | `{"text": "..."}` | One piece of the answer. Concatenate in order; the text includes its own spacing |
+| `citation` | `{"index", "claim", "source_chunk_ids", "source_id", "confidence", "verified"}` | One claim and what supports it. `index` is the `[n]` marker in the answer text. Stored relationally (D34) |
+| `done` | `{"session_id", "message_id", "generation_time_ms", "model_name", "chunks_used_count"}` | Terminal. The answer is persisted; `message_id` names a row `GET /chat/sessions/{id}/messages` will return |
+| `error` | `{"message": "..."}` | Terminal. The run failed, was cancelled by a shutdown, or ended without completing |
+
+**Exactly one terminal event ends a thread**, always. A client waits for `done` or
+`error` and never for a timeout — a run that crashes, is cancelled, or whose producer
+simply stops still writes `error`, because a reader with no terminal event has
+nothing to tell it to stop waiting.
+
+Between events the server sends SSE comment frames (`: keep-alive`) so idle
+connections and the proxies in front of them stay open. `EventSource` never surfaces
+them as events.
 
 #### POST /notebooks/{id}/deep-search
 
@@ -2194,7 +2239,7 @@ Key architectural decisions and their rationale, for interview reference.
 | D5 | LangGraph for retrieval pipeline | Plain async functions, LangChain LCEL | LangGraph gives named nodes and edges (visible in LangGraph Studio), conditional routing (skip rerank if <5 candidates), and state snapshots for debugging. LCEL is less transparent for multi-step flows. |
 | D6 | Embedding similarity as default verification | LLM-as-judge only, skip verification | Fast enough for real-time (~50ms), zero cost, catches obvious hallucinations. LLM-as-judge is reserved for eval pipeline where accuracy matters more than latency. |
 | D7 | Per-notebook Qdrant collections | Single collection with payload filters | Stronger data isolation, simpler deletion (drop collection), no filter overhead on every search. Trade-off: more collections to manage, but at portfolio scale (≤20 notebooks) this is irrelevant. |
-| D8 | SSE over WebSockets for streaming | WebSocket, long polling | SSE is simpler for unidirectional server→client streaming (which is all we need for LLM tokens). Native browser support via EventSource. WebSockets would be needed if we added collaborative features. |
+| D8 | SSE over WebSockets for streaming (the transport; what it streams is decoupled from the request by D35) | WebSocket, long polling | SSE is simpler for unidirectional server→client streaming (which is all we need for LLM tokens). Native browser support via EventSource. WebSockets would be needed if we added collaborative features. |
 | D9 *(P8)* | Neo4j for the graph layer | ArangoDB, Memgraph, recursive CTEs on PostgreSQL, Qdrant payload filters | Neo4j gives native multi-hop traversal in Cypher plus the GDS library's Leiden implementation, which is the algorithmic core of global GraphRAG. Doing this on PostgreSQL means hand-rolling community detection and writing unreadable recursive CTEs; Memgraph is faster but has a thinner ecosystem to lean on for a solo build. |
 | D10 *(P8)* | Neo4j **alongside** Qdrant, not replacing it | Neo4j 5 native vector index for everything, Qdrant-only with payload graph emulation | Neo4j's vector index is capable but Qdrant's hybrid dense+sparse search with RRF is stronger, and it is already the tuned, evaluated path. Consolidating would trade a measured component for an unmeasured one to save one container. The two stores join on the deterministic chunk ID (D4). |
 | D11 *(P8)* | Graph build as a separate job on a separate queue | Extra step inside the existing ingestion pipeline | Extraction is LLM-bound and roughly an order of magnitude slower than embedding. Inline, it would delay the moment a source becomes searchable and would let an extraction failure mark a perfectly good source as failed. Separate jobs also make graph rebuild on existing notebooks a normal operation rather than a re-upload. |
@@ -2221,6 +2266,7 @@ Key architectural decisions and their rationale, for interview reference.
 | D32 | Re-ingest trims leftovers **after** the upsert: `delete_source(..., from_index=len(chunks))` deletes the source's points with `chunk_index >= M` | Delete the whole source before upserting; fold `chunker`/`chunk_size` into the point ID; leave orphans for a periodic sweep | D4's point IDs overwrite only the indexes a new run produces, so switching chunkers silently leaves the old tail in Qdrant and search returns both strategies' chunks. Deleting everything first gives the same end state but opens a window where the source has no points at all, and if the embed-then-upsert fails the previous version is gone rather than intact. Changing the ID scheme would break D4's idempotency (enforced constraint 4). The delete reuses `_scope_filter`, so it is notebook-scoped the same way every search is. |
 | D33 | A delete writes the external stores **first** and commits the Postgres row **last** — `DELETE /notebooks/{id}` drops the Qdrant collection (D7) and `delete_prefix({notebook_id}/)`, `DELETE /sources/{id}` deletes the source's points through `_scope_filter` (D29) and `delete_prefix({notebook_id}/{source_id}/)`, then the row goes | Commit the row first and clean up after; clean up in a background job; leave it to a periodic sweep | The two failure modes are not symmetric. A row that outlives its blobs is a delete the client can simply repeat — both external deletes are no-ops on a store that holds nothing, so the retry converges — while blobs and points that outlive their row are unreachable: nothing left in Postgres names the collection or the prefix, and no request can ever reach them again. This is the delete-side mirror of the upload order in §4.3 (object first, row second) and is chosen for the same reason: never leave behind the half nobody can see. A background job or a sweep would need its own record of what to delete, which is the row that was just deleted. Cost: a failed external delete surfaces as a 500 on an otherwise valid request, and the notebook stays visible until the client retries. `tests/integration/test_notebook_cascade_e2e.py` and `test_source_cascade_e2e.py` prove the end state against a real Qdrant and MinIO — the first sweeps *every* collection for points stamped with the deleted notebook_id, the second checks the neighbouring source inside the same collection is untouched. |
 | D34 | Citations are **rows** — `chat_citations` (one per claim) plus `chat_citation_chunks` (one per supporting chunk, carrying `source_id`) — not a `citations_json` column as §4.1 originally specified | `citations_json` JSONB array of {claim, source_chunk_id, source_id, confidence}; one flat table repeating the claim per chunk; a JSON column plus a generated index | A JSON array serves exactly one access pattern: render the message it belongs to. Every other question about citations — which source is cited most, how often the verifier disagrees, which claims rest on a source since deleted — becomes a full scan with a parse per row, and no index helps. As rows it is a GROUP BY over an indexed column, which is what `GET /notebooks/{id}/chat/cited-sources` is. The flat single table was rejected because a claim stops being an entity with an id: editing or deleting one means matching on its text. `source_id` is a real FK, so ON DELETE SET NULL keeps the transcript honest when a document is removed; `chunk_id` is not, because chunks live in Qdrant. Cost: two extra tables, a two-level `selectinload` on the read path, and citations written in the same flush as their message (an answer whose citations failed to save renders as unsourced, which is worse than an error the caller can retry). `retrieved_chunks_json` stays JSON on purpose — it is the diagnostic snapshot of everything retrieved, read by a human, never queried. |
+| D35 | Chat is a **gateway**: `POST /chat` starts a run and returns a `thread_id`; the run writes events to a Redis Stream; `GET /chat/threads/{id}/events` is only a reader, and a disconnect cancels nothing | SSE response *is* the generation (the original design — stream tokens straight out of the POST, cancel the run when the client goes away); Pub/Sub instead of a Stream; a List; run the answer in an ARQ worker | Tying the run to the response means a phone that locks its screen throws away an answer already paid for, and a reconnect has nothing to reconnect *to*. Splitting them makes the failure recoverable: events live in Redis for `chat.thread_ttl_seconds`, and `Last-Event-ID` resumes exactly where the client stopped rendering. Pub/Sub was rejected for having no history — a two-second reconnect loses exactly the two seconds it was meant to recover — and a List for consuming entries, so two tabs on one thread would split the answer between them. An ARQ worker would survive an API restart, but makes chat unavailable whenever the worker is down and adds a hop to the first token; the run is an asyncio task in the API process instead, owned by `ChatRunner`, which holds a strong reference (a task nobody references can be garbage collected mid-run), always ends a thread with a terminal event, and on shutdown drains for `chat.shutdown_grace_seconds` before cancelling. **This supersedes the cancel-on-disconnect behaviour**: the cost of a gateway is that a client who asks and walks away still pays for the answer, bounded by the run itself. |
 
 ---
 
