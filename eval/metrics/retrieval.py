@@ -1,5 +1,5 @@
 # /eval/metrics/retrieval.py
-"""Ranked-retrieval metrics: precision@k, recall@k, MRR, nDCG@k (`evaluation.md` §4.1).
+"""Ranked-retrieval metrics: precision@k, recall@k, hit@k, MRR, nDCG@k (`evaluation.md` §4.1).
 
 Pure arithmetic over an already-judged ranking. Deciding *whether* a retrieved chunk is
 relevant is span resolution (§3.1: a chunk is relevant when it overlaps an evidence span
@@ -83,6 +83,18 @@ def recall_at_k(
     # Intersect: a chunk may overlap a span belonging to another question in the same
     # notebook, and that must not count toward this question's denominator-bounded score.
     return len(found & required) / len(required)
+
+
+def hit_at_k(relevance: Sequence[bool], k: int) -> float:
+    """`1` if any of the top-k chunks is relevant, else `0` (§4.1, `support_mode = any`).
+
+    A float rather than a bool so it averages like every other metric here. Reported
+    beside `all`-mode recall and never averaged with it: an `any` question asks "was
+    one answering passage found?", an `all` question "was the whole chain found?", and
+    a mean over both answers neither.
+    """
+    _require_positive_k(k)
+    return 1.0 if any(relevance[:k]) else 0.0
 
 
 def reciprocal_rank(relevance: Sequence[bool]) -> float:

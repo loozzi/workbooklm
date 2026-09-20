@@ -9,8 +9,10 @@ in [README.md](README.md)): infrastructure, config, storage, migrations, auth, `
 and the sources API are implemented, and ingestion is being written now on `feature/ingestion` —
 `rag/ingestion/` has the loader protocol, the PDF/text/web loaders, the baseline
 `RecursiveChunker`, and `IngestionService` wired end to end into `workers/ingestion_worker.py`.
-`rag/retrieval/` has `EmbeddingService` and `VectorStore`; the rest of it, plus `rag/generation/`,
-`eval/` and `scripts/`, are still empty placeholder files. An empty file there is a planned module,
+`rag/retrieval/` has `EmbeddingService` and `VectorStore`; the rest of it, plus `rag/generation/`
+and `scripts/`, are still empty placeholder files. `eval/` scores retrieval end to end
+(`run_eval.py` → result JSON, `compare.py` → paired bootstrap + §9 gates); generation and judge
+metrics (`metrics/faithfulness.py`, `judge/`) wait on `GenerationService`. An empty file there is a planned module,
 not a bug.
 
 ## Commands

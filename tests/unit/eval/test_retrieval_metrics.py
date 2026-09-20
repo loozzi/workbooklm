@@ -13,6 +13,7 @@ Definitions come from `evaluation.md` §4.1.
 import pytest
 
 from eval.metrics.retrieval import (
+    hit_at_k,
     mrr,
     ndcg_at_k,
     precision_at_k,
@@ -100,6 +101,28 @@ def test_recall_refuses_a_question_with_no_evidence():
     """Unanswerable entries are scored by abstention (§4.3); a fake 0.0 would skew the mean."""
     with pytest.raises(ValueError):
         recall_at_k(COVERAGE, set(), k=5)
+
+
+# ---------------------------------------------------------------------------
+# hit@k
+# ---------------------------------------------------------------------------
+
+
+def test_hit_is_one_when_any_top_k_chunk_is_relevant():
+    # RANKING's first hit is at rank 2.
+    assert hit_at_k(RANKING, k=2) == 1.0
+    assert hit_at_k(RANKING, k=1) == 0.0
+    assert hit_at_k([False, False, False], k=3) == 0.0
+
+
+def test_hit_counts_one_however_many_hits_there_are():
+    """`any` mode: three paraphrases of one fact are one success, not three."""
+    assert hit_at_k([True, True, True], k=3) == 1.0
+
+
+def test_hit_rejects_a_non_positive_k():
+    with pytest.raises(ValueError):
+        hit_at_k(RANKING, k=0)
 
 
 # ---------------------------------------------------------------------------
