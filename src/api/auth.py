@@ -22,6 +22,7 @@ from api.errors import (
 )
 from config import Settings
 from models.admin_action import AdminAction, AdminActionTarget, AdminActionType
+from models.chat import ChatSession
 from models.notebook import Notebook
 from models.source import Source
 from models.user import User, UserRole
@@ -215,6 +216,18 @@ def visible_sources(user: User) -> Select[tuple[Source]]:
     than in `repo.sources` per the no-user_id-comparison-outside-auth rule.
     """
     return select(Source).join(Notebook, Notebook.id == Source.notebook_id).where(
+        Notebook.user_id == user.id
+    )
+
+
+def visible_chat_sessions(user: User) -> Select[tuple[ChatSession]]:
+    """The chat sessions `user` may see, as a statement for the caller to execute.
+
+    A session inherits ownership from its notebook exactly as a source does (D18),
+    so this is the same join, kept here for the same reason: `user_id` is compared
+    in one file, and sharing will change this line and `owned_notebook` together.
+    """
+    return select(ChatSession).join(Notebook, Notebook.id == ChatSession.notebook_id).where(
         Notebook.user_id == user.id
     )
 
