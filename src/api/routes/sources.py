@@ -9,7 +9,13 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict
 
 from api.auth import CurrentUser, OwnedNotebook, visible_sources
-from api.dependencies import QueueDep, SessionDep, SettingsDep, StorageDep
+from api.dependencies import (
+    QueueDep,
+    SessionDep,
+    SettingsDep,
+    StorageDep,
+    VectorStoreDep,
+)
 from api.errors import (
     SOURCE_DUPLICATE,
     SOURCE_LIMIT_REACHED,
@@ -253,8 +259,22 @@ async def delete_source(
     current_user: CurrentUser,
     source_repo: SourceDep,
     session: SessionDep,
+    vector_store: VectorStoreDep,
+    storage: StorageDep,
 ):
-    """Delete a source by its ID."""
+    """Delete a source, its chunks in Qdrant and its files in object storage.
+
+    External stores first, row last, for the same reason the notebook delete does it
+    (see routes/notebooks.py): the row is the only thing that names this source's
+    points and its object prefix, so committing it away first would strand both.
+
+    The collection is left alone — it belongs to the notebook, and other sources are
+    still in it. `delete_source` filters on notebook + source through the same
+    `_scope_filter` every search uses, so the delete reaches exactly this source's
+    points, and `prefix_for(notebook, source)` is the object-storage equivalent. The
+    prefix, not `storage_key`: a re-ingested or web source can have written more than
+    the one file the row names.
+    """
     source = await source_repo.get_by_id(visible_sources(current_user), source_id)
     if not source:
         raise ApiError(
@@ -262,6 +282,9 @@ async def delete_source(
             code=SOURCE_NOT_FOUND,
             message="Source not found",
         )
+
+    await vector_store.delete_source(source.notebook_id, source.id)
+    await storage.delete_prefix(ObjectStorage.prefix_for(source.notebook_id, source.id))
 
     await source_repo.delete(source, session)
     await session.commit()
