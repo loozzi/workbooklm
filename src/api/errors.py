@@ -82,9 +82,13 @@ async def api_error_handler(request: Request, exc: Exception) -> JSONResponse:
     log.info("api.error", code=exc.code, status_code=exc.status_code)
     return JSONResponse(
         status_code=exc.status_code,
+        # exclude_none so the envelope stays `{"code", "message"}` unless there is
+        # something in `details` to say. A key that is always present and almost
+        # always null teaches clients to ignore it, which is the opposite of why it
+        # exists.
         content=ErrorResponse(
             error=ErrorDetail(code=exc.code, message=exc.message, details=exc.details)
-        ).model_dump(),
+        ).model_dump(exclude_none=True),
     )
 
 

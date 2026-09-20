@@ -169,6 +169,29 @@ async def owned_notebook(
 OwnedNotebook = Annotated[Notebook, Depends(owned_notebook)]
 
 
+async def record_notebook_deletion(
+    session: AsyncSession, settings: Settings, *, admin: User, notebook: Notebook
+) -> AdminAction | None:
+    """Audit one notebook deletion — or decline to, when it is the owner's own.
+
+    A named wrapper rather than eight keyword arguments at the call site: the caller
+    is a delete handler, and the question it should be answering is "what does
+    deleting mean in three stores?", not "which AdminActionTarget goes with which
+    AdminActionType?". Wrong pairing there is silent — the row is written, just
+    describing the wrong thing.
+    """
+    return await record_admin_action(
+        session,
+        settings,
+        admin=admin,
+        action=AdminActionType.DELETE_NOTEBOOK,
+        target_type=AdminActionTarget.NOTEBOOK,
+        target_id=notebook.id,
+        target_owner_id=notebook.user_id,
+        detail={"notebook_name": notebook.name},
+    )
+
+
 def visible_notebooks(user: User) -> Select[tuple[Notebook]]:
     """The notebooks `user` may see, as a statement for the caller to execute.
 

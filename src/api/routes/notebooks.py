@@ -6,7 +6,12 @@ from datetime import datetime
 from fastapi import APIRouter, status
 from pydantic import BaseModel, ConfigDict, Field
 
-from api.auth import CurrentUser, OwnedNotebook, record_admin_action, visible_notebooks
+from api.auth import (
+    CurrentUser,
+    OwnedNotebook,
+    record_notebook_deletion,
+    visible_notebooks,
+)
 from api.dependencies import (
     PageParamsDep,
     SessionDep,
@@ -16,7 +21,6 @@ from api.dependencies import (
 )
 from api.errors import ErrorResponse
 from common.pagination import Page
-from models.admin_action import AdminActionTarget, AdminActionType
 from repo.notebooks import NotebookDep
 from services.storage import ObjectStorage
 
@@ -188,20 +192,11 @@ async def delete_notebook(
     delete-side mirror of the upload order in architecture.md §4.3 (object first, row
     second), and for the same reason: never leave the invisible half behind.
     """
-    # Called unconditionally and with no role check of our own: record_admin_action
-    # writes nothing when target_owner_id is the actor's own id, so an ordinary owner
-    # deleting their own notebook produces no row. Keeping the "is this mine?"
-    # question inside auth.py is the whole point of routing it through that helper.
-    await record_admin_action(
-        session,
-        settings,
-        admin=current_user,
-        action=AdminActionType.DELETE_NOTEBOOK,
-        target_type=AdminActionTarget.NOTEBOOK,
-        target_id=notebook.id,
-        target_owner_id=notebook.user_id,
-        detail={"notebook_name": notebook.name},
-    )
+    # Called unconditionally and with no role check of our own: the helper writes
+    # nothing when the target owner is the actor, so an ordinary owner deleting their
+    # own notebook produces no row. Keeping the "is this mine?" question inside
+    # auth.py is the whole point of routing it through there.
+    await record_notebook_deletion(session, settings, admin=current_user, notebook=notebook)
     # Dropping the collection rather than deleting its points: the notebook owns it
     # outright (D7). Both calls tolerate a store that holds nothing for this notebook,
     # which is the common case for a notebook deleted before its first ingest.
