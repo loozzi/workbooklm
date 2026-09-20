@@ -84,7 +84,7 @@ workbooklm/
 │   │   ├── notebook.py             # Notebook (owned: user_id FK)
 │   │   ├── source.py               # Source, SourceStatus enum
 │   │   ├── ingestion_job.py        # IngestionJob, JobStatus enum
-│   │   └── chat.py                 # ChatSession, ChatMessage
+│   │   └── chat.py                 # ChatSession, ChatMessage, ChatCitation, ChatCitationChunk
 │   │
 │   ├── services/                   # Thin infra wrappers (no business logic)
 │   │   ├── __init__.py
@@ -166,7 +166,7 @@ workbooklm/
 │           ├── admin.py            # /admin/* — users, notebooks, usage, audit log
 │           ├── notebooks.py        # CRUD: create, list, get, delete notebook
 │           ├── sources.py          # Upload, list, get, status, delete, re-ingest
-│           ├── chat.py             # POST /chat (SSE streaming), GET /chat/history
+│           ├── chat.py             # Sessions CRUD, GET history + citations, cited-sources; POST /chat (SSE) *(planned)*
 │           ├── summary.py          # POST /summary (SSE streaming)
 │           ├── graph.py            # ◇ PHASE 8 — graph status, subgraph query, entity lookup
 │           └── health.py           # GET /health (dependency checks), GET /live
@@ -354,13 +354,40 @@ A dedicated `url` column would be NULL for two of the three source types and wou
 | Column | Type | Constraints | Notes |
 |---|---|---|---|
 | id | UUID | PK, default uuid4 | |
-| session_id | UUID | FK → chat_sessions.id, NOT NULL | |
-| role | ENUM('user','assistant') | NOT NULL | |
+| session_id | UUID | FK → chat_sessions.id, NOT NULL, ON DELETE CASCADE | |
+| position | INTEGER | NOT NULL, CHECK ≥ 1, UNIQUE(session_id, position) | The conversation's own order, and the sort key history uses. **Not** `created_at`: that defaults to `now()`, which in Postgres is the *transaction* timestamp, so a question and its answer written in one transaction are indistinguishable and `(created_at, id)` falls back to a random uuid4 — the turns come back shuffled |
+| role | ENUM('user','assistant') | NOT NULL | No `system`: the system prompt is built from configuration per call and is not part of a transcript |
 | content | TEXT | NOT NULL | Raw message text |
-| citations_json | JSONB | NULLABLE | Array of {claim, source_chunk_id, source_id, confidence} |
-| retrieved_chunks_json | JSONB | NULLABLE | Snapshot of chunks used for this response |
+| retrieved_chunks_json | JSONB | NULLABLE | Snapshot of everything retrieval returned, cited or not. The one JSON column here on purpose — diagnostic data a human reads while debugging a bad answer, never queried (D34) |
 | model_name | VARCHAR(100) | NULLABLE | Which LLM generated this response |
 | created_at | TIMESTAMP(tz) | NOT NULL, default now() | |
+
+Citations are **not** a column on this table. See `chat_citations` below and D34.
+
+#### chat_citations
+
+One claim inside an assistant message.
+
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| id | UUID | PK, default uuid4 | |
+| message_id | UUID | FK → chat_messages.id, NOT NULL, ON DELETE CASCADE | |
+| ordinal | INTEGER | NOT NULL, CHECK ≥ 1, UNIQUE(message_id, ordinal) | The `[1]`, `[2]` marker in the answer text, so the numbering survives a reload independently of row order. Two citations numbered `[1]` in one answer is a rendering bug the database refuses |
+| claim | TEXT | NOT NULL | The specific factual claim |
+| confidence | FLOAT | NOT NULL, CHECK 0.0 ≤ x ≤ 1.0 | Verifier confidence |
+| verified | BOOLEAN | NOT NULL, default false | Did the verifier confirm support? |
+| created_at / updated_at | TIMESTAMP(tz) | NOT NULL, default now() | |
+
+#### chat_citation_chunks
+
+The chunks supporting one claim — the join table every citation question groups by.
+
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| id | UUID | PK, default uuid4 | |
+| citation_id | UUID | FK → chat_citations.id, NOT NULL, ON DELETE CASCADE | |
+| chunk_id | UUID | NOT NULL | The Qdrant point id (D4). **No foreign key** — chunks live in Qdrant, and Postgres has no row to point at |
+| source_id | UUID | FK → sources.id, NULLABLE, ON DELETE SET NULL, indexed | SET NULL for the reason `llm_calls` uses it: the answer was given, and deleting the document later must not quietly rewrite the transcript into one that cited nothing. Indexed because this is the column "which source is cited most" groups by |
 
 #### llm_calls
 
@@ -1227,8 +1254,12 @@ All routes are prefixed with `/api/v1`. Every route requires `Authorization: Bea
 | DELETE | `/sources/{id}` | owner | Delete source + its chunks from Qdrant + its object-storage prefix, external stores first (D33) | 204 |
 | POST | `/sources/{id}/reingest` | owner | Re-enqueue ingestion from any terminal state — `failed` (retry) or `processed` (re-chunk, D32). `pending`/`processing` → 409 `SOURCE_IN_PROGRESS` | 202 + `{source_id, status}` |
 | POST | `/notebooks/{id}/chat` | owner | Send a question (SSE stream) | 200 + SSE stream |
-| GET | `/notebooks/{id}/chat/sessions` | owner | List chat sessions | 200 + ChatSession[] |
-| GET | `/chat/sessions/{id}/messages` | owner | Get messages in a session | 200 + ChatMessage[] |
+| POST | `/notebooks/{id}/chat/sessions` | owner | Open a conversation (title optional — normally written from the first question) | 201 + ChatSession |
+| GET | `/notebooks/{id}/chat/sessions` | owner | List chat sessions, paged, newest first | 200 + Page[ChatSession] |
+| GET | `/chat/sessions/{id}/messages` | owner | Get the whole conversation in `position` order, citations nested in each message | 200 + Page[ChatMessage] |
+| PATCH | `/chat/sessions/{id}` | owner | Rename a conversation | 200 + ChatSession |
+| DELETE | `/chat/sessions/{id}` | owner | Delete a conversation; messages, citations and their chunks cascade in Postgres. Nothing to do in Qdrant or MinIO — a transcript owns no chunks and no bytes | 204 |
+| GET | `/notebooks/{id}/chat/cited-sources` | owner | Which sources the notebook's answers lean on, most cited first (D34) | 200 + Page[{source_id, times_cited}] |
 | POST | `/notebooks/{id}/summary` | owner | Generate notebook summary (SSE stream) | 200 + SSE stream |
 | POST | `/notebooks/{id}/deep-search` | owner | Search the web for sources | 200 + SearchResult[] |
 | POST | `/notebooks/{id}/deep-search/ingest` | owner | Ingest selected search results | 202 + Source[] |
@@ -2189,6 +2220,7 @@ Key architectural decisions and their rationale, for interview reference.
 | D31 | A pdf/web chunk with no governing heading gets `section_path = [document.title]`; `validate_chunk` rejects `[]` for pdf/web | Keep `[]` as "a legitimate fact about a flat document"; prefix the title to every path; root `text` sources too | The AC says `section_path` is populated for every chunk, and a citation that can still name the document beats one that says nothing about where. Measured on real PDFs the unheaded stretch is small (0–3 cover blocks, under 1% of characters, on an arXiv paper, a NIST report and a Vietnamese transcript) — the case that matters is the flat document with no headings at all, where every chunk would otherwise be `[]`. `PdfLoader`'s title falls back to the filename for exactly that case, as the text and web loaders already did. Prefixing every path was rejected as noise that `source_id` already carries; `text` is exempt because its only title is a filename. |
 | D32 | Re-ingest trims leftovers **after** the upsert: `delete_source(..., from_index=len(chunks))` deletes the source's points with `chunk_index >= M` | Delete the whole source before upserting; fold `chunker`/`chunk_size` into the point ID; leave orphans for a periodic sweep | D4's point IDs overwrite only the indexes a new run produces, so switching chunkers silently leaves the old tail in Qdrant and search returns both strategies' chunks. Deleting everything first gives the same end state but opens a window where the source has no points at all, and if the embed-then-upsert fails the previous version is gone rather than intact. Changing the ID scheme would break D4's idempotency (enforced constraint 4). The delete reuses `_scope_filter`, so it is notebook-scoped the same way every search is. |
 | D33 | A delete writes the external stores **first** and commits the Postgres row **last** — `DELETE /notebooks/{id}` drops the Qdrant collection (D7) and `delete_prefix({notebook_id}/)`, `DELETE /sources/{id}` deletes the source's points through `_scope_filter` (D29) and `delete_prefix({notebook_id}/{source_id}/)`, then the row goes | Commit the row first and clean up after; clean up in a background job; leave it to a periodic sweep | The two failure modes are not symmetric. A row that outlives its blobs is a delete the client can simply repeat — both external deletes are no-ops on a store that holds nothing, so the retry converges — while blobs and points that outlive their row are unreachable: nothing left in Postgres names the collection or the prefix, and no request can ever reach them again. This is the delete-side mirror of the upload order in §4.3 (object first, row second) and is chosen for the same reason: never leave behind the half nobody can see. A background job or a sweep would need its own record of what to delete, which is the row that was just deleted. Cost: a failed external delete surfaces as a 500 on an otherwise valid request, and the notebook stays visible until the client retries. `tests/integration/test_notebook_cascade_e2e.py` and `test_source_cascade_e2e.py` prove the end state against a real Qdrant and MinIO — the first sweeps *every* collection for points stamped with the deleted notebook_id, the second checks the neighbouring source inside the same collection is untouched. |
+| D34 | Citations are **rows** — `chat_citations` (one per claim) plus `chat_citation_chunks` (one per supporting chunk, carrying `source_id`) — not a `citations_json` column as §4.1 originally specified | `citations_json` JSONB array of {claim, source_chunk_id, source_id, confidence}; one flat table repeating the claim per chunk; a JSON column plus a generated index | A JSON array serves exactly one access pattern: render the message it belongs to. Every other question about citations — which source is cited most, how often the verifier disagrees, which claims rest on a source since deleted — becomes a full scan with a parse per row, and no index helps. As rows it is a GROUP BY over an indexed column, which is what `GET /notebooks/{id}/chat/cited-sources` is. The flat single table was rejected because a claim stops being an entity with an id: editing or deleting one means matching on its text. `source_id` is a real FK, so ON DELETE SET NULL keeps the transcript honest when a document is removed; `chunk_id` is not, because chunks live in Qdrant. Cost: two extra tables, a two-level `selectinload` on the read path, and citations written in the same flush as their message (an answer whose citations failed to save renders as unsourced, which is worse than an error the caller can retry). `retrieved_chunks_json` stays JSON on purpose — it is the diagnostic snapshot of everything retrieved, read by a human, never queried. |
 
 ---
 
