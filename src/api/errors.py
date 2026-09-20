@@ -33,7 +33,10 @@ SOURCE_DUPLICATE = "SOURCE_DUPLICATE"
 SOURCE_UNAVAILABLE = "SOURCE_UNAVAILABLE"
 SOURCE_LENGTH_REQUIRED = "SOURCE_LENGTH_REQUIRED"
 SOURCE_UPLOAD_FAILED = "SOURCE_UPLOAD_FAILED"
-SOURCE_NOT_FAILED = "SOURCE_NOT_FAILED"
+# Re-ingest is allowed from any terminal state, so the 409 is about a job already
+# in flight rather than about the source "not being failed" — a client branches on
+# this code to disable its button, and the old name described the wrong rule.
+SOURCE_IN_PROGRESS = "SOURCE_IN_PROGRESS"
 
 
 class ErrorDetail(BaseModel):

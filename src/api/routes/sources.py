@@ -21,8 +21,8 @@ from api.dependencies import (
 )
 from api.errors import (
     SOURCE_DUPLICATE,
+    SOURCE_IN_PROGRESS,
     SOURCE_LIMIT_REACHED,
-    SOURCE_NOT_FAILED,
     SOURCE_NOT_FOUND,
     SOURCE_TOO_LARGE,
     SOURCE_UNSUPPORTED_TYPE,
@@ -36,6 +36,11 @@ from repo.sources import SourceDep
 from services.storage import ObjectStorage
 
 router = APIRouter(tags=["sources"])
+
+# The two non-terminal states. Named once because the re-ingest guard and any
+# future one (a second upload of the same content, say) have to agree on which
+# states mean "a worker is holding this row".
+IN_FLIGHT_STATUSES = frozenset({SourceStatus.PENDING, SourceStatus.PROCESSING})
 
 
 class SourceResponse(BaseModel):
@@ -384,7 +389,7 @@ async def delete_source(
 
 
 @router.post(
-    "/sources/{source_id}/retry",
+    "/sources/{source_id}/reingest",
     response_model=SourceUploadResponse,
     status_code=status.HTTP_202_ACCEPTED,
     responses={
@@ -393,40 +398,38 @@ async def delete_source(
         status.HTTP_409_CONFLICT: {"model": ErrorResponse},
     },
 )
-async def retry_source(
+async def reingest_source(
     source_id: uuid.UUID,
     current_user: CurrentUser,
     source_repo: SourceDep,
     session: SessionDep,
     queue: QueueDep,
 ) -> SourceUploadResponse:
-    """Re-enqueue ingestion for a source stuck in `failed`.
+    """Re-enqueue ingestion for a source that is not currently being ingested.
 
-    Only `failed` is retryable (design.md §4.1): the status moves back to `pending`,
-    mirroring the state a fresh upload starts in, so the worker's own pending ->
-    processing transition needs no special case for a retried source.
+    Both terminal states qualify. `failed` is the retry a user clicks; `processed` is
+    the D32 case — re-running a source under a different chunker or `chunk_size` is a
+    supported operation, and the trim after the upsert is what keeps the previous
+    run's tail out of Qdrant. `pending` and `processing` are refused with 409: the
+    job is already in flight and a second one would race its writes.
+
+    The status moves back to `pending`, mirroring the state a fresh upload starts in,
+    so the worker's own pending -> processing transition needs no special case here.
     """
     source = await source_repo.get_by_id(visible_sources(current_user), source_id)
     if not source:
+        raise ApiError(status.HTTP_404_NOT_FOUND, SOURCE_NOT_FOUND, "Source not found")
+
+    if source.status in IN_FLIGHT_STATUSES:
         raise ApiError(
-            status_code=status.HTTP_404_NOT_FOUND,
-            code=SOURCE_NOT_FOUND,
-            message="Source not found",
+            status.HTTP_409_CONFLICT,
+            SOURCE_IN_PROGRESS,
+            f"This source is already being ingested (status '{source.status}').",
         )
 
-    if source.status != SourceStatus.FAILED:
-        raise ApiError(
-            status_code=status.HTTP_409_CONFLICT,
-            code=SOURCE_NOT_FAILED,
-            message="Only a source in the 'failed' status can be retried.",
-        )
-
+    # error_message cleared with the status: a stale reason beside a running spinner
+    # is worse than no reason at all.
     await source_repo.set_status(source, SourceStatus.PENDING, error_message=None)
     await session.commit()
-
     await queue.enqueue_job(func_name="ingest_source", source_id=str(source.id))
-
-    return SourceUploadResponse(
-        source_id=source.id,
-        status=source.status,
-    )
+    return SourceUploadResponse(source_id=source.id, status=source.status)

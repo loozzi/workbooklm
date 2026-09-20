@@ -165,7 +165,7 @@ workbooklm/
 │           ├── __init__.py
 │           ├── admin.py            # /admin/* — users, notebooks, usage, audit log
 │           ├── notebooks.py        # CRUD: create, list, get, delete notebook
-│           ├── sources.py          # Upload, list, get status, delete, retry source
+│           ├── sources.py          # Upload, list, get, status, delete, re-ingest
 │           ├── chat.py             # POST /chat (SSE streaming), GET /chat/history
 │           ├── summary.py          # POST /summary (SSE streaming)
 │           ├── graph.py            # ◇ PHASE 8 — graph status, subgraph query, entity lookup
@@ -1221,10 +1221,11 @@ All routes are prefixed with `/api/v1`. Every route requires `Authorization: Bea
 | POST | `/notebooks/{id}/sources` | owner | Upload a document (multipart) | 202 + `{source_id, status}` |
 | POST | `/notebooks/{id}/add-url` | owner | Submit a URL as a source (JSON) | 202 + `{source_id, status}` |
 | GET | `/notebooks/{id}/sources` | owner | List sources with status | 200 + Page[Source] |
+| GET | `/notebooks/{id}/sources/status` | owner | Every source's ingest state in one unpaged, narrow response — the polling endpoint. `in_progress` is the stop condition | 200 + NotebookIngestStatus |
 | GET | `/sources/{id}` | owner | Get source detail + status | 200 + Source |
 | GET | `/sources/{id}/download` | owner | Redirect to a short-lived presigned URL for the stored bytes — the fetched page for a web source | 307 |
 | DELETE | `/sources/{id}` | owner | Delete source + chunks from Qdrant | 204 |
-| POST | `/sources/{id}/retry` *(planned)* | owner | Retry a failed ingestion | 202 + `{source_id, status}` |
+| POST | `/sources/{id}/reingest` | owner | Re-enqueue ingestion from any terminal state — `failed` (retry) or `processed` (re-chunk, D32). `pending`/`processing` → 409 `SOURCE_IN_PROGRESS` | 202 + `{source_id, status}` |
 | POST | `/notebooks/{id}/chat` | owner | Send a question (SSE stream) | 200 + SSE stream |
 | GET | `/notebooks/{id}/chat/sessions` | owner | List chat sessions | 200 + ChatSession[] |
 | GET | `/chat/sessions/{id}/messages` | owner | Get messages in a session | 200 + ChatMessage[] |
