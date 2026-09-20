@@ -161,6 +161,10 @@ class ChatSettings(BaseModel):
     # enough not to hold a deploy up, long enough that an answer already streaming
     # usually lands.
     shutdown_grace_seconds: float = Field(default=5.0, ge=0)
+    # How long Stop waits for a run to wind up before cancelling it outright. The
+    # cooperative path keeps the partial answer; the cancel loses it, so this is the
+    # fallback, not the mechanism.
+    stop_grace_seconds: float = Field(default=5.0, ge=0)
 
 
 class AuthSettings(BaseModel):

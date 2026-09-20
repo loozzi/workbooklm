@@ -26,9 +26,31 @@ from services.chat_stream import EVENT_ERROR, ChatStream
 
 log = structlog.get_logger(__name__)
 
-# What a producer is: something that yields (event name, payload) pairs. A Protocol
-# would add nothing — the shape is one callable returning one async iterator.
-AnswerProducer = Callable[[], AsyncIterator[tuple[str, dict]]]
+class StopSignal:
+    """A request to wind an answer up early, which the producer honours when it can.
+
+    Stopping is cooperative rather than `task.cancel()` because a cancelled task
+    cannot yield again, and stopping is exactly the case where the run still has work
+    to do: persist what was already said, then send `done`. A cancelled run would
+    instead lose the text the user just watched arrive — the thing they pressed Stop
+    to *keep*.
+    """
+
+    def __init__(self) -> None:
+        self._event = asyncio.Event()
+
+    @property
+    def requested(self) -> bool:
+        return self._event.is_set()
+
+    def request(self) -> None:
+        self._event.set()
+
+
+# What a producer is: something that takes a stop signal and yields (event name,
+# payload) pairs. A Protocol would add nothing — the shape is one callable returning
+# one async iterator.
+AnswerProducer = Callable[[StopSignal], AsyncIterator[tuple[str, dict]]]
 
 
 class ChatRunner:
@@ -37,6 +59,7 @@ class ChatRunner:
     def __init__(self, stream: ChatStream) -> None:
         self._stream = stream
         self._running: dict[uuid.UUID, asyncio.Task] = {}
+        self._stops: dict[uuid.UUID, StopSignal] = {}
 
     @property
     def active(self) -> int:
@@ -54,12 +77,54 @@ class ChatRunner:
         if thread_id in self._running:
             raise ValueError(f"thread {thread_id} is already running")
 
-        task = asyncio.create_task(self._run(thread_id, produce), name=f"chat-run-{thread_id}")
+        stop = StopSignal()
+        self._stops[thread_id] = stop
+        task = asyncio.create_task(
+            self._run(thread_id, produce, stop), name=f"chat-run-{thread_id}"
+        )
         self._running[thread_id] = task
         # Removed by the callback rather than at the end of _run: a task cancelled
         # before its body resumes never reaches its own code, and the registry has to
         # empty anyway.
-        task.add_done_callback(lambda _: self._running.pop(thread_id, None))
+        task.add_done_callback(lambda _: self._forget(thread_id))
+
+    async def request_stop(self, thread_id: uuid.UUID, *, grace: float = 5.0) -> None:
+        """Ask a run to finish early, and make sure it does.
+
+        Idempotent and silent about unknown threads: a second click, or a Stop that
+        races the answer landing, is a no-op rather than an error — by the time the
+        user sees the button the run may already be over.
+
+        `grace` is the fallback. A producer parked on a slow provider call cannot see
+        the signal, and Stop has to stop, so what is still running when the grace
+        expires is cancelled — losing the partial answer, which is the worse outcome
+        and therefore the second choice, not the first.
+        """
+        stop = self._stops.get(thread_id)
+        task = self._running.get(thread_id)
+        if stop is None or task is None:
+            return
+
+        stop.request()
+        _, pending = await asyncio.wait([task], timeout=grace)
+        if pending:
+            log.info("chat.stop.forced", thread_id=str(thread_id))
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    def stop_requested(self, thread_id: uuid.UUID) -> bool:
+        """Whether a stop has been asked for and the run has not ended yet.
+
+        Public because "stopping" is a state a caller can legitimately be in the
+        middle of — a status endpoint would report it, and a second Stop can skip
+        the work.
+        """
+        stop = self._stops.get(thread_id)
+        return stop is not None and stop.requested
+
+    def _forget(self, thread_id: uuid.UUID) -> None:
+        self._running.pop(thread_id, None)
+        self._stops.pop(thread_id, None)
 
     async def wait_for(self, thread_id: uuid.UUID) -> None:
         """Await one run if it is still in flight. For tests and for shutdown."""
@@ -100,11 +165,14 @@ class ChatRunner:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._running.clear()
+        self._stops.clear()
 
-    async def _run(self, thread_id: uuid.UUID, produce: AnswerProducer) -> None:
+    async def _run(
+        self, thread_id: uuid.UUID, produce: AnswerProducer, stop: StopSignal
+    ) -> None:
         saw_terminal = False
         try:
-            async for event, data in produce():
+            async for event, data in produce(stop):
                 await self._stream.publish(thread_id, event, data)
                 saw_terminal = ChatStream.is_terminal(event)
             if not saw_terminal:

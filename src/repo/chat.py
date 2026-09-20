@@ -118,6 +118,7 @@ class ChatRepository:
         model_name: str | None = None,
         citations: Sequence[CitationDraft] = (),
         retrieved_chunks: list | None = None,
+        stopped: bool = False,
     ) -> ChatMessage:
         """An answer, its citations, and the chunks behind each one.
 
@@ -131,6 +132,7 @@ class ChatRepository:
             content,
             model_name=model_name,
             retrieved_chunks=retrieved_chunks,
+            stopped=stopped,
         )
         for draft in citations:
             citation = ChatCitation(
@@ -156,6 +158,7 @@ class ChatRepository:
         *,
         model_name: str | None = None,
         retrieved_chunks: list | None = None,
+        stopped: bool = False,
     ) -> ChatMessage:
         message = ChatMessage(
             session_id=chat_session.id,
@@ -164,6 +167,7 @@ class ChatRepository:
             content=content,
             model_name=model_name,
             retrieved_chunks_json=retrieved_chunks,
+            stopped=stopped,
         )
         self.db_session.add(message)
         await self.db_session.flush()

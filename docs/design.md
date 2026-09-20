@@ -411,7 +411,8 @@ Steps 8 and 9 are in that order deliberately: the bytes exist before any row poi
 | E1 | LLM API timeout or rate limit | Emit `error` on the thread; frontend shows "Generation failed, please try again" with retry button |
 | E2 | Qdrant unreachable | Return 503; log alert |
 | E3 | Stream interrupted mid-response (client disconnects, tunnel drops, screen locks) | **The run continues** (D35). The frontend reopens `GET /chat/threads/{id}/events` with `Last-Event-ID` and receives the rest; the answer is persisted by the run when it finishes, regardless of who was watching. Recoverable for `chat.thread_ttl_seconds`, after which the completed answer is still in `GET /chat/sessions/{id}/messages` |
-| E4 | API shuts down mid-run (deploy) | Shutdown drains for `chat.shutdown_grace_seconds`; a run that does not finish in time is cancelled and its thread ends with `error`, so no client waits on a dead thread |
+| E4 | User presses Stop | `DELETE /chat/threads/{id}`: the run winds up, the partial answer is persisted with `stopped = true`, and the thread ends with `done` + `stopped: true`. A run that ignores the signal is cancelled after the grace period and ends with `error` |
+| E5 | API shuts down mid-run (deploy) | Shutdown drains for `chat.shutdown_grace_seconds`; a run that does not finish in time is cancelled and its thread ends with `error`, so no client waits on a dead thread |
 
 ---
 

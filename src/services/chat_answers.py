@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from models.chat import ChatSession
 from models.source import Source
 from repo.chat import ChatRepository, CitationDraft
+from services.chat_runner import AnswerProducer, StopSignal
 from services.chat_stream import EVENT_CITATION, EVENT_DONE, EVENT_STATUS, EVENT_TOKEN
 
 log = structlog.get_logger(__name__)
@@ -69,7 +70,7 @@ def build_producer(
     session_id: uuid.UUID,
     question: str,
     model_name: str | None = None,
-) -> Callable[[], AsyncIterator[tuple[str, dict]]]:
+) -> AnswerProducer:
     """Wrap an engine so the finished answer is persisted and `done` carries its id.
 
     The message is written *after* the last token and before `done`, so the id in
@@ -77,7 +78,7 @@ def build_producer(
     mid-answer sees the question and no answer yet, which is the truth.
     """
 
-    async def produce() -> AsyncIterator[tuple[str, dict]]:
+    async def produce(stop: StopSignal) -> AsyncIterator[tuple[str, dict]]:
         started = time.perf_counter()
         text_parts: list[str] = []
         citations: list[CitationDraft] = []
@@ -88,6 +89,12 @@ def build_producer(
             elif event == EVENT_CITATION:
                 citations.append(_to_draft(data))
             yield event, data
+            # Checked after yielding, not before: whatever the engine produced is
+            # already the user's, so it is published first and kept below. Stopping
+            # then falls through to the same persistence path a finished answer
+            # takes — Stop is an early ending, not a failure.
+            if stop.requested:
+                break
 
         async with session_factory() as session:
             repo = ChatRepository(session)
@@ -98,6 +105,7 @@ def build_producer(
                 "".join(text_parts).strip(),
                 model_name=model_name,
                 citations=citations,
+                stopped=stop.requested,
             )
             await session.commit()
             message_id = message.id
@@ -108,6 +116,9 @@ def build_producer(
             "generation_time_ms": int((time.perf_counter() - started) * 1000),
             "model_name": model_name,
             "chunks_used_count": sum(len(citation.chunks) for citation in citations),
+            # `done`, not `error`: the answer ended the way the user asked it to, and
+            # the message id below names a row they can read back.
+            "stopped": stop.requested,
         }
 
     return produce

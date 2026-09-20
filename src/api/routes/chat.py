@@ -97,6 +97,7 @@ class ChatMessageResponse(BaseModel):
     role: ChatRole
     content: str
     model_name: str | None
+    stopped: bool
     citations: list[CitationResponse]
     created_at: datetime
 
@@ -427,3 +428,33 @@ async def _authorize_thread(
             "The requested chat thread could not be found.",
         )
     await _owned_session(chat_repo, user, uuid.UUID(meta["session_id"]))
+
+
+@router.delete(
+    "/chat/threads/{thread_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={
+        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+    },
+)
+async def stop_thread(
+    thread_id: uuid.UUID,
+    current_user: CurrentUser,
+    chat_repo: ChatDep,
+    chat_stream: ChatStreamDep,
+    chat_runner: ChatRunnerDep,
+    settings: SettingsDep,
+) -> None:
+    """Stop an answer early — the Stop button.
+
+    The run winds up rather than being killed: what was already generated is saved
+    and the thread ends with `done` carrying `stopped: true`, so a client that
+    reloads sees the half it read instead of an empty turn. A run that ignores the
+    signal is cancelled after a grace period, because Stop has to stop.
+
+    204 whether or not anything was running: by the time the button is clicked the
+    answer may already have landed, and that is not an error to report.
+    """
+    await _authorize_thread(chat_repo, chat_stream, current_user, thread_id)
+    await chat_runner.request_stop(thread_id, grace=settings.chat.stop_grace_seconds)

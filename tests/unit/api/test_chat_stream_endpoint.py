@@ -19,11 +19,18 @@ from collections.abc import AsyncIterator
 import pytest
 from conftest import auth_header
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from api.app import create_app
 from api.dependencies import get_session
 from config import Settings
+from models import Base
 from services.chat_answers import AnswerEngineProtocol
 from services.chat_runner import ChatRunner
 from services.chat_stream import ChatStream
@@ -91,12 +98,14 @@ class ScriptedEngine(AnswerEngineProtocol):
         self.tokens = tokens or ["Hello", " world"]
         self.gate = gate
         self.finished = asyncio.Event()
+        self.at_gate = asyncio.Event()
         self.produced = 0
 
     async def answer(self, question: str, **_: object) -> AsyncIterator[tuple[str, dict]]:
         yield "status", {"stage": "retrieving"}
         for index, token in enumerate(self.tokens):
             if self.gate is not None and index == 1:
+                self.at_gate.set()
                 await self.gate.wait()
             self.produced += 1
             yield "token", {"text": token}
@@ -109,6 +118,30 @@ class ScriptedEngine(AnswerEngineProtocol):
             "verified": True,
         }
         self.finished.set()
+
+
+@pytest.fixture
+async def engine(tmp_path) -> AsyncIterator[AsyncEngine]:
+    """A file-backed SQLite, overriding the in-memory one from conftest.
+
+    The shared `:memory:` database is a single connection (StaticPool), and here two
+    tasks need the database at once — the request that asks and the background run
+    that answers. On one connection SQLite refuses the second commit ("SQL statements
+    in progress"). A file gives each session its own connection, which is what
+    Postgres does in production anyway.
+    """
+    db_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/gateway.db")
+
+    @event.listens_for(db_engine.sync_engine, "connect")
+    def _enable_sqlite_foreign_keys(dbapi_connection, _record) -> None:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    async with db_engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    yield db_engine
+    await db_engine.dispose()
 
 
 @pytest.fixture
@@ -376,3 +409,97 @@ async def test_the_answer_is_persisted_when_the_run_finishes(
     assert [m["role"] for m in messages] == ["user", "assistant"]
     assert messages[1]["content"] == "Hello world"
     assert messages[1]["citations"][0]["claim"] == "A claim"
+
+
+@pytest.mark.asyncio
+async def test_stopping_ends_the_thread_and_keeps_what_was_said(
+    gateway: AsyncClient, answer_engine: ScriptedEngine
+) -> None:
+    """Stop is not a cancel: the user keeps the part of the answer they already read.
+
+    The signal is checked *after* a yield, so the token in flight when Stop arrives
+    still counts — it was already produced and already sent. What Stop prevents is
+    everything after it, here the third token.
+    """
+    gate = asyncio.Event()
+    answer_engine.gate = gate
+    answer_engine.tokens = ["one ", "two ", "three"]
+    notebook_id = await a_notebook(gateway)
+    body = (await ask(gateway, notebook_id)).json()
+    thread_id = body["thread_id"]
+    runner = gateway.app.state.chat_runner  # type: ignore[attr-defined]
+
+    await asyncio.wait_for(answer_engine.at_gate.wait(), timeout=5)
+    stop_call = asyncio.create_task(
+        gateway.delete(f"/chat/threads/{thread_id}", headers=auth_header(OWNER))
+    )
+    # Released only once the stop is actually registered, so the outcome does not
+    # depend on which coroutine the loop happens to resume first.
+    while not runner.stop_requested(uuid.UUID(thread_id)):
+        await asyncio.sleep(0)
+    gate.set()
+    stopped = await stop_call
+    await runner.wait_for(uuid.UUID(thread_id))
+
+    assert stopped.status_code == 204
+    assert answer_engine.produced == 2  # "three" was never generated
+    name, payload = parse_sse(
+        (
+            await gateway.get(
+                f"/chat/threads/{thread_id}/events", headers=auth_header(OWNER)
+            )
+        ).text
+    )[-1]
+    assert name == "done"
+    assert payload["stopped"] is True
+
+    history = await gateway.get(
+        f"/chat/sessions/{body['session_id']}/messages", headers=auth_header(OWNER)
+    )
+    answer = history.json()["items"][1]
+    assert answer["content"] == "one two"
+    assert answer["stopped"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_finished_answer_is_not_marked_stopped(
+    gateway: AsyncClient, answer_engine: ScriptedEngine
+) -> None:
+    notebook_id = await a_notebook(gateway)
+    body = (await ask(gateway, notebook_id)).json()
+    await answer_engine.finished.wait()
+    await gateway.app.state.chat_runner.wait_for(uuid.UUID(body["thread_id"]))  # type: ignore[attr-defined]
+
+    history = await gateway.get(
+        f"/chat/sessions/{body['session_id']}/messages", headers=auth_header(OWNER)
+    )
+
+    assert history.json()["items"][1]["stopped"] is False
+
+
+@pytest.mark.asyncio
+async def test_stopping_a_stranger_s_thread_is_a_404(
+    gateway: AsyncClient, answer_engine: ScriptedEngine
+) -> None:
+    notebook_id = await a_notebook(gateway)
+    thread_id = (await ask(gateway, notebook_id)).json()["thread_id"]
+
+    response = await gateway.delete(
+        f"/chat/threads/{thread_id}", headers=auth_header(STRANGER)
+    )
+
+    assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_stopping_twice_is_harmless(
+    gateway: AsyncClient, answer_engine: ScriptedEngine
+) -> None:
+    """The button is clickable until the UI notices the thread ended."""
+    notebook_id = await a_notebook(gateway)
+    thread_id = (await ask(gateway, notebook_id)).json()["thread_id"]
+
+    first = await gateway.delete(f"/chat/threads/{thread_id}", headers=auth_header(OWNER))
+    second = await gateway.delete(f"/chat/threads/{thread_id}", headers=auth_header(OWNER))
+
+    assert (first.status_code, second.status_code) == (204, 204)
