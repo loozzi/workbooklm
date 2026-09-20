@@ -1,0 +1,158 @@
+# /tests/unit/models/test_chat.py
+"""The chat tables: scoping, cascades, and citations as rows.
+
+The point of the relational shape is what these tests assert — a citation is a row
+with a claim, and the chunks supporting it are rows of their own, so "which source is
+cited most" is a GROUP BY rather than a scan of JSON blobs. A JSON column would pass
+a "history reloads" test just as well; it would fail these.
+"""
+
+import uuid
+
+import pytest
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from models.chat import ChatCitation, ChatCitationChunk, ChatMessage, ChatRole, ChatSession
+from models.notebook import Notebook
+from models.source import Source, SourceStatus, SourceType
+from models.user import User
+
+
+async def a_notebook(session: AsyncSession) -> Notebook:
+    user = User(email=f"{uuid.uuid4().hex}@example.com", firebase_uid=uuid.uuid4().hex)
+    session.add(user)
+    await session.flush()
+    notebook = Notebook(user_id=user.id, name="Notebook")
+    session.add(notebook)
+    await session.flush()
+    return notebook
+
+
+async def a_source(session: AsyncSession, notebook: Notebook) -> Source:
+    source = Source(
+        notebook_id=notebook.id,
+        filename="paper.pdf",
+        source_type=SourceType.PDF,
+        status=SourceStatus.PROCESSED,
+        content_hash=uuid.uuid4().hex * 2,
+        file_size_bytes=10,
+        storage_key=f"{notebook.id}/{uuid.uuid4()}/paper.pdf",
+    )
+    session.add(source)
+    await session.flush()
+    return source
+
+
+async def an_answer(
+    session: AsyncSession,
+    notebook: Notebook,
+    source: Source,
+    *,
+    claim: str = "The model scored 91.2 on the benchmark.",
+    chunks: int = 2,
+) -> ChatMessage:
+    chat_session = ChatSession(notebook_id=notebook.id, title="First question")
+    session.add(chat_session)
+    await session.flush()
+
+    message = ChatMessage(
+        session_id=chat_session.id,
+        role=ChatRole.ASSISTANT,
+        content="It scored 91.2 [1].",
+        model_name="claude-sonnet-5",
+    )
+    session.add(message)
+    await session.flush()
+
+    citation = ChatCitation(
+        message_id=message.id, ordinal=1, claim=claim, confidence=0.9, verified=True
+    )
+    session.add(citation)
+    await session.flush()
+
+    for _ in range(chunks):
+        session.add(
+            ChatCitationChunk(
+                citation_id=citation.id, chunk_id=uuid.uuid4(), source_id=source.id
+            )
+        )
+    await session.flush()
+    return message
+
+
+@pytest.mark.asyncio
+async def test_a_session_belongs_to_a_notebook(session: AsyncSession) -> None:
+    notebook = await a_notebook(session)
+
+    chat_session = ChatSession(notebook_id=notebook.id)
+    session.add(chat_session)
+    await session.flush()
+
+    assert chat_session.notebook_id == notebook.id
+    # Nullable: the title is written from the first message, which has not arrived yet.
+    assert chat_session.title is None
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_notebook_takes_its_chat_with_it(session: AsyncSession) -> None:
+    """The cascade has to reach four tables, or a deleted notebook leaves a transcript."""
+    notebook = await a_notebook(session)
+    source = await a_source(session, notebook)
+    await an_answer(session, notebook, source)
+
+    await session.delete(notebook)
+    await session.flush()
+
+    for model in (ChatSession, ChatMessage, ChatCitation, ChatCitationChunk):
+        remaining = await session.scalar(select(func.count()).select_from(model))
+        assert remaining == 0, model.__name__
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_message_takes_its_citations(session: AsyncSession) -> None:
+    notebook = await a_notebook(session)
+    source = await a_source(session, notebook)
+    message = await an_answer(session, notebook, source)
+
+    await session.delete(message)
+    await session.flush()
+
+    assert await session.scalar(select(func.count()).select_from(ChatCitation)) == 0
+    assert await session.scalar(select(func.count()).select_from(ChatCitationChunk)) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_source_leaves_its_citation_behind(session: AsyncSession) -> None:
+    """SET NULL, not CASCADE: the answer was still given, and the transcript has to
+    keep saying what was said even once the document is gone."""
+    notebook = await a_notebook(session)
+    source = await a_source(session, notebook)
+    await an_answer(session, notebook, source)
+
+    await session.delete(source)
+    await session.flush()
+
+    links = (await session.scalars(select(ChatCitationChunk))).all()
+    assert len(links) == 2
+    assert all(link.source_id is None for link in links)
+
+
+@pytest.mark.asyncio
+async def test_which_source_is_cited_most_is_one_group_by(session: AsyncSession) -> None:
+    """The whole reason citations are rows — this query is impossible over a blob."""
+    notebook = await a_notebook(session)
+    popular, quiet = await a_source(session, notebook), await a_source(session, notebook)
+    await an_answer(session, notebook, popular, chunks=3)
+    await an_answer(session, notebook, quiet, chunks=1)
+
+    ranked = (
+        await session.execute(
+            select(ChatCitationChunk.source_id, func.count().label("times"))
+            .group_by(ChatCitationChunk.source_id)
+            .order_by(func.count().desc())
+        )
+    ).all()
+
+    assert ranked[0] == (popular.id, 3)
+    assert ranked[1] == (quiet.id, 1)
