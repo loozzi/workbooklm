@@ -197,6 +197,24 @@ class VectorStore:
             wait=True,
         )
 
+    async def delete_notebook(self, notebook_id: object) -> None:
+        """Drop a notebook's whole collection.
+
+        A notebook owns its collection (D7), so its delete is a drop rather than a
+        filtered point delete: there is nothing in it to keep, and dropping leaves no
+        room for a filter bug to strand points the way a `delete(filter=...)` over a
+        mis-stamped payload would. That is half the reason D7 chose per-notebook
+        collections in the first place.
+
+        A missing collection is a no-op: a notebook whose sources never finished
+        ingesting has none, and refusing to delete it would leave the row behind.
+        """
+        collection_name = self.collection_name(notebook_id)
+        await self.connect()
+        if not await self.client.collection_exists(collection_name=collection_name):
+            return
+        await self.client.delete_collection(collection_name=collection_name)
+
     @staticmethod
     def _payload(notebook_id: object, chunk: Chunk) -> dict[str, object]:
         """The chunk as stored, stamped with the notebook it belongs to.
