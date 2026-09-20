@@ -66,8 +66,24 @@ class SourceRepository:
         result = await self.db_session.execute(query)
         return result.scalar_one_or_none()
 
+    def in_notebook(self, notebook_id: uuid.UUID) -> Select[tuple[Source]]:
+        """The sources of one notebook, as a statement for `list_page`/`count`.
+
+        No ownership decision here, and none needed: a caller reaches this only
+        through `OwnedNotebook`, which has already answered "is this notebook
+        yours?". `notebook_id` is not an owner column (D18) — it is the scope that
+        inherits from one — so building it outside auth.py keeps the greppable
+        user_id rule intact.
+        """
+        return select(Source).where(Source.notebook_id == notebook_id)
+
     async def list_for_notebook(self, notebook_id: uuid.UUID) -> Sequence[Source]:
-        """Return all sources for a notebook, newest first."""
+        """Return all sources for a notebook, newest first.
+
+        Unpaged: for the worker and the CLI, which want the whole notebook. The API
+        lists through `in_notebook` + `list_page` so an enormous notebook cannot be
+        asked for in one response.
+        """
         query = (
             select(Source)
             .join(Notebook, Notebook.id == Source.notebook_id)

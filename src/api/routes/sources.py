@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict
 
 from api.auth import CurrentUser, OwnedNotebook, visible_sources
 from api.dependencies import (
+    PageParamsDep,
     QueueDep,
     SessionDep,
     SettingsDep,
@@ -36,6 +37,17 @@ router = APIRouter(tags=["sources"])
 
 
 class SourceResponse(BaseModel):
+    """One source as a client sees it — the row minus what only the server may use.
+
+    `storage_key` is deliberately absent: the bytes are reached through
+    /sources/{id}/download, which signs a short-lived URL, and publishing the key
+    would invite clients to build their own.
+
+    `error_message` and `chunk_count` are part of the *status*, not extras. A UI that
+    receives "failed" with no reason can only say "failed", and "processed" with no
+    chunk count cannot tell a finished source from one that yielded nothing.
+    """
+
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
@@ -44,8 +56,9 @@ class SourceResponse(BaseModel):
     file_size_bytes: int
     filename: str
     source_type: str
-    status: str
-
+    status: SourceStatus
+    error_message: str | None
+    chunk_count: int
 
     created_at: datetime
     updated_at: datetime
@@ -179,15 +192,26 @@ async def upload_source(
 )
 async def list_sources(
     notebook: OwnedNotebook,
+    page_params: PageParamsDep,
     source_repo: SourceDep,
-):
-    """List the sources for a notebook owned by the current user."""
-    sources = await source_repo.list_for_notebook(notebook.id)
+) -> Page[SourceResponse]:
+    """One page of a notebook's sources, newest first.
+
+    Paged through the repository like every other collection rather than loading the
+    notebook whole: `page_size` has to be the size *requested* — reporting len(items)
+    makes it 0 for an empty notebook, which is a page nobody can step past.
+    """
+    scope = source_repo.in_notebook(notebook.id)
+    sources = await source_repo.list_page(
+        scope,
+        limit=page_params.page_size,
+        offset=(page_params.page - 1) * page_params.page_size,
+    )
     return Page[SourceResponse](
         items=[SourceResponse.model_validate(source) for source in sources],
-        total=len(sources),
-        page=1,
-        page_size=len(sources),
+        total=await source_repo.count(scope),
+        page=page_params.page,
+        page_size=page_params.page_size,
     )
 
 
