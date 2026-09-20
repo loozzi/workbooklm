@@ -70,6 +70,23 @@ class ChatRunner:
             # meant to read it.
             await asyncio.gather(task, return_exceptions=True)
 
+    async def drain(self, *, timeout: float) -> None:
+        """Let in-flight runs finish, then cancel whatever is left.
+
+        A deploy that kills an answer one token from `done` has thrown away tokens
+        already paid for, and left a reader holding a thread that ends in `error` for
+        no reason. The timeout is what keeps the courtesy bounded: a hung run must
+        not hold the process open, so anything still going when the grace expires is
+        cancelled exactly as `shutdown` would.
+        """
+        tasks = list(self._running.values())
+        if not tasks:
+            return
+        _, pending = await asyncio.wait(tasks, timeout=timeout)
+        if pending:
+            log.info("chat.drain.timed_out", runs=len(pending))
+        await self.shutdown()
+
     async def shutdown(self) -> None:
         """Cancel every run and wait for each to finish cancelling.
 

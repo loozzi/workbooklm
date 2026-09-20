@@ -147,6 +147,22 @@ class LLMSettings(BaseModel):
     _api_key_blank = field_validator("api_key", mode="before")(_blank_to_none)
 
 
+class ChatSettings(BaseModel):
+    """The chat gateway's own knobs.
+
+    `thread_ttl_seconds` is how long a finished thread stays readable in Redis. It
+    bounds what a client can recover after a disconnect — long enough to survive a
+    tunnel, a lock screen or a redeploy, short enough that abandoned threads leave on
+    their own. The transcript itself is in Postgres and is not affected by it.
+    """
+
+    thread_ttl_seconds: int = Field(default=3600, ge=60)
+    # How long shutdown waits for in-flight answers before cancelling them. Short
+    # enough not to hold a deploy up, long enough that an answer already streaming
+    # usually lands.
+    shutdown_grace_seconds: float = Field(default=5.0, ge=0)
+
+
 class AuthSettings(BaseModel):
     """Identity is delegated to Firebase; permission is decided here.
 
@@ -293,6 +309,7 @@ class Settings(BaseSettings):
     embedding: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
     sparse_embedding: SparseEmbeddingSettings = Field(default_factory=SparseEmbeddingSettings)
     llm: LLMSettings = Field(default_factory=LLMSettings)
+    chat: ChatSettings = Field(default_factory=ChatSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
     auth: AuthSettings = Field(default_factory=AuthSettings)
     ingestion: IngestionSettings = Field(default_factory=IngestionSettings)

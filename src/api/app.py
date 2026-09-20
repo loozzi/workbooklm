@@ -16,6 +16,9 @@ from api.routes import chat, health, me, notebooks, sources
 from common.logging import configure_logging
 from config import Settings, get_settings
 from rag.retrieval.vector_store import VectorStore
+from services.chat_answers import PlaceholderAnswerEngine
+from services.chat_runner import ChatRunner
+from services.chat_stream import ChatStream
 from services.database import Database
 from services.identity import build_identity_verifier
 from services.queue import QueueClient
@@ -35,6 +38,14 @@ def _build_clients(app: FastAPI, settings: Settings) -> None:
     )
     app.state.storage = ObjectStorage(settings.storage)
     app.state.queue = QueueClient(settings.queue)
+    app.state.chat_stream = ChatStream(
+        settings.queue.dsn, ttl_seconds=settings.chat.thread_ttl_seconds
+    )
+    # The run outlives its request, so it cannot borrow the request's session.
+    app.state.chat_session_factory = app.state.database.session
+    app.state.chat_runner = ChatRunner(app.state.chat_stream)
+    # The placeholder until rag/generation/ exists; one line to swap (D35).
+    app.state.answer_engine = PlaceholderAnswerEngine()
 
 
 class RequestContextMiddleware:
@@ -140,6 +151,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield
 
     log.info("api.stopping")
+
+    # Before the clients close: a run still writing to Redis while its stream is
+    # being shut under it would fail on its last event instead of ending cleanly.
+    await app.state.chat_runner.drain(timeout=settings.chat.shutdown_grace_seconds)
 
     for name, client in managed_clients(app).items():
         try:

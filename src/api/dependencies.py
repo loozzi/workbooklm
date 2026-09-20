@@ -1,7 +1,7 @@
 # /src/api/dependencies.py
 
 from collections.abc import AsyncIterator
-from typing import Annotated, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Annotated, Protocol, runtime_checkable
 
 from fastapi import Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,8 +9,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from common.pagination import PageParams
 from config import Settings
 from rag.retrieval.vector_store import VectorStore
+from services.chat_runner import ChatRunner
+from services.chat_stream import ChatStream
 from services.identity import IdentityVerifier
 from services.queue import QueueClient
+
+if TYPE_CHECKING:
+    # Type-only: services.chat_answers reaches repo.chat, which imports SessionDep
+    # from this module. Importing it for real here would close that loop at import
+    # time. Nothing below needs the runtime object — these dependencies only read
+    # what lifespan already put on app.state.
+    from services.chat_answers import AnswerEngineProtocol, SessionFactory
 from services.storage import ObjectStorage
 
 
@@ -32,6 +41,7 @@ class ManagedClient(Protocol):
 
 # Health-check name -> attribute on app.state. The names are what /health reports.
 MANAGED_CLIENTS: dict[str, str] = {
+    "chat_stream": "chat_stream",
     "postgres": "database",
     "qdrant": "vector_store",
     "queue": "queue",
@@ -78,6 +88,33 @@ def get_vector_store(request: Request) -> VectorStore:
 def get_storage(request: Request) -> ObjectStorage:
     return request.app.state.storage
 
+def get_chat_stream(request: Request) -> ChatStream:
+    return request.app.state.chat_stream
+
+
+def get_chat_runner(request: Request) -> ChatRunner:
+    return request.app.state.chat_runner
+
+
+def get_answer_engine(request: Request) -> "AnswerEngineProtocol":
+    """The thing that turns a question into events.
+
+    Read off app.state rather than constructed here so a test can install a scripted
+    one, and so replacing the placeholder with GenerationService is a single line in
+    `_build_clients`.
+    """
+    return request.app.state.answer_engine
+
+
+def get_chat_session_factory(request: Request) -> "SessionFactory":
+    """Opens a database session for a background run.
+
+    Not `get_session`: that one is closed when the request ends, and a chat run
+    deliberately outlives its request.
+    """
+    return request.app.state.chat_session_factory
+
+
 def get_queue(request: Request) -> QueueClient:
     return request.app.state.queue
 
@@ -101,5 +138,9 @@ QueueDep = Annotated[QueueClient, Depends(get_queue)]
 SettingsDep = Annotated[Settings, Depends(get_settings_from_state)]
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 StorageDep = Annotated[ObjectStorage, Depends(get_storage)]
+ChatStreamDep = Annotated[ChatStream, Depends(get_chat_stream)]
+ChatRunnerDep = Annotated[ChatRunner, Depends(get_chat_runner)]
+AnswerEngineDep = Annotated["AnswerEngineProtocol", Depends(get_answer_engine)]
+ChatSessionFactoryDep = Annotated["SessionFactory", Depends(get_chat_session_factory)]
 VectorStoreDep = Annotated[VectorStore, Depends(get_vector_store)]
 VerifierDep = Annotated[IdentityVerifier | None, Depends(get_identity_verifier)]

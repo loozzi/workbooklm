@@ -112,9 +112,28 @@ class ChatStream:
         await self.client.expire(key, self._ttl_seconds)
         return entry_id
 
+    async def set_meta(self, thread_id: uuid.UUID, meta: dict[str, str]) -> None:
+        """Record who a thread belongs to, next to the thread's own events.
+
+        In Redis rather than Postgres because a thread is exactly as durable as its
+        events: both expire together, and a row that outlived the stream it describes
+        would authorise a read of something that is no longer there.
+        """
+        key = self._meta_key(thread_id)
+        await self.client.hset(key, mapping=meta)
+        await self.client.expire(key, self._ttl_seconds)
+
+    async def get_meta(self, thread_id: uuid.UUID) -> dict[str, str]:
+        """The thread's metadata, or `{}` when it never existed or has expired."""
+        return await self.client.hgetall(self._meta_key(thread_id))
+
+    def _meta_key(self, thread_id: uuid.UUID) -> str:
+        return f"{self.key_for(thread_id)}:meta"
+
     async def drop(self, thread_id: uuid.UUID) -> None:
         """Delete a thread's events now, without waiting for the TTL."""
         await self.client.delete(self.key_for(thread_id))
+        await self.client.delete(self._meta_key(thread_id))
 
     # ── reading ───────────────────────────────────────────────────────────────
 

@@ -169,3 +169,42 @@ async def test_shutdown_is_safe_with_nothing_running(runner: ChatRunner) -> None
     await runner.shutdown()
 
     assert runner.active == 0
+
+
+@pytest.mark.asyncio
+async def test_drain_lets_a_nearly_finished_run_land(
+    runner: ChatRunner, stream: FakeStream
+) -> None:
+    """A deploy should not kill an answer that was one token from done."""
+
+    async def almost_done() -> AsyncIterator[tuple[str, dict]]:
+        yield "token", {"text": "last"}
+        await asyncio.sleep(0.05)
+        yield "done", {"message_id": str(uuid.uuid4())}
+
+    thread_id = uuid.uuid4()
+    await runner.start(thread_id, almost_done)
+
+    await runner.drain(timeout=5)
+
+    assert stream.events_for(thread_id) == ["token", "done"]
+    assert runner.active == 0
+
+
+@pytest.mark.asyncio
+async def test_drain_gives_up_on_a_run_that_will_not_end(
+    runner: ChatRunner, stream: FakeStream
+) -> None:
+    """The grace period is bounded: a hung run must not hold the process open."""
+
+    async def never_ends() -> AsyncIterator[tuple[str, dict]]:
+        yield "token", {"text": "..."}
+        await asyncio.sleep(3600)
+
+    thread_id = uuid.uuid4()
+    await runner.start(thread_id, never_ends)
+
+    await runner.drain(timeout=0.05)
+
+    assert runner.active == 0
+    assert stream.events_for(thread_id)[-1] == "error"
