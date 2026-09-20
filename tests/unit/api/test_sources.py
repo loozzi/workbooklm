@@ -165,3 +165,105 @@ async def test_get_another_users_source_is_a_404(
 
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "SOURCE_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_status_summarises_every_source_in_the_notebook(
+    client: AsyncClient, session: AsyncSession
+) -> None:
+    """One poll per notebook, not one per source: the whole list arrives at once."""
+    notebook_id = await a_notebook(client)
+    await a_source(session, notebook_id, filename="done.txt", chunk_count=12)
+    await a_source(session, notebook_id, filename="waiting.txt", status=SourceStatus.PENDING)
+    await a_source(
+        session,
+        notebook_id,
+        filename="broken.txt",
+        status=SourceStatus.FAILED,
+        error_message="unreadable",
+    )
+
+    response = await client.get(
+        f"/notebooks/{notebook_id}/sources/status", headers=auth_header(OWNER)
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["sources"]) == 3
+    by_status = {item["status"]: item for item in body["sources"]}
+    assert by_status["processed"]["chunk_count"] == 12
+    assert by_status["failed"]["error_message"] == "unreadable"
+
+
+@pytest.mark.asyncio
+async def test_status_counts_name_every_state_even_at_zero(
+    client: AsyncClient, session: AsyncSession
+) -> None:
+    """A client renders counters from these keys; a missing key is a crash, not a zero."""
+    notebook_id = await a_notebook(client)
+    await a_source(session, notebook_id, status=SourceStatus.PROCESSED)
+
+    body = (
+        await client.get(
+            f"/notebooks/{notebook_id}/sources/status", headers=auth_header(OWNER)
+        )
+    ).json()
+
+    assert body["counts"] == {
+        "pending": 0,
+        "processing": 0,
+        "processed": 1,
+        "failed": 0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_in_progress_is_what_tells_a_poller_to_stop(
+    client: AsyncClient, session: AsyncSession
+) -> None:
+    """Derived on the server: every client would otherwise reimplement the same OR."""
+    notebook_id = await a_notebook(client)
+    pending = await a_source(session, notebook_id, status=SourceStatus.PENDING)
+
+    while_working = await client.get(
+        f"/notebooks/{notebook_id}/sources/status", headers=auth_header(OWNER)
+    )
+    assert while_working.json()["in_progress"] is True
+
+    pending.status = SourceStatus.PROCESSED
+    await session.commit()
+
+    when_settled = await client.get(
+        f"/notebooks/{notebook_id}/sources/status", headers=auth_header(OWNER)
+    )
+    assert when_settled.json()["in_progress"] is False
+
+
+@pytest.mark.asyncio
+async def test_status_of_an_empty_notebook_is_settled_not_an_error(
+    client: AsyncClient,
+) -> None:
+    notebook_id = await a_notebook(client)
+
+    body = (
+        await client.get(
+            f"/notebooks/{notebook_id}/sources/status", headers=auth_header(OWNER)
+        )
+    ).json()
+
+    assert body["sources"] == []
+    assert body["in_progress"] is False
+
+
+@pytest.mark.asyncio
+async def test_status_of_another_users_notebook_is_a_404(
+    client: AsyncClient, session: AsyncSession
+) -> None:
+    notebook_id = await a_notebook(client)
+    await a_source(session, notebook_id)
+
+    response = await client.get(
+        f"/notebooks/{notebook_id}/sources/status", headers=auth_header(STRANGER)
+    )
+
+    assert response.status_code == 404

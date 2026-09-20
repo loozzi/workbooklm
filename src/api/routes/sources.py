@@ -2,7 +2,9 @@
 
 import hashlib
 import uuid
+from collections.abc import Sequence
 from datetime import datetime
+from typing import Any
 
 from fastapi import APIRouter, UploadFile, status
 from fastapi.responses import RedirectResponse
@@ -62,6 +64,49 @@ class SourceResponse(BaseModel):
 
     created_at: datetime
     updated_at: datetime
+
+
+class SourceStatusItem(BaseModel):
+    """One source, reduced to what a progress view redraws."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    status: SourceStatus
+    chunk_count: int
+    error_message: str | None
+    updated_at: datetime
+
+
+class NotebookIngestStatus(BaseModel):
+    """The whole notebook's ingest state in one response — the polling payload.
+
+    `counts` names every status even at zero, so a client can render counters from
+    the keys instead of defending against missing ones, and `in_progress` is derived
+    here rather than by each client repeating the same `pending or processing` test.
+    That flag is the contract: poll while it is true, stop when it is false.
+    """
+
+    notebook_id: uuid.UUID
+    sources: list[SourceStatusItem]
+    counts: dict[SourceStatus, int]
+    in_progress: bool
+
+    @classmethod
+    def from_rows(cls, notebook_id: uuid.UUID, rows: Sequence[Any]) -> "NotebookIngestStatus":
+        items = [SourceStatusItem.model_validate(row) for row in rows]
+        counts = {status: 0 for status in SourceStatus}
+        for item in items:
+            counts[item.status] += 1
+        return cls(
+            notebook_id=notebook_id,
+            sources=items,
+            counts=counts,
+            in_progress=any(
+                item.status in (SourceStatus.PENDING, SourceStatus.PROCESSING)
+                for item in items
+            ),
+        )
 
 
 class SourceUploadResponse(BaseModel):
@@ -213,6 +258,30 @@ async def list_sources(
         page=page_params.page,
         page_size=page_params.page_size,
     )
+
+
+@router.get(
+    "/notebooks/{notebook_id}/sources/status",
+    response_model=NotebookIngestStatus,
+    responses={
+        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+        status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
+        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+    },
+)
+async def notebook_ingest_status(
+    notebook: OwnedNotebook,
+    source_repo: SourceDep,
+) -> NotebookIngestStatus:
+    """Every source's ingest state in one cheap response, for polling.
+
+    Separate from GET /sources because the two have opposite shapes: the list is
+    paged and wide and is fetched when the user opens a notebook, this is unpaged and
+    narrow and is fetched on a timer until `in_progress` goes false. Folding them
+    together would make the timer pull `metadata_json` for every source once a second.
+    """
+    rows = await source_repo.status_rows(notebook.id)
+    return NotebookIngestStatus.from_rows(notebook.id, rows)
 
 
 @router.get(

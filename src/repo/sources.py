@@ -14,10 +14,10 @@ Two responsibilities are deliberately *not* here:
 
 import uuid
 from collections.abc import Sequence
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import Depends
-from sqlalchemy import Select, func, select
+from sqlalchemy import Row, Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import SessionDep
@@ -76,6 +76,29 @@ class SourceRepository:
         user_id rule intact.
         """
         return select(Source).where(Source.notebook_id == notebook_id)
+
+    async def status_rows(self, notebook_id: uuid.UUID) -> Sequence[Row[Any]]:
+        """Just the columns a poller needs, for every source in a notebook.
+
+        Five columns rather than whole ORM objects: this is the one endpoint a
+        frontend calls on a timer, so it must not drag `metadata_json` and every
+        other wide column across the wire once a second. Unpaged on purpose — the
+        caller is watching the whole notebook settle, and a paged poll could show
+        "done" while a source on page 2 was still processing.
+        """
+        query = (
+            select(
+                Source.id,
+                Source.status,
+                Source.chunk_count,
+                Source.error_message,
+                Source.updated_at,
+            )
+            .where(Source.notebook_id == notebook_id)
+            .order_by(Source.updated_at.desc(), Source.id.desc())
+        )
+        result = await self.db_session.execute(query)
+        return result.all()
 
     async def list_for_notebook(self, notebook_id: uuid.UUID) -> Sequence[Source]:
         """Return all sources for a notebook, newest first.
