@@ -109,7 +109,7 @@ class PdfLoader(LoaderProtocol):
             return LoadedDocument(
                 source_id=metadata.source_id,
                 blocks=blocks,
-                title=_document_title(document, blocks),
+                title=_document_title(document, blocks, metadata.filename),
                 page_count=document.page_count,
                 warnings=warnings,
             )
@@ -147,14 +147,21 @@ class PdfLoader(LoaderProtocol):
         return blocks, warnings
 
 
-def _document_title(document: pymupdf.Document, blocks: list[ContentBlock]) -> str | None:
-    """Embedded metadata title, falling back to the first heading in the document.
+def _document_title(
+    document: pymupdf.Document, blocks: list[ContentBlock], filename: str
+) -> str:
+    """Embedded metadata title, else the first heading, else the filename.
 
     PDF metadata titles are frequently the authoring tool's leftovers
     ("Microsoft Word - draft3.docx"), so an obvious filename echo is discarded in
     favour of what the document's own first heading says.
+
+    The filename is the last resort, as it already is in the text and web loaders,
+    because the title is the root `section_path` for content no heading governs
+    (chunk-metadata-contract: never empty for pdf). A PDF with no usable metadata
+    and no heading at all is exactly the flat document that needs that root most.
     """
     embedded = (document.metadata or {}).get("title", "").strip()
     if embedded and not embedded.lower().endswith((".docx", ".doc", ".pdf", ".tex")):
         return embedded
-    return markdown.first_heading(blocks)
+    return markdown.first_heading(blocks) or filename

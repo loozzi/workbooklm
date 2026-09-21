@@ -9,9 +9,15 @@ in [README.md](README.md)): infrastructure, config, storage, migrations, auth, `
 and the sources API are implemented, and ingestion is being written now on `feature/ingestion` —
 `rag/ingestion/` has the loader protocol, the PDF/text/web loaders, the baseline
 `RecursiveChunker`, and `IngestionService` wired end to end into `workers/ingestion_worker.py`.
-`rag/retrieval/` has `EmbeddingService` and `VectorStore`; the rest of it, plus `rag/generation/`,
-`eval/` and `scripts/`, are still empty placeholder files. An empty file there is a planned module,
-not a bug.
+`rag/retrieval/` has `EmbeddingService`, `VectorStore`, `SparseEncoder`, the LLM-backed condenser
+and rewriter, and `RetrievalPipeline`; no reranker is implemented, so `rerank_strategy` must stay
+`"none"`. `rag/generation/` has `GenerationService` (one streamed provider call, `[n]` markers
+parsed back into citations) and `CitationVerifier`; `summarizer.py` and the summary route are
+still empty. `services/rag_answers.py` is the entry point that wires the two together behind the
+chat gateway, and `api/app.py` falls back to `PlaceholderAnswerEngine` when no chat model can be
+built. `scripts/` is still empty. `eval/` scores retrieval end to end (`run_eval.py` → result JSON,
+`compare.py` → paired bootstrap + §9 gates); the judge metrics (`metrics/faithfulness.py`,
+`judge/`) are still unwritten. An empty file is a planned module, not a bug.
 
 ## Commands
 
@@ -19,7 +25,7 @@ Everything Python lives in `src/` (that is where `pyproject.toml` and the uv ven
 `eval/`, `scripts/` and `ruff.toml` sit at the repo root. `make help` lists all targets.
 
 ```bash
-make up            # create src/.env, uv sync, start Postgres/Redis/Qdrant/MinIO, wait for healthchecks
+make up            # create src/.env, uv sync, start Postgres/Redis/Qdrant/MinIO/Phoenix, wait for healthchecks
 make migrate       # alembic upgrade head
 make test          # full suite
 make lint          # ruff over src/, tests/, eval/, scripts/
@@ -54,7 +60,7 @@ The docs are the design's source of truth and are ahead of the code.
 > `src/rag/` depends on nothing else in the project. Everything else may depend on it.
 
 `rag/` imports no `fastapi`, no `sqlalchemy`, and nothing from `api/`, `workers/`, `services/` or
-`models/`. It takes plain Pydantic objects from `rag/schemas.py` and returns them; the caller owns
+`models/` — with one named exception, `services/llm/`, the shared LLM client (see Key seams). It takes plain Pydantic objects from `rag/schemas.py` and returns them; the caller owns
 all infrastructure. This is what lets `eval/`, `scripts/` and an API route exercise the identical
 retrieval code, so an offline quality number describes production. `workers/` is the only place
 `rag/` meets infrastructure. Never pass an ORM object across the `rag/` boundary — map it in the
@@ -81,6 +87,10 @@ These are rules, not preferences (`docs/software-architecture.md` §10):
 7. Every route except `/health` and `/live` declares one of the auth dependencies (`CurrentUser`,
    `AdminUser`, `OwnedNotebook`). An unauthenticated route fails silently — it just works for
    everyone — so this is the one thing to double-check when adding a router.
+8. Every Qdrant search filters on `notebook_id` inside Qdrant — every leg, each RRF prefetch
+   included — and `source_ids` narrows the same query (`VectorStore._scope_filter`, D29). Never
+   filter retrieved chunks in Python: it breaks top-k silently. Points are stamped with
+   `notebook_id` at upsert; ones ingested before that stamp existed match nothing until re-ingested.
 
 ### Key seams
 
@@ -110,6 +120,25 @@ These are rules, not preferences (`docs/software-architecture.md` §10):
   and `load()` parses whatever was archived. Adding a method is a branch in `fetch()` plus an
   enum member, never a new loader class — the loader still returns one `LoadedDocument`, and
   the guards (address blocklist, size cap, redirect cap) must apply to every method (D25).
+- `src/services/llm/` — the one door to a chat model (`architecture.md` §8.3, D27): `LLMClient`
+  times, prices and records every call into an injected `UsageSink`, through `ainvoke` or
+  `astream` — a caller that needs tokens must not hold the chat model itself, or its call leaves
+  no ledger row. Provider quirks (OpenAI's `stream_usage`, Ollama's `num_predict`) live in
+  `factory.py`, never on the wrapper's signature. A model missing from `pricing.py` records
+  `cost_usd=None`, which reads as "unpriced" rather than as free — add the row, do not guess. It is shared by `api/`,
+  `workers/`, `eval/` **and `rag/`** — the only `services/` package `rag/` may import. The exception
+  holds only while the package stays a leaf: no FastAPI, no SQLAlchemy, no import from `api/`,
+  `workers/`, `models/` or another `services/` module, and no `get_settings()` call (taking a
+  `Settings` argument is fine). Whatever it imports, `rag/` and therefore `eval/` import too. Inside
+  `rag/`, take the client as a constructor argument rather than building it, so tests pass a fake.
+- `src/common/tracing.py` — the only module that turns tracing on, and the twin of
+  `common/logging.py`: the entry point calls `configure_tracing`, `rag/` never imports it.
+  OpenInference instruments `langchain_core` globally, so every LLM and embedding call is
+  traced with **no change inside `rag/`** (D36) — never add a tracer argument or a decorator
+  there. `operation_span` is the one span per unit of work that groups those calls into a
+  single trace (`chat.answer` in `ChatRunner._run`, `ingest.source` in the worker); it is a
+  no-op when tracing is off and works in both `with` and `async with`. Phoenix's endpoint and
+  key are passed from `Settings`, never read by `phoenix.otel` from its own env vars.
 - `src/services/identity.py` — the word "Firebase" stays in this file. `DevIdentityVerifier` accepts
   `dev:<email>` (and `dev-expired:<email>` to test the refresh path), which is what keeps the suite
   and CLIs free of a network and a Firebase project.
@@ -117,8 +146,10 @@ These are rules, not preferences (`docs/software-architecture.md` §10):
 ### Interfaces are `typing.Protocol`
 
 Written today: `LoaderProtocol` (`rag/ingestion/loaders/base.py`), `ChunkerProtocol`
-(`rag/ingestion/chunkers/base.py`), `IdentityVerifier` (`services/identity.py`). `RerankerProtocol`
-and `UsageSink` are specified in the docs but not written yet. There is **no** `ObjectStorageProtocol`
+(`rag/ingestion/chunkers/base.py`), `RerankerProtocol` (`rag/retrieval/reranker.py`),
+`QueryCondenserProtocol` (`rag/retrieval/query_condenser.py`),
+`QueryRewriterProtocol` (`rag/retrieval/query_rewriter.py`), `IdentityVerifier`
+(`services/identity.py`) and `UsageSink` (`services/llm/usage.py`). There is **no** `ObjectStorageProtocol`
 — object storage is one concrete boto3 class (`services/storage.py`), because MinIO and S3 differ by
 an endpoint setting rather than by behavior.
 

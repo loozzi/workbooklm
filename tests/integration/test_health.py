@@ -13,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from api.app import create_app
+from api.dependencies import MANAGED_CLIENTS
 from config import Settings, get_settings
 
 
@@ -59,7 +60,7 @@ def test_live_ignores_dependencies(settings: Settings) -> None:
 
 def test_health_reports_every_dependency_by_name(app_client: TestClient) -> None:
     body = app_client.get("/health").json()
-    assert set(body["dependencies"]) == {"postgres", "qdrant", "storage"}
+    assert set(body["dependencies"]) == set(MANAGED_CLIENTS)
 
 
 def test_health_is_200_ok_only_when_all_dependencies_answer(
@@ -91,7 +92,7 @@ def test_one_dead_dependency_makes_health_503_not_a_blanket_200(
         assert body["status"] == "degraded"
         assert body["dependencies"]["qdrant"] == "down"
         # Postgres and storage are judged on their own, not tarred with Qdrant's brush.
-        assert set(body["dependencies"]) == {"postgres", "qdrant", "storage"}
+        assert set(body["dependencies"]) == set(MANAGED_CLIENTS)
 
 
 def test_app_boots_even_when_a_dependency_is_unreachable(settings: Settings) -> None:

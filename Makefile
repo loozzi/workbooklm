@@ -16,7 +16,9 @@ API_PORT ?= 8000
 
 .DEFAULT_GOAL := help
 
-.PHONY: help up down restart ps logs migrate revision test lint api clean nuke env sync
+# `eval` is also the name of a directory here, so without .PHONY make would call the
+# target up to date and run nothing. The same is true of any target named after a path.
+.PHONY: help up down restart ps logs migrate revision test lint eval compare api clean nuke env sync
 
 help: ## Show this help
 	@echo "WorkbookLM — make targets"
@@ -25,6 +27,7 @@ help: ## Show this help
 		| awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-10s\033[0m %s\n", $$1, $$2}'
 	@echo
 	@echo "Cold start from a fresh clone: make up && make migrate && make test"
+	@echo "Traces: set WORKBOOKLM_TRACING__ENABLED=true in src/.env, then http://localhost:6006"
 
 # A file target with no prerequisites is built only when the file is missing, which
 # is exactly the guarantee wanted here: a developer's .env is never overwritten.
@@ -40,7 +43,7 @@ sync: ## Install Python dependencies into src/.venv
 		exit 1; }
 	cd src && uv sync --all-groups
 
-up: $(ENV_FILE) sync ## Start Postgres, Redis, Qdrant, MinIO — waits until all are healthy
+up: $(ENV_FILE) sync ## Start Postgres, Redis, Qdrant, MinIO, Phoenix — waits until all are healthy
 	@command -v docker >/dev/null || { echo "docker is not installed"; exit 1; }
 	$(COMPOSE) up -d --wait
 
@@ -68,6 +71,22 @@ test: ## Run the test suite (integration tests skip when the stack is down)
 
 lint: ## Lint src/, tests/, eval/ and scripts/
 	uv run --project src ruff check .
+
+# From the repo root, not src/: `eval/` sits beside src/ and `-m` resolves it from the
+# working directory, while `--project src` is what supplies the venv. Needs Qdrant and
+# the embedding provider up; the first run ingests the frozen corpus (minutes), later
+# runs with the same chunking config reuse that collection (seconds).
+eval: $(ENV_FILE) ## Score the eval dataset: make eval config=c.json out=r.json reingest=1
+	uv run --project src python -m eval.run_eval \
+		$(if $(config),--config $(config)) $(if $(out),--output $(out)) \
+		$(if $(reingest),--reingest) $(if $(concurrency),--concurrency $(concurrency))
+
+# Exit status is the gate verdict (0 pass, 1 a hard gate failed, 2 not comparable), so
+# this target fails the build on a blocked change rather than printing a table nobody reads.
+compare: ## Compare two eval result files: make compare base=baseline.json new=run.json
+	@[ -n "$(base)" ] && [ -n "$(new)" ] || { \
+		echo "usage: make compare base=<result.json> new=<result.json>"; exit 1; }
+	uv run --project src python -m eval.compare $(base) $(new)
 
 api: ## Run the API with reload: make api port=8080 host=0.0.0.0
 	cd src && WORKBOOKLM_API_HOST=$(or $(host),$(API_HOST)) WORKBOOKLM_API_PORT=$(or $(port),$(API_PORT)) \

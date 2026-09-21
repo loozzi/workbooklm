@@ -70,6 +70,8 @@ Chunk IDs are `uuid5(source_id + chunk_index)` (`architecture.md` §11, D4). Chu
 
 A retrieved chunk counts as relevant if its `[char_start, char_end)` range overlaps an evidence span by at least `min_overlap_chars` (default 50). Chunks already carry `char_start` / `char_end` in their Qdrant payload (`architecture.md` §4.2), so no new data is required — only a resolution step in the harness. Labels then survive any re-chunking, and the same dataset can score two chunking strategies fairly.
 
+**What the offsets index.** Both `evidence` spans and chunk ranges are offsets into the document's **canonical text**, `LoadedDocument.canonical()`: every `block.text` verbatim, in order, joined by `"\n\n"`. It depends only on the loader, so with a deterministic loader and a frozen corpus it is the same string under every chunker — which is what makes a label survive re-chunking. Chunkers record each chunk's `[char_start, char_end)` while cutting it, never afterwards with `canonical.find(chunk.text)`: a re-joined chunk is not a substring of the source, and repeated text (running headers, a table header repeated on each piece) would resolve to the wrong occurrence. A chunk's range covers its source, not its exact text — a table piece's repeated caption and header are not inside it; carried-over overlap is. Mark spans with `scripts/test/canonical_text.py`, which prints the canonical text with offsets and lists every occurrence of a phrase.
+
 `source_chunk_ids` is retained as a cached, derived convenience field, regenerated whenever the chunking config changes. It is never the source of truth.
 
 ### 3.2 Entry schema
@@ -173,7 +175,7 @@ Abstention is detected by the judge, not by string matching on "I don't know" �
 
 ### 4.4 Operational
 
-Recorded on every run so quality changes are never evaluated without their cost: `p50` / `p95` latency for `rewrite_ms`, `search_ms`, `rerank_ms`, `generate_ms`; total tokens in/out; estimated USD; and for Phase 8, `graph_traverse_ms` and extraction cost per document.
+Recorded on every run so quality changes are never evaluated without their cost: `p50` / `p95` latency for `condense_ms` (0 on single-turn items), `rewrite_ms`, `search_ms`, `rerank_ms`, `generate_ms`; total tokens in/out; estimated USD; and for Phase 8, `graph_traverse_ms` and extraction cost per document.
 
 A configuration that gains 0.02 precision for 3× latency is a regression. Only reporting both makes that visible.
 
@@ -242,7 +244,7 @@ eval/
 │   └── resolve.py              Evidence spans → chunk IDs (§3.1)
 ├── judge/
 │   ├── rubrics.py              Prompt templates
-│   └── client.py               Pinned model, temp 0, retry; wraps rag/llm LLMClient
+│   └── client.py               Pinned model, temp 0, retry; wraps services/llm LLMClient
 ├── run_eval.py                 Entrypoint
 ├── compare.py                  Paired comparison + bootstrap CI
 └── results/                    Versioned result JSON

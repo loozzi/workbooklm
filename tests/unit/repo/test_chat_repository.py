@@ -1,0 +1,199 @@
+# /tests/unit/repo/test_chat_repository.py
+"""ChatRepository: writing a turn, reading history back, counting citations.
+
+"History reloads with citations intact" is the acceptance criterion, and the honest
+test of it is a *second* session object reading what the first one wrote — an
+assertion against the objects still in the identity map would pass even if nothing
+had been persisted at all.
+"""
+
+import uuid
+
+import pytest
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from models.chat import ChatRole
+from models.notebook import Notebook
+from models.source import Source, SourceStatus, SourceType
+from models.user import User
+from repo.chat import ChatRepository, CitationDraft
+
+
+@pytest.fixture
+async def notebook(session: AsyncSession) -> Notebook:
+    user = User(email=f"{uuid.uuid4().hex}@example.com", firebase_uid=uuid.uuid4().hex)
+    session.add(user)
+    await session.flush()
+    notebook = Notebook(user_id=user.id, name="Notebook")
+    session.add(notebook)
+    await session.commit()
+    return notebook
+
+
+@pytest.fixture
+async def source(session: AsyncSession, notebook: Notebook) -> Source:
+    source = Source(
+        notebook_id=notebook.id,
+        filename="paper.pdf",
+        source_type=SourceType.PDF,
+        status=SourceStatus.PROCESSED,
+        content_hash=uuid.uuid4().hex * 2,
+        file_size_bytes=10,
+        storage_key=f"{notebook.id}/{uuid.uuid4()}/paper.pdf",
+    )
+    session.add(source)
+    await session.commit()
+    return source
+
+
+@pytest.fixture
+def repo(session: AsyncSession) -> ChatRepository:
+    return ChatRepository(session)
+
+
+def a_citation(source: Source, *, ordinal: int = 1, chunks: int = 2) -> CitationDraft:
+    return CitationDraft(
+        ordinal=ordinal,
+        claim="The model scored 91.2.",
+        confidence=0.87,
+        verified=True,
+        chunks=[(uuid.uuid4(), source.id) for _ in range(chunks)],
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_turn_survives_a_brand_new_session(
+    engine: AsyncEngine, session: AsyncSession, repo: ChatRepository,
+    notebook: Notebook, source: Source,
+) -> None:
+    """The reload test: written by one session, read by another that shares nothing."""
+    chat = await repo.create_session(notebook.id, title="Benchmarks")
+    await repo.append_user_message(chat, "What did it score?")
+    await repo.append_assistant_message(
+        chat,
+        "It scored 91.2 [1].",
+        model_name="claude-sonnet-5",
+        citations=[a_citation(source)],
+    )
+    await session.commit()
+
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as fresh:
+        history = await ChatRepository(fresh).load_history(chat.id)
+
+    assert [message.role for message in history] == [ChatRole.USER, ChatRole.ASSISTANT]
+    answer = history[1]
+    assert answer.model_name == "claude-sonnet-5"
+    assert [citation.claim for citation in answer.citations] == ["The model scored 91.2."]
+    assert len(answer.citations[0].chunks) == 2
+    assert answer.citations[0].chunks[0].source_id == source.id
+
+
+@pytest.mark.asyncio
+async def test_history_is_oldest_first_and_citations_keep_their_numbering(
+    repo: ChatRepository, notebook: Notebook, source: Source, session: AsyncSession
+) -> None:
+    """[2] must still be [2] after a reload, whatever order the rows come back in."""
+    chat = await repo.create_session(notebook.id)
+    await repo.append_user_message(chat, "first")
+    await repo.append_assistant_message(
+        chat,
+        "second",
+        model_name="m",
+        citations=[a_citation(source, ordinal=2), a_citation(source, ordinal=1)],
+    )
+    await session.commit()
+
+    history = await repo.load_history(chat.id)
+
+    assert [message.content for message in history] == ["first", "second"]
+    assert [citation.ordinal for citation in history[1].citations] == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_a_user_message_carries_no_citations(
+    repo: ChatRepository, notebook: Notebook, session: AsyncSession
+) -> None:
+    chat = await repo.create_session(notebook.id)
+    await repo.append_user_message(chat, "a question")
+    await session.commit()
+
+    history = await repo.load_history(chat.id)
+
+    assert history[0].citations == []
+    assert history[0].model_name is None
+
+
+@pytest.mark.asyncio
+async def test_sessions_are_listed_newest_first_within_their_notebook(
+    repo: ChatRepository, notebook: Notebook, session: AsyncSession
+) -> None:
+    other_notebook = Notebook(user_id=notebook.user_id, name="Elsewhere")
+    session.add(other_notebook)
+    await session.flush()
+    mine = [await repo.create_session(notebook.id, title=f"s{index}") for index in range(2)]
+    await repo.create_session(other_notebook.id, title="not mine")
+    await session.commit()
+
+    scope = repo.in_notebook(notebook.id)
+    listed = await repo.list_page(scope, limit=10, offset=0)
+
+    assert {chat.id for chat in listed} == {chat.id for chat in mine}
+    assert await repo.count(scope) == 2
+
+
+@pytest.mark.asyncio
+async def test_most_cited_sources_ranks_them(
+    repo: ChatRepository, notebook: Notebook, session: AsyncSession, source: Source
+) -> None:
+    """The feature a JSON column cannot serve: cited-ness as a query."""
+    quiet = Source(
+        notebook_id=notebook.id,
+        filename="quiet.pdf",
+        source_type=SourceType.PDF,
+        status=SourceStatus.PROCESSED,
+        content_hash=uuid.uuid4().hex * 2,
+        file_size_bytes=10,
+        storage_key=f"{notebook.id}/{uuid.uuid4()}/quiet.pdf",
+    )
+    session.add(quiet)
+    await session.flush()
+
+    chat = await repo.create_session(notebook.id)
+    await repo.append_assistant_message(
+        chat,
+        "answer",
+        model_name="m",
+        citations=[
+            a_citation(source, ordinal=1, chunks=3),
+            CitationDraft(
+                ordinal=2,
+                claim="quiet claim",
+                confidence=0.5,
+                verified=False,
+                chunks=[(uuid.uuid4(), quiet.id)],
+            ),
+        ],
+    )
+    await session.commit()
+
+    ranked = await repo.most_cited_sources(notebook.id)
+
+    assert ranked == [(source.id, 3), (quiet.id, 1)]
+
+
+@pytest.mark.asyncio
+async def test_citation_counting_ignores_other_notebooks(
+    repo: ChatRepository, notebook: Notebook, session: AsyncSession, source: Source
+) -> None:
+    """Scoped by notebook, or one busy notebook decides every other one's ranking."""
+    elsewhere = Notebook(user_id=notebook.user_id, name="Elsewhere")
+    session.add(elsewhere)
+    await session.flush()
+    their_chat = await repo.create_session(elsewhere.id)
+    await repo.append_assistant_message(
+        their_chat, "answer", model_name="m", citations=[a_citation(source, chunks=5)]
+    )
+    await session.commit()
+
+    assert await repo.most_cited_sources(notebook.id) == []

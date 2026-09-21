@@ -26,6 +26,8 @@ ADMIN_LAST_ACTIVE = "ADMIN_LAST_ACTIVE"
 NOTEBOOK_NOT_FOUND = "NOTEBOOK_NOT_FOUND"
 
 SOURCE_NOT_FOUND = "SOURCE_NOT_FOUND"
+CHAT_SESSION_NOT_FOUND = "CHAT_SESSION_NOT_FOUND"
+CHAT_THREAD_NOT_FOUND = "CHAT_THREAD_NOT_FOUND"
 SOURCE_TOO_LARGE = "SOURCE_TOO_LARGE"
 SOURCE_UNSUPPORTED_TYPE = "SOURCE_UNSUPPORTED_TYPE"
 SOURCE_LIMIT_REACHED = "SOURCE_LIMIT_REACHED"
@@ -33,7 +35,10 @@ SOURCE_DUPLICATE = "SOURCE_DUPLICATE"
 SOURCE_UNAVAILABLE = "SOURCE_UNAVAILABLE"
 SOURCE_LENGTH_REQUIRED = "SOURCE_LENGTH_REQUIRED"
 SOURCE_UPLOAD_FAILED = "SOURCE_UPLOAD_FAILED"
-SOURCE_NOT_FAILED = "SOURCE_NOT_FAILED"
+# Re-ingest is allowed from any terminal state, so the 409 is about a job already
+# in flight rather than about the source "not being failed" — a client branches on
+# this code to disable its button, and the old name described the wrong rule.
+SOURCE_IN_PROGRESS = "SOURCE_IN_PROGRESS"
 
 
 class ErrorDetail(BaseModel):
@@ -79,9 +84,13 @@ async def api_error_handler(request: Request, exc: Exception) -> JSONResponse:
     log.info("api.error", code=exc.code, status_code=exc.status_code)
     return JSONResponse(
         status_code=exc.status_code,
+        # exclude_none so the envelope stays `{"code", "message"}` unless there is
+        # something in `details` to say. A key that is always present and almost
+        # always null teaches clients to ignore it, which is the opposite of why it
+        # exists.
         content=ErrorResponse(
             error=ErrorDetail(code=exc.code, message=exc.message, details=exc.details)
-        ).model_dump(),
+        ).model_dump(exclude_none=True),
     )
 
 

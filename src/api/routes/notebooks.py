@@ -6,12 +6,23 @@ from datetime import datetime
 from fastapi import APIRouter, status
 from pydantic import BaseModel, ConfigDict, Field
 
-from api.auth import CurrentUser, OwnedNotebook, record_admin_action, visible_notebooks
-from api.dependencies import PageParamsDep, SessionDep, SettingsDep
+from api.auth import (
+    CurrentUser,
+    OwnedNotebook,
+    record_notebook_deletion,
+    visible_notebooks,
+)
+from api.dependencies import (
+    PageParamsDep,
+    SessionDep,
+    SettingsDep,
+    StorageDep,
+    VectorStoreDep,
+)
 from api.errors import ErrorResponse
 from common.pagination import Page
-from models.admin_action import AdminActionTarget, AdminActionType
 from repo.notebooks import NotebookDep
+from services.storage import ObjectStorage
 
 router = APIRouter(tags=["notebooks"])
 
@@ -165,27 +176,33 @@ async def delete_notebook(
     notebook_repo: NotebookDep,
     session: SessionDep,
     settings: SettingsDep,
+    vector_store: VectorStoreDep,
+    storage: StorageDep,
 ) -> None:
-    """Delete a specific notebook owned by the current user.
+    """Delete a notebook and everything it owns, in all three stores.
 
-    Phase 3: the notebook's sources cascade in Postgres, but its Qdrant collection
-    (`notebook_{id}`) and its object-storage prefix (`{notebook_id}/`) do not — both
-    have to be dropped here once those stores hold anything.
+    Postgres cascades to sources on its own (FK ON DELETE CASCADE); Qdrant and MinIO
+    have no idea the notebook exists, so this handler asks each of them.
+
+    **The external stores go first and the row is committed last.** The two failure
+    modes are not symmetric: a row that outlives its blobs is a delete the client can
+    simply repeat — both external deletes are no-ops on an empty store, so the retry
+    converges — while blobs and points that outlive their row are unreachable, since
+    nothing left in Postgres names the collection or the prefix to sweep. This is the
+    delete-side mirror of the upload order in architecture.md §4.3 (object first, row
+    second), and for the same reason: never leave the invisible half behind.
     """
-    # Called unconditionally and with no role check of our own: record_admin_action
-    # writes nothing when target_owner_id is the actor's own id, so an ordinary owner
-    # deleting their own notebook produces no row. Keeping the "is this mine?"
-    # question inside auth.py is the whole point of routing it through that helper.
-    await record_admin_action(
-        session,
-        settings,
-        admin=current_user,
-        action=AdminActionType.DELETE_NOTEBOOK,
-        target_type=AdminActionTarget.NOTEBOOK,
-        target_id=notebook.id,
-        target_owner_id=notebook.user_id,
-        detail={"notebook_name": notebook.name},
-    )
+    # Called unconditionally and with no role check of our own: the helper writes
+    # nothing when the target owner is the actor, so an ordinary owner deleting their
+    # own notebook produces no row. Keeping the "is this mine?" question inside
+    # auth.py is the whole point of routing it through there.
+    await record_notebook_deletion(session, settings, admin=current_user, notebook=notebook)
+    # Dropping the collection rather than deleting its points: the notebook owns it
+    # outright (D7). Both calls tolerate a store that holds nothing for this notebook,
+    # which is the common case for a notebook deleted before its first ingest.
+    await vector_store.delete_notebook(notebook.id)
+    await storage.delete_prefix(ObjectStorage.prefix_for(notebook.id))
+
     await notebook_repo.delete(notebook)
     # One commit for both writes. Committing inside the repository would let the
     # notebook disappear while the audit row explaining it did not, and an audit log

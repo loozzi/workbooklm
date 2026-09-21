@@ -22,6 +22,7 @@ from api.errors import (
 )
 from config import Settings
 from models.admin_action import AdminAction, AdminActionTarget, AdminActionType
+from models.chat import ChatSession
 from models.notebook import Notebook
 from models.source import Source
 from models.user import User, UserRole
@@ -169,6 +170,29 @@ async def owned_notebook(
 OwnedNotebook = Annotated[Notebook, Depends(owned_notebook)]
 
 
+async def record_notebook_deletion(
+    session: AsyncSession, settings: Settings, *, admin: User, notebook: Notebook
+) -> AdminAction | None:
+    """Audit one notebook deletion — or decline to, when it is the owner's own.
+
+    A named wrapper rather than eight keyword arguments at the call site: the caller
+    is a delete handler, and the question it should be answering is "what does
+    deleting mean in three stores?", not "which AdminActionTarget goes with which
+    AdminActionType?". Wrong pairing there is silent — the row is written, just
+    describing the wrong thing.
+    """
+    return await record_admin_action(
+        session,
+        settings,
+        admin=admin,
+        action=AdminActionType.DELETE_NOTEBOOK,
+        target_type=AdminActionTarget.NOTEBOOK,
+        target_id=notebook.id,
+        target_owner_id=notebook.user_id,
+        detail={"notebook_name": notebook.name},
+    )
+
+
 def visible_notebooks(user: User) -> Select[tuple[Notebook]]:
     """The notebooks `user` may see, as a statement for the caller to execute.
 
@@ -192,6 +216,18 @@ def visible_sources(user: User) -> Select[tuple[Source]]:
     than in `repo.sources` per the no-user_id-comparison-outside-auth rule.
     """
     return select(Source).join(Notebook, Notebook.id == Source.notebook_id).where(
+        Notebook.user_id == user.id
+    )
+
+
+def visible_chat_sessions(user: User) -> Select[tuple[ChatSession]]:
+    """The chat sessions `user` may see, as a statement for the caller to execute.
+
+    A session inherits ownership from its notebook exactly as a source does (D18),
+    so this is the same join, kept here for the same reason: `user_id` is compared
+    in one file, and sharing will change this line and `owned_notebook` together.
+    """
+    return select(ChatSession).join(Notebook, Notebook.id == ChatSession.notebook_id).where(
         Notebook.user_id == user.id
     )
 

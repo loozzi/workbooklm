@@ -22,6 +22,7 @@ from pathlib import Path
 import structlog
 from arq import Retry
 
+from common.tracing import operation_span
 from config import Settings
 from models.ingestion_job import IngestionJob, IngestionJobStatus
 from models.source import Source, SourceStatus, SourceType
@@ -73,7 +74,13 @@ async def ingest_source(ctx, source_id: str) -> None:
     ):
         log.error("ingest.context_incomplete")
         raise ValueError("One or more required components are not available in the context.")
-    async with database.session() as db_session:
+    # One span per attempt, so the embedding calls this job makes arrive as one
+    # trace rather than as hundreds of loose spans with nothing saying which source
+    # they belong to. A no-op when tracing is off; see common/tracing.py.
+    async with operation_span(
+        "ingest.source",
+        **{"workbooklm.source_id": source_id, "workbooklm.job_try": str(ctx.get("job_try", 1))},
+    ), database.session() as db_session:
         source_repo = SourceRepository(db_session)
         ingestion_job_repo = IngestionJobRepository(db_session)
         source = await source_repo.get_source_by_id(uuid.UUID(source_id))

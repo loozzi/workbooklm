@@ -22,6 +22,8 @@ The codebase has one architectural rule, and it is the rule everything else is b
 
 > **`src/rag/` depends on nothing else in the project. Everything else may depend on it.**
 
+*One named exception: `rag/` may import `src/services/llm/`, the LLM client every caller shares (§7.4, `architecture.md` D27). It is allowed only while that package stays a leaf.*
+
 ```mermaid
 graph TB
     subgraph Entry Points
@@ -88,16 +90,17 @@ src/
 ├── models/            SQLAlchemy ORM: User, AdminAction, Notebook, Source, IngestionJob, Chat*
 ├── services/          Thin infra wrappers, no business logic
 │                        database.py · storage.py · queue.py · identity.py
+│   └── llm/             the only door to a provider, shared with rag/ (D27):
+│                          client.py · pricing.py · schemas.py · usage.py · factory.py
 │
 ├── rag/               ◆ THE ENGINE
 │   ├── ingestion/       service.py orchestrates: load → chunk → embed → upsert
 │   │   ├── loaders/       PDF · web · text        (LoaderProtocol)
 │   │   └── chunkers/      structural · recursive · table · semantic (ChunkerProtocol)
-│   ├── retrieval/       pipeline.py: rewrite → hybrid search → fuse → rerank
-│   │                      query_rewriter · hybrid_search · reranker · embeddings
+│   ├── retrieval/       pipeline.py: condense → rewrite → hybrid search → fuse → rerank
+│   │                      query_condenser · query_rewriter · hybrid_search · reranker · embeddings
 │   ├── generation/      service.py → LLM → structured citations
 │   │                      verifier.py · summarizer.py · prompts/
-│   ├── llm/             the only door to a provider: client.py · pricing.py · schemas.py
 │   ├── graph/           ◇ Phase 8 — extractor · resolver · store · retriever
 │   └── schemas.py       Pydantic I/O boundary: Chunk, ScoredChunk, CitedAnswer…
 │
@@ -124,7 +127,7 @@ Seven protocols carry the extensibility of the system. Each exists because somet
 | `RerankerProtocol` | `rerank(query, chunks, top_k) -> list[ScoredChunk]` | Cohere (cloud), bge (local) | Cost/latency/quality tradeoff, decided per deployment |
 | `ObjectStorageProtocol` | `upload · download · delete · delete_prefix` | MinIO, S3, filesystem | Dev/prod parity without code changes |
 | `GraphStoreProtocol` *(P8)* | `upsert_* · neighborhood · communities` | Neo4j | Keeps the engine free of Cypher specifics; makes the graph mockable in tests |
-| `UsageSink` | `record(LLMUsage) -> None` | in-memory list (default), eval collector, null | Lets `rag/` report what every LLM call cost without knowing that a database exists |
+| `UsageSink` | `record(LLMUsage) -> None` | in-memory list (default), eval collector, null | Lets `LLMClient` (`services/llm/`) report what every LLM call cost without knowing that a database exists |
 | `IdentityVerifier` | `verify(token) -> VerifiedIdentity` | Firebase, dev | Keeps the word "Firebase" inside one file, so swapping providers is one implementation. The dev variant is what lets the whole test suite and the CLI run with no network and no Firebase project |
 
 These are **structural** protocols (`typing.Protocol`), not abstract base classes. Implementations do not inherit from anything; they simply have the right shape. This keeps the concrete classes independent of the interface module and makes test doubles trivial — any object with the right methods works.
@@ -205,9 +208,9 @@ Detail: `architecture.md` §8.1–8.2, §7.2, `design.md` §14.
 
 ### 7.4 Cost
 
-Every provider call in the system goes through one wrapper, `rag/llm/client.py`, which times the call, prices it from a versioned table in code, logs it, and hands an `LLMUsage` record to a `UsageSink`. One door means coverage is a structural property: a component cannot reach a model without being counted.
+Every provider call in the system goes through one wrapper, `LLMClient` in `services/llm/`, which times the call, prices it from a versioned table in code, logs it, and hands an `LLMUsage` record to a `UsageSink`. One door means coverage is a structural property: a component cannot reach a model without being counted.
 
-The sink exists because of the dependency rule. `rag/` produces usage records; it does not store them. The API route, the worker, and the eval harness each decide where those records go — the `llm_calls` table for the first two, a run result file for the third. This is the same shape as error translation in §7.1: the engine reports a fact, and the caller decides what that fact means in its context.
+The wrapper lives in `services/llm/` and is shared by every caller, the engine included: `rag/` imports it directly, the one named exception to the dependency rule (§2, `architecture.md` D27). That is safe only while the package stays a leaf — no framework, no ORM, no other application package — because whatever it imports, `rag/` and `eval/` inherit. The sink keeps the rest of the rule intact: `LLMClient` produces usage records; it does not store them. The API route, the worker, and the eval harness each decide where those records go — the `llm_calls` table for the first two, a run result file for the third. This is the same shape as error translation in §7.1: the engine reports a fact, and the caller decides what that fact means in its context.
 
 Scope today is text generation only. Embeddings and reranking run locally and cost nothing; when they stop being free they become additional operations behind the same interface.
 
@@ -271,13 +274,14 @@ Detail: `architecture.md` §5.5, §5.6, `design.md` §7.4.
 
 Rules that should fail a build, not a review comment:
 
-1. No import of `fastapi` or `sqlalchemy` under `src/rag/` — enforceable with an import-linter contract or a grep in CI.
+1. No import of `fastapi` or `sqlalchemy` under `src/rag/` — enforceable with an import-linter contract or a grep in CI. The same contract covers `src/services/llm/`, which `rag/` imports (D27): if that package gains either import, or any import from `api/`, `workers/`, `models/` or another `services/` module, the engine gains it too.
 2. No environment variable read outside `config.py`.
 3. No raw SQL; no string-interpolated Cypher — parameterized queries only.
 4. Chunk point IDs must stay deterministic; changing the ID scheme is a breaking change to idempotency and to the Qdrant ↔ Neo4j join.
 5. `rag/` functions accept and return types from `rag/schemas.py` — no ORM objects cross the boundary in either direction.
 6. No comparison of `user.role` and no comparison of a `user_id` outside `src/api/auth.py` — greppable, and the thing that keeps constraint 7 checkable.
 7. Every route except `/health` and `/live` declares one of the three auth dependencies. A route with none is a hole, not a public endpoint, and a test enumerates the app's routes to prove it.
+8. Every Qdrant search filters on `notebook_id` inside the engine, on every leg including each RRF prefetch, and a source subset is a filter on the same query (D29). Retrieved results are never filtered in Python — post-filtering shrinks top-k without any signal. `tests/integration/test_notebook_scoping.py` fails if the notebook condition is dropped.
 
 Constraint 7 exists because the failure is silent: an unauthenticated route does not raise, log, or fail a test — it simply works for everyone. Enumerating routes is the only way that shows up before a user finds it.
 
@@ -295,7 +299,7 @@ Constraint 5 is the one most likely to erode: passing a `Source` ORM object into
 | Protocol signatures and service internals | `architecture.md` §5 |
 | Endpoints, payloads, SSE event formats | `architecture.md` §6 |
 | Compose file and `Settings` fields | `architecture.md` §7 |
-| Decision rationale (D1–D20) | `architecture.md` §11 |
+| Decision rationale (D1–D29) | `architecture.md` §11 |
 | Auth, roles, and the ownership boundary | `architecture.md` §5.6 |
 | Class diagrams | `design.md` §7 |
 | Runtime sequences and state machines | `design.md` §4–5 |

@@ -107,6 +107,35 @@ class EmbeddingSettings(BaseModel):
     dimensions: int = 1536
 
 
+class SparseEmbeddingSettings(BaseModel):
+    """BM25 sparse vectors, the second leg of hybrid retrieval (§4.2).
+
+    Separate from EmbeddingSettings rather than four more fields on it: BM25 runs
+    locally and statistically, so provider, base_url, api_key and dimensions are all
+    meaningless for it — a sparse vector has no fixed width. What it has instead is a
+    tokenizer, and that is what these knobs are.
+
+    `language` and `disable_stemmer` are stemmer and stopword choices. They are the
+    right defaults for an English corpus and the wrong ones for a Vietnamese one,
+    where an English stemmer truncates incorrectly and the stopword list matches
+    nothing — `disable_stemmer = True` is the safer setting for a mixed corpus, since
+    unstemmed BM25 still does what sparse is best at: exact matches on names, error
+    codes and identifiers. Changing either invalidates every stored sparse vector
+    (the indices are token hashes), so it means a re-ingest, not a restart.
+    """
+
+    enabled: bool = True
+    model: str = "Qdrant/bm25"
+    language: str = "english"
+    disable_stemmer: bool = False
+    # Where fastembed keeps the downloaded model. None leaves it to fastembed's
+    # default; a container that rebuilds often wants this on a mounted volume so the
+    # first ingest after every rebuild does not re-download.
+    cache_dir: str | None = None
+
+    _cache_dir_blank = field_validator("cache_dir", mode="before")(_blank_to_none)
+
+
 class LLMSettings(BaseModel):
     provider: Literal["openai", "ollama", "gemini"] = "openai"
     base_url: str | None = "https://api.openai.com/v1"
@@ -116,6 +145,26 @@ class LLMSettings(BaseModel):
     max_tokens: int = 4096
 
     _api_key_blank = field_validator("api_key", mode="before")(_blank_to_none)
+
+
+class ChatSettings(BaseModel):
+    """The chat gateway's own knobs.
+
+    `thread_ttl_seconds` is how long a finished thread stays readable in Redis. It
+    bounds what a client can recover after a disconnect — long enough to survive a
+    tunnel, a lock screen or a redeploy, short enough that abandoned threads leave on
+    their own. The transcript itself is in Postgres and is not affected by it.
+    """
+
+    thread_ttl_seconds: int = Field(default=3600, ge=60)
+    # How long shutdown waits for in-flight answers before cancelling them. Short
+    # enough not to hold a deploy up, long enough that an answer already streaming
+    # usually lands.
+    shutdown_grace_seconds: float = Field(default=5.0, ge=0)
+    # How long Stop waits for a run to wind up before cancelling it outright. The
+    # cooperative path keeps the partial answer; the cancel loses it, so this is the
+    # fallback, not the mechanism.
+    stop_grace_seconds: float = Field(default=5.0, ge=0)
 
 
 class AuthSettings(BaseModel):
@@ -195,6 +244,74 @@ class IngestionSettings(BaseModel):
         return self.max_file_size_mb * 1024 * 1024
 
 
+class InferenceSettings(BaseModel):
+    """The knobs of the read path: what gets retrieved, and how it gets answered.
+
+    Mirrors `rag.schemas.RetrievalConfig` and `rag.schemas.GenerationConfig` field for
+    field, the way `IngestionSettings` mirrors `ChunkConfig`. The duplication is the
+    price of enforced constraint 2 — `rag/` reads no environment of its own — and the
+    mapping lives at the entry point (`api/app.py`), which is also what lets `eval/`
+    drive the engine with a config no `.env` ever named.
+
+    Separate from `LLMSettings`, which says *which model* answers. These say what the
+    engine does around it, and they are the fields an experiment moves.
+    """
+
+    # Retrieval (rag.schemas.RetrievalConfig)
+    condense_history_max_tokens: int = 2000
+    rewrite_strategy: Literal["hyde", "multi-query", "none"] = "hyde"
+    multi_query_count: int = 3
+    dense_enabled: bool = True
+    dense_top_k: int = 10
+    sparse_enabled: bool = True
+    sparse_top_k: int = 10
+    fusion_strategy: Literal["rrf", "none"] = "rrf"
+    rrf_k: int = 60
+    rerank_strategy: Literal["cohere", "bge", "none"] = "none"
+    rerank_top_k: int = 5
+    rerank_threshold: float = 0.0
+    final_top_k: int = 10
+
+    # Generation (rag.schemas.GenerationConfig)
+    max_context_tokens: int = 6000
+    history_turns: int = 6
+    verify_citations: bool = True
+    verification_threshold: float = 0.75
+    # The tokenizer both budgets are counted in. One field, not two: a context budget
+    # and a history budget measured in different units would be incomparable, and
+    # nothing here is model-specific enough to justify the second knob.
+    tokenizer: str = "cl100k_base"
+
+
+class TracingSettings(BaseModel):
+    """Arize Phoenix: what each LLM call actually sent, and how long each step took.
+
+    Complements the two things already recorded rather than replacing either. The
+    `llm_calls` ledger (§8.3) answers "what did this cost?" and deliberately holds no
+    prompt or completion text; structlog answers "what happened?". Neither can show
+    the prompt a bad answer was generated from, or where the 9 seconds went across
+    condense → rewrite → search → generate. That is what a trace is for.
+
+    Off by default, and that is the honest default: the exporter would otherwise
+    retry against a collector that is not running on every machine that has never
+    heard of Phoenix. `make up` starts one, so turning it on locally is one flag.
+
+    `endpoint` is the Phoenix collector, not the UI — they happen to share a port in
+    the self-hosted image (6006), which is why the two are easy to confuse. Leave
+    `api_key` blank for a local instance; it is for a hosted Phoenix.
+    """
+
+    enabled: bool = False
+    endpoint: str = "http://localhost:6006"
+    # The Phoenix project. The process's role is appended by `configure_tracing`
+    # ("-api", "-worker", "-eval"), so two processes tracing the same notebook do not
+    # interleave into one unreadable stream.
+    project_name: str = "workbooklm"
+    api_key: str | None = None
+
+    _api_key_blank = field_validator("api_key", mode="before")(_blank_to_none)
+
+
 class LoggingSettings(BaseModel):
     """How every process in the system writes its logs.
 
@@ -262,11 +379,15 @@ class Settings(BaseSettings):
     qdrant: QdrantSettings = Field(default_factory=QdrantSettings)
     queue: QueueSettings = Field(default_factory=QueueSettings)
     embedding: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
+    sparse_embedding: SparseEmbeddingSettings = Field(default_factory=SparseEmbeddingSettings)
     llm: LLMSettings = Field(default_factory=LLMSettings)
+    inference: InferenceSettings = Field(default_factory=InferenceSettings)
+    chat: ChatSettings = Field(default_factory=ChatSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
     auth: AuthSettings = Field(default_factory=AuthSettings)
     ingestion: IngestionSettings = Field(default_factory=IngestionSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
+    tracing: TracingSettings = Field(default_factory=TracingSettings)
 
     @model_validator(mode="after")
     def _reject_dev_auth_in_production(self) -> "Settings":

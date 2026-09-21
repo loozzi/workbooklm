@@ -369,7 +369,7 @@ Steps 8 and 9 are in that order deliberately: the bytes exist before any row poi
 | **Actor** | End User |
 | **Priority** | Critical |
 | **Preconditions** | Notebook exists; at least 1 source with status "processed" |
-| **Postconditions** | Answer stored in chat_messages with citations_json; no unverified claims in response |
+| **Postconditions** | Answer stored in chat_messages, its citations as `chat_citations` + `chat_citation_chunks` rows (D34); no unverified claims in response |
 | **Trigger** | User types a question in the chat panel and presses Enter |
 
 **Main Flow:**
@@ -378,7 +378,7 @@ Steps 8 and 9 are in that order deliberately: the bytes exist before any row poi
 |---|---|---|
 | 1 | User types a question | |
 | 2 | User presses Enter or clicks Send | |
-| 3 | | POST /notebooks/{id}/chat (SSE) |
+| 3 | | POST /notebooks/{id}/chat → 202 {thread_id, session_id}; the client then opens GET /chat/threads/{id}/events (D35) |
 | 4 | | Validate notebook has ≥ 1 processed source |
 | 5 | | Create or resume chat_session |
 | 6 | | INSERT user message into chat_messages |
@@ -387,12 +387,12 @@ Steps 8 and 9 are in that order deliberately: the bytes exist before any row poi
 | 9 | | **RRF Fusion:** Merge and deduplicate results using Reciprocal Rank Fusion |
 | 10 | | **Rerank:** Score candidates with cross-encoder, take top-k |
 | 11 | | **Generate:** Build prompt with system instructions + retrieved chunks + chat history + user query |
-| 12 | | Stream LLM response token-by-token → SSE "token" events |
+| 12 | | Stream LLM response token-by-token → `token` events on the thread's Redis stream |
 | 13 | | Parse structured citation output from LLM response |
 | 14 | | **Verify:** For each (claim, chunk_id) pair, check semantic similarity ≥ threshold |
-| 15 | | Emit SSE "citation" events with verified/unverified flag |
-| 16 | | Emit SSE "done" event with metadata |
-| 17 | | INSERT assistant message into chat_messages with citations_json |
+| 15 | | Emit `citation` events with verified/unverified flag |
+| 16 | | Emit `done` — terminal, and always reached: a crash or a shutdown emits `error` instead (D35) |
+| 17 | | INSERT assistant message, then its citation and citation-chunk rows, in one flush (D34) |
 | 18 | | Frontend renders completed answer with clickable citation chips |
 
 **Alternative Flows:**
@@ -408,9 +408,11 @@ Steps 8 and 9 are in that order deliberately: the bytes exist before any row poi
 
 | ID | Condition | Flow |
 |---|---|---|
-| E1 | LLM API timeout or rate limit | Emit SSE "error" event; frontend shows "Generation failed, please try again" with retry button |
+| E1 | LLM API timeout or rate limit | Emit `error` on the thread; frontend shows "Generation failed, please try again" with retry button |
 | E2 | Qdrant unreachable | Return 503; log alert |
-| E3 | Stream interrupted mid-response | Frontend shows partial answer with "Response interrupted" notice; partial message is NOT persisted |
+| E3 | Stream interrupted mid-response (client disconnects, tunnel drops, screen locks) | **The run continues** (D35). The frontend reopens `GET /chat/threads/{id}/events` with `Last-Event-ID` and receives the rest; the answer is persisted by the run when it finishes, regardless of who was watching. Recoverable for `chat.thread_ttl_seconds`, after which the completed answer is still in `GET /chat/sessions/{id}/messages` |
+| E4 | User presses Stop | `DELETE /chat/threads/{id}`: the run winds up, the partial answer is persisted with `stopped = true`, and the thread ends with `done` + `stopped: true`. A run that ignores the signal is cancelled after the grace period and ends with `error` |
+| E5 | API shuts down mid-run (deploy) | Shutdown drains for `chat.shutdown_grace_seconds`; a run that does not finish in time is cancelled and its thread ends with `error`, so no client waits on a dead thread |
 
 ---
 
@@ -1050,7 +1052,9 @@ sequenceDiagram
     participant CV as Citation Verifier
 
     User->>FE: Type question + press Enter
-    FE->>API: POST /notebooks/{id}/chat (SSE)
+    FE->>API: POST /notebooks/{id}/chat
+    API-->>FE: 202 {thread_id, session_id}
+    FE->>API: GET /chat/threads/{id}/events (SSE, resumable)
 
     API->>DB: Validate notebook has processed sources
     API->>DB: Load chat history (if session_id)
@@ -1088,7 +1092,7 @@ sequenceDiagram
     loop Token streaming
         LLM-->>GS: Token
         GS-->>API: AnswerStreamEvent(token)
-        API-->>FE: SSE event: token
+        API->>Redis: XADD token → SSE frame to FE
         FE->>User: Render token in chat bubble
     end
 
@@ -1104,10 +1108,10 @@ sequenceDiagram
     CV-->>GS: Verified CitedAnswer
 
     GS-->>API: Citation events + done event
-    API-->>FE: SSE event: citation (×N)
-    API-->>FE: SSE event: done
+    API->>Redis: XADD citation (×N) → SSE frames
+    API->>Redis: XADD done → SSE frame; a disconnected FE replays it later
 
-    API->>DB: INSERT assistant message + citations_json
+    API->>DB: INSERT assistant message + chat_citations + chat_citation_chunks
     API->>DB: BATCH INSERT llm_calls (rewrite + generate) with message_id
 
     FE->>User: Render citation chips (clickable)
@@ -2188,6 +2192,9 @@ erDiagram
     SOURCE ||--o{ INGESTION_JOB : triggers
     SOURCE ||--o{ GRAPH_JOB : "triggers (P8)"
     CHAT_SESSION ||--o{ CHAT_MESSAGE : contains
+    CHAT_MESSAGE ||--o{ CHAT_CITATION : cites
+    CHAT_CITATION ||--o{ CHAT_CITATION_CHUNK : "rests on"
+    SOURCE ||--o{ CHAT_CITATION_CHUNK : "is cited by"
     NOTEBOOK ||--o{ LLM_CALL : "billed to"
     CHAT_MESSAGE ||--o{ LLM_CALL : "produced by"
     INGESTION_JOB ||--o{ LLM_CALL : "produced by"
@@ -2281,12 +2288,28 @@ erDiagram
     CHAT_MESSAGE {
         uuid id PK
         uuid session_id FK
+        int position "order within the session"
         enum role "user | assistant"
         text content
-        jsonb citations_json
         jsonb retrieved_chunks_json
         varchar model_name
         timestamp created_at
+    }
+
+    CHAT_CITATION {
+        uuid id PK
+        uuid message_id FK
+        int ordinal "the [1] marker"
+        text claim
+        float confidence
+        bool verified
+    }
+
+    CHAT_CITATION_CHUNK {
+        uuid id PK
+        uuid citation_id FK
+        uuid chunk_id "Qdrant point, no FK"
+        uuid source_id FK "nullable, SET NULL"
     }
 
     LLM_CALL {

@@ -6,13 +6,15 @@ from pathlib import Path
 
 from rag.ingestion.chunkers.base import ChunkerProtocol, validate_chunk
 from rag.ingestion.chunkers.recursive import RecursiveChunker
+from rag.ingestion.chunkers.structural import StructuralChunker
 from rag.ingestion.loaders.base import LoaderProtocol
 from rag.ingestion.loaders.pdf_loader import PdfLoader
 from rag.ingestion.loaders.text_loader import TextLoader
 from rag.ingestion.loaders.web_loader import WebLoader
 from rag.retrieval.embeddings import EmbeddingService
+from rag.retrieval.sparse_encoder import SparseEncoder
 from rag.retrieval.vector_store import VectorStore
-from rag.schemas import Chunk, ChunkConfig, LoadedDocument, SourceMetadata
+from rag.schemas import Chunk, ChunkConfig, LoadedDocument, SourceMetadata, SparseVector
 
 
 class IngestionService:
@@ -27,10 +29,15 @@ class IngestionService:
         embedding_service: EmbeddingService,
         vector_store: VectorStore,
         embedding_dimension: int,
+        sparse_encoder: SparseEncoder | None = None,
     ) -> None:
         self._embedding_service = embedding_service
         self._vector_store = vector_store
         self._embedding_dimension = embedding_dimension
+        # Optional, and its absence means dense-only points. The collection reserves
+        # a `sparse` slot either way (§4.2), so turning sparse on later is a matter of
+        # re-ingesting, not of migrating a collection.
+        self._sparse_encoder = sparse_encoder
 
     def _select_loader(self, source_type: str) -> LoaderProtocol:
         """Map a source_type to the loader that reads it (architecture.md §4.1)."""
@@ -47,13 +54,17 @@ class IngestionService:
     def _select_chunker(self, source_type: str, document: LoadedDocument) -> ChunkerProtocol:
         """Map a source_type to the chunker that splits it (architecture.md §5.1).
 
-        One branch, because one chunker exists. `document` is already a parameter
-        because the dispatch the architecture doc describes turns on it —
-        `pdf and document.has_tables` picks a table-aware composite — and taking it
-        now means the eventual widening is a new `case`, not a new signature every
-        caller has to follow.
+        pdf and web share `StructuralChunker`: both loaders go through
+        `markdown.to_blocks`, so the chunker sees the same typed blocks from either,
+        tables included (D30). `text` has no headings to follow and stays on the
+        baseline. `document` is unused today and kept in the signature so a dispatch
+        that does turn on content is a new `case`, not a change every caller follows.
         """
-        return RecursiveChunker(source_type)  # type: ignore[arg-type]  # Literal, checked by SourceMetadata
+        match source_type:
+            case "pdf" | "web":
+                return StructuralChunker(source_type)
+            case _:
+                return RecursiveChunker(source_type)  # type: ignore[arg-type]  # Literal, checked by SourceMetadata
 
     async def ingest(
         self,
@@ -104,9 +115,11 @@ class IngestionService:
                 chunk.url = document.url
             validate_chunk(chunk)
 
+        texts = [chunk.text for chunk in chunks]
         vectors = await self._embedding_service.abatch_embed(
-            [chunk.text for chunk in chunks], dimension=self._embedding_dimension
+            texts, dimension=self._embedding_dimension
         )
+        sparse_vectors = await self._encode_sparse(texts)
 
         await self._vector_store.ensure_collection(
             notebook_id=notebook_id,
@@ -117,6 +130,30 @@ class IngestionService:
             notebook_id=notebook_id,
             chunks=chunks,
             vectors=vectors,
+            sparse_vectors=sparse_vectors,
+        )
+        # Trim what the upsert could not overwrite: a previous ingest of this source
+        # that produced more chunks (another chunker, another chunk_size) left points
+        # past the new last index. After the upsert rather than a full delete before
+        # it, so a re-ingest never has a window where the source has no points at
+        # all, and a failed upsert leaves the previous version whole instead of
+        # leaving nothing.
+        await self._vector_store.delete_source(
+            notebook_id,
+            source_metadata.source_id,
+            from_index=len(chunks),
         )
 
         return chunks
+
+
+    async def _encode_sparse(self, texts: list[str]) -> list[SparseVector] | None:
+        """BM25-encode chunk texts off the event loop, or None when sparse is off.
+
+        `to_thread` for the same reason the loader and chunker use it: the encoder is
+        synchronous and CPU-bound, so calling it inline would stall every other job on
+        this worker — including the embedding calls that should be overlapping with it.
+        """
+        if self._sparse_encoder is None:
+            return None
+        return await asyncio.to_thread(self._sparse_encoder.encode_documents, texts)

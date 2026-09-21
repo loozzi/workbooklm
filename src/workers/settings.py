@@ -4,9 +4,11 @@ import structlog
 from arq import func
 
 from common.logging import configure_logging
+from common.tracing import configure_tracing
 from config import Settings
 from rag.ingestion.service import IngestionService
 from rag.retrieval.embeddings import EmbeddingService
+from rag.retrieval.sparse_encoder import SparseEncoder
 from rag.retrieval.vector_store import VectorStore
 from services.database import Database
 from services.queue import QueueClient
@@ -24,6 +26,11 @@ async def startup(ctx):
     """
     # First thing the process does: arq logs its own startup through stdlib logging,
     # and this is what routes those lines into the same format as the job lines.
+    # Tracing first, for the reason `api/app.py` gives — the log chain is built from
+    # whether a tracer provider exists. "worker" is its own Phoenix project: an
+    # ingest and an answer are different shapes of work and reading them interleaved
+    # helps nobody.
+    configure_tracing(settings, service="worker")
     configure_logging(settings)
     log.info("worker.starting", environment=settings.environment)
 
@@ -45,6 +52,17 @@ async def startup(ctx):
         api_key=settings.embedding.api_key,
     )
 
+    sparse_encoder = (
+        SparseEncoder(
+            model=settings.sparse_embedding.model,
+            language=settings.sparse_embedding.language,
+            disable_stemmer=settings.sparse_embedding.disable_stemmer,
+            cache_dir=settings.sparse_embedding.cache_dir,
+        )
+        if settings.sparse_embedding.enabled
+        else None
+    )
+
     await database.connect()
     await vector_store.connect()
     await storage.connect()
@@ -63,6 +81,7 @@ async def startup(ctx):
         embedding_service=embedding_service,
         vector_store=vector_store,
         embedding_dimension=settings.embedding.dimensions,
+        sparse_encoder=sparse_encoder,
     )
 
     log.info("worker.started")

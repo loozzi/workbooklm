@@ -363,7 +363,7 @@ New tables, following the conventions in `architecture.md` §4.1 (UUID PKs, time
 |---|---|---|
 | id | UUID | PK |
 | message_id | UUID | FK → chat_messages.id, CASCADE |
-| claim_index | INTEGER | Position in `citations_json` |
+| claim_index | INTEGER | The citation's `ordinal` in `chat_citations` (D34) |
 | chunk_id | VARCHAR(64) | The cited chunk — the join key to Qdrant and Neo4j |
 | human_verdict | ENUM('supports','does_not_support','unsure') | NOT NULL |
 | verifier_confidence | FLOAT | **Snapshot at feedback time** |

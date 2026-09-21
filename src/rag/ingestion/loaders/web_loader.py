@@ -237,7 +237,15 @@ class WebLoader(LoaderProtocol, FetcherProtocol):
         )
 
     async def _fetch_crawl4ai(self, url: str) -> FetchedPage:
-        """Headless Chromium renders the page and returns cleaned Markdown.
+        """Headless Chromium renders the page; the archive is its pruned Markdown.
+
+        crawl4ai does not strip boilerplate unless told to: `str(result.markdown)` is
+        `raw_markdown` (0.9.2's `MarkdownGenerationResult.__str__`), nav, footer and
+        cookie banner included — and a nav menu is usually a run of `## Item` lines
+        that a heading-aware chunker would turn into one junk section each. So a
+        `PruningContentFilter` runs and `fit_markdown` is archived; see
+        `_crawl4ai_markdown` for the fallback and the measurements behind the
+        settings.
 
         The blocklist is enforced on the submitted URL *and* on the URL the crawler
         reports having ended on. It cannot be enforced per hop: the browser follows
@@ -253,18 +261,35 @@ class WebLoader(LoaderProtocol, FetcherProtocol):
         try:
             # Lazy: a worker configured for `manual` must not need Chromium in its
             # image, and importing this at module scope would put it there.
-            from crawl4ai import AsyncWebCrawler
+            from crawl4ai import (
+                AsyncWebCrawler,
+                CrawlerRunConfig,
+                DefaultMarkdownGenerator,
+                PruningContentFilter,
+            )
         except ImportError as exc:
             raise LoaderError(
                 "fetch method 'crawl4ai' requires the crawl4ai package, which is not installed"
             ) from exc
 
+        run_config = CrawlerRunConfig(
+            page_timeout=int(config.timeout_seconds * 1000),
+            markdown_generator=DefaultMarkdownGenerator(
+                # Default threshold (0.48, "fixed"): 0.35 and "dynamic" were measured
+                # too and kept exactly the same headings on every test page.
+                # `preserve_tags` keeps a heading the length score would prune — a
+                # heading is short text by nature, which is what the score punishes.
+                content_filter=PruningContentFilter(preserve_tags=HEADING_TAGS),
+                # Links dropped for the same reason `_extract_html` drops them, and
+                # because a linked heading ("## [Coroutines](https://…)") would
+                # otherwise put a URL into every section_path under it.
+                options={"ignore_links": True},
+            ),
+        )
+
         try:
             async with AsyncWebCrawler() as crawler:
-                result = await crawler.arun(
-                    url=url,
-                    page_timeout=int(config.timeout_seconds * 1000),
-                )
+                result = await crawler.arun(url=url, config=run_config)
         except Exception as exc:  # the crawler raises browser errors, not one base type
             raise LoaderError(f"Cannot render {url}: {exc}") from exc
 
@@ -275,9 +300,7 @@ class WebLoader(LoaderProtocol, FetcherProtocol):
         final_url = str(getattr(result, "url", "") or url)
         await _assert_fetchable(final_url)
 
-        # `result.markdown` is a rich object in recent versions and a plain string in
-        # older ones; str() is what both agree on.
-        content = str(result.markdown or "").encode("utf-8")
+        content = _crawl4ai_markdown(result.markdown).encode("utf-8")
         if not content.strip():
             raise LoaderError(f"{url}: rendered page produced no text")
         if len(content) > config.max_size_bytes:
@@ -358,6 +381,46 @@ def _is_html(file_path: Path) -> bool:
     URL for a web source, and a URL path may end in anything at all.
     """
     return file_path.suffix.lower() in HTML_SUFFIXES
+
+
+# Every heading level, for `PruningContentFilter(preserve_tags=...)`.
+HEADING_TAGS = ["h1", "h2", "h3", "h4", "h5", "h6"]
+FIRST_H1_RE = re.compile(r"^# .+$", re.MULTILINE)
+
+
+def _crawl4ai_markdown(markdown: object) -> str:
+    """The pruned Markdown of a crawl4ai result, or the raw one when pruning ate it all.
+
+    Measured with exactly these settings (raw → archived headings, H1 restored):
+    Wikipedia's RAG article 15 → 14, docs.python.org asyncio-task 51 → 47 (only
+    repeats of its nav headings), FastAPI's dependencies tutorial 14 → 14,
+    martinfowler.com/microservices 37 → 17. Headings were counted, not characters,
+    because a heading is what `section_path` is built from. What went was mostly the
+    intended target — "Contents", "Topics", "about me", "follow" — with two costs:
+
+    - Fowler's sidebars (eight `###` asides inside the article) are pruned with
+      their container; `preserve_tags` cannot keep a heading whose parent is gone.
+    - Wikipedia's `<h1>` went too, which is why the raw page's first H1 is put back
+      when the fit version lost it: `load()` falls back to the first heading for the
+      title, and without the H1 the article would be named after its first section
+      and every `section_path` would lack its root.
+
+    Sphinx's "Navigation" / "Table of Contents" survive every threshold tried; that
+    residue is accepted rather than tuned for per site.
+
+    `fit_markdown` is empty when no filter ran or the filter removed everything
+    (a page whose text is all short fragments); raw is then better than a failed
+    ingest. A plain string is accepted too — what older crawl4ai returned.
+    """
+    raw = str(getattr(markdown, "raw_markdown", None) or markdown or "")
+    fit = str(getattr(markdown, "fit_markdown", None) or "")
+    if not fit.strip():
+        return raw
+
+    title = FIRST_H1_RE.search(raw)
+    if title and not FIRST_H1_RE.search(fit):
+        return f"{title.group(0)}\n\n{fit}"
+    return fit
 
 
 def _extract_html(raw: bytes, url: str | None) -> tuple[str, str | None]:

@@ -1,0 +1,82 @@
+{
+  "corpus_version": "sha256:1b3306102a7b7bad436869711e29ed6bbfb8ceb0f660f0e5f7820b1f64bdfac2",
+  "files": [
+    {
+      "filename": "mteb-eacl2023.pdf",
+      "source_type": "pdf",
+      "url": "https://aclanthology.org/2023.eacl-main.148.pdf",
+      "license": "CC BY 4.0",
+      "attribution": "Muennighoff, Tazi, Magne, Reimers. MTEB: Massive Text Embedding Benchmark. EACL 2023, pp. 2014-2037.",
+      "note": "Table-heavy: pymupdf finds 38 tables over 24 pages, mostly wide results grids in the appendix. Only about 13 survive as Markdown tables in the canonical text; the rest flatten to runs of numbers. Stresses atomic-table and row-wise table splitting, and questions whose answer is one cell.",
+      "source_id": "9e0f4ae6-4883-5f8f-8022-e996aceaf7bd",
+      "sha256": "28425778accba26bb5ae50ef8429e7069149db8c6b89bc8852a2a3601b3d2edf",
+      "bytes": 625028
+    },
+    {
+      "filename": "naca-tn-112-1922.pdf",
+      "source_type": "pdf",
+      "url": "https://ntrs.nasa.gov/api/citations/19930080884/downloads/19930080884.pdf",
+      "license": "Public domain (US government work, NTRS distribution PUBLIC)",
+      "attribution": "H. J. E. Reid. The N.A.C.A. Three-Component Accelerometer. NACA Technical Note No. 112, October 1922.",
+      "note": "Scanned 1922 typescript with an embedded OCR layer of poor quality ('ACCELE~m1ETER', 'SUJ'I'lrtlary'). The known hard case: pdf_loader has no OCR of its own (architecture.md 5.1 plans one), so it indexes this garbled layer as-is. Expect low lexical recall here; a low score on this file is intended, not a regression.",
+      "source_id": "e5e9a42c-745f-5d1d-aa27-b1236c08f7cd",
+      "sha256": "1e83bf32cb3752a0aa696edeef7982f6441da4749faea6c3dfbeea05c6aa71ff",
+      "bytes": 4762123
+    },
+    {
+      "filename": "ragas-eacl2024.pdf",
+      "source_type": "pdf",
+      "url": "https://aclanthology.org/2024.eacl-demo.16.pdf",
+      "license": "CC BY 4.0",
+      "attribution": "Es, James, Espinosa-Anke, Schockaert. RAGAS: Automated Evaluation of Retrieval Augmented Generation. EACL 2024 System Demonstrations, pp. 150-158.",
+      "note": "Two-column layout (the multi-column requirement of evaluation.md 3.6). Reading order is mostly right but not fully: the tail of a sentence about JSON formatting ('erate outputs in structured JSON format...') is placed after the Table 4 caption, cut off from its first half, and page numbers and the proceedings footer land between the halves of sentences that span a page break. Its example tables (Tables 1-3) split one wrapped cell across two Markdown rows; Table 4's numbers survive intact.",
+      "source_id": "af936b3b-69b5-5e38-a757-4e0300cedbc9",
+      "sha256": "e2038b8cff7574bf5302e1ceb6bfbac6d2471c352073b27f21460910936febce",
+      "bytes": 377888
+    },
+    {
+      "filename": "rfc7519-jwt.txt",
+      "source_type": "text",
+      "url": "https://www.rfc-editor.org/rfc/rfc7519.txt",
+      "license": "IETF Trust Legal Provisions: RFCs may be copied and distributed in their entirety, unmodified",
+      "attribution": "M. Jones, J. Bradley, N. Sakimura. RFC 7519: JSON Web Token (JWT). IETF, May 2015.",
+      "note": "Plain text paginated for a line printer: a running header and a '[Page N]' footer on each of its 30 form-fed pages, fixed-width indentation, and a table of contents that repeats every section title. Running headers and TOC duplicates are exactly where --find must pick the second occurrence, not the first.",
+      "source_id": "ec2c362c-1c8a-5fd2-8e38-9222f4c8216e",
+      "sha256": "fecd930e9ccf2276b95c0017c6c4ff5d09352e4bc3c7629946447894e0f97248",
+      "bytes": 63039
+    },
+    {
+      "filename": "wiki-en-transformer.html",
+      "source_type": "web",
+      "url": "https://en.wikipedia.org/wiki/Transformer_(deep_learning_architecture)",
+      "license": "CC BY-SA 4.0",
+      "attribution": "Wikipedia contributors. Transformer (deep learning architecture), revision 1374197211. Archived with WebLoader.fetch (manual) on 2026-09-19.",
+      "note": "Long web page (about 81k characters of canonical text) with math, reference lists and navigation chrome that trafilatura has to strip. The archived bytes are the frozen copy (D24); the live URL is recorded for provenance only and is never re-fetched.",
+      "source_id": "5a415b41-ffa4-5264-81d7-fb5a04421d3e",
+      "sha256": "38ed3e3dd73edc00b117a045695334e9b7aa56a8cc3406b286d95efeae123341",
+      "bytes": 1084230
+    },
+    {
+      "filename": "wiki-vi-tri-tue-nhan-tao.html",
+      "source_type": "web",
+      "url": "https://vi.wikipedia.org/wiki/Tr%C3%AD_tu%E1%BB%87_nh%C3%A2n_t%E1%BA%A1o",
+      "license": "CC BY-SA 4.0",
+      "attribution": "Wikipedia contributors. Trí tuệ nhân tạo, revision 75515418. Archived with WebLoader.fetch (manual) on 2026-09-19.",
+      "note": "Vietnamese web page (about 51k characters). Measures Vietnamese tokenization in the BM25 leg and the embedding model on Vietnamese. Its topic overlaps the English Transformer page, which allows cross-lingual questions and plausible unanswerable ones.",
+      "source_id": "d2e67ddb-4d2a-53b6-9d3f-4fbd60fd4333",
+      "sha256": "52c4886acc7298753df59cf90df3a189021e544d721454ef55740bc03d4fcb22",
+      "bytes": 1148703
+    },
+    {
+      "filename": "wikisource-vi-luat-thue-tncn-2007.html",
+      "source_type": "web",
+      "url": "https://vi.wikisource.org/wiki/Lu%E1%BA%ADt_Thu%E1%BA%BF_thu_nh%E1%BA%ADp_c%C3%A1_nh%C3%A2n_n%C6%B0%E1%BB%9Bc_C%E1%BB%99ng_h%C3%B2a_x%C3%A3_h%E1%BB%99i_ch%E1%BB%A7_ngh%C4%A9a_Vi%E1%BB%87t_Nam_2007",
+      "license": "Statutory text: not protected by copyright (Vietnam IP Law, Article 15). Page: CC BY-SA 4.0",
+      "attribution": "Luật Thuế thu nhập cá nhân số 04/2007/QH12, as published on Vietnamese Wikisource, revision 200001. Archived with WebLoader.fetch (manual) on 2026-09-19.",
+      "note": "Vietnamese statute with deep Chương/Điều/khoản structure and two tax-rate tables (the progressive schedule and the flat rates). The 2007 text as enacted, before the 2012 and 2014 amendments, so questions about current rates are good unanswerables. Known loader wart: MediaWiki '[sửa]' edit links leak into block text, and only some Điều headings come out as headings.",
+      "source_id": "19034f42-45b4-5dd0-8c9a-4fbb0eeeb9dd",
+      "sha256": "ade6c89b3a9efa3fc04ec858f568b80482ab9319a0772432b9f8183d41a481f4",
+      "bytes": 236509
+    }
+  ]
+}
