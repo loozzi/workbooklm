@@ -57,6 +57,9 @@ class SourceResponse(BaseModel):
     content_hash: str
     file_size_bytes: int
     filename: str
+    # The page's own title for a web source once the worker has fetched it; null
+    # before that and for uploads. `filename` stays the URL either way.
+    title: str | None = None
     source_type: str
     status: SourceStatus
     error_message: str | None

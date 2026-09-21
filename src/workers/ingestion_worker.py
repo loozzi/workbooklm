@@ -257,6 +257,9 @@ async def _materialize(
             url = source.filename
             fetch_config = _fetch_config(settings)
             page = await WebLoader(fetch_config).fetch(url)
+            # In a thread: trafilatura parses the whole page to find the title, and
+            # a large one would otherwise stall every other job on this event loop.
+            title = await asyncio.to_thread(WebLoader.title_of, page)
 
             # The leaf name comes from what the fetch produced, not from the `.html`
             # the API reserved: `load()` branches on the suffix, and a Markdown
@@ -279,6 +282,9 @@ async def _materialize(
                     "final_url": page.url,
                     "content_type": page.content_type,
                     "fetched_at": datetime.now(UTC).isoformat(),
+                    # What the UI names the source by (Source.title); the URL is
+                    # only a fallback for a page that declares no title.
+                    "title": title,
                 },
             )
 

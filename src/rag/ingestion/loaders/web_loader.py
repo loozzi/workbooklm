@@ -52,6 +52,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
+import lxml.html
 import trafilatura
 
 from rag.ingestion.loaders import markdown
@@ -317,6 +318,21 @@ class WebLoader(LoaderProtocol, FetcherProtocol):
     # Parsing
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def title_of(page: FetchedPage) -> str | None:
+        """What the fetched page calls itself, or None — for naming the source.
+
+        Separate from `load()` because the worker needs it at archive time, beside
+        the other facts about the fetch, while `load()` runs later inside
+        `IngestionService` and hands back chunks, not the document. The same two
+        sources `load()` titles a document from, minus its last resort (the URL):
+        None is what tells the caller to keep showing the link.
+        """
+        if page.suffix == ".html":
+            return _html_title(page.content)
+        text = page.content.decode("utf-8", errors="replace")
+        return markdown.first_heading(markdown.to_blocks(text))
+
     def load(self, file_path: Path, metadata: SourceMetadata) -> LoadedDocument:
         """Parse the ARCHIVED page. LoaderProtocol's signature, unchanged.
 
@@ -479,12 +495,30 @@ def _strip_inline_tags(text: str) -> str:
 
 
 def _html_title(raw: bytes) -> str | None:
-    """The page's declared title, or None. Its absence is never a failure."""
+    """The page's declared title, or None. Its absence is never a failure.
+
+    trafilatura often hands back the `<title>` whole, site suffix included —
+    Wikipedia's "Tên lửa – Wikipedia tiếng Việt", whose `sitename` ("Quỹ Wikimedia")
+    matches no part of it, so stripping by sitename cannot work. The page's own
+    single `<h1>` can: when the title *starts with* it, the rest is the suffix.
+    Only then — an h1 that is not a prefix may be a section heading or a logo, and
+    guessing wrong renames the source to something the page never called itself.
+    """
     try:
         document = trafilatura.extract_metadata(raw)
     except Exception:
         return None
-    return getattr(document, "title", None)
+    title = getattr(document, "title", None)
+    if not title:
+        return title
+    try:
+        headings = lxml.html.fromstring(raw).xpath("//h1")
+    except Exception:  # an unparseable page still has the title trafilatura found
+        return title
+    if len(headings) != 1:
+        return title
+    heading = " ".join(headings[0].text_content().split())
+    return heading if heading and title.startswith(heading) else title
 
 
 # ---------------------------------------------------------------------------

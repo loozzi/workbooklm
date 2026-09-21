@@ -28,6 +28,8 @@ export interface Source {
   content_hash: string;
   file_size_bytes: number;
   filename: string;
+  // A web page's own title, recorded at fetch time; null for uploads and before the fetch.
+  title?: string | null;
   source_type: string;
   status: SourceStatus;
   error_message: string | null;

@@ -8,7 +8,7 @@ import { useApi } from "@/lib/use-api";
 import { useChatThread } from "@/lib/use-chat-thread";
 import { useDismiss } from "@/lib/use-dismiss";
 import { fromHistory, fromWire, type CitationView } from "@/lib/citations";
-import { timeAgo } from "@/lib/format";
+import { displayName, timeAgo } from "@/lib/format";
 import type { AskResponse, ChatMessage, ChatSession, Page, Source } from "@/lib/types";
 import { AnswerMarkdown } from "@/components/answer-markdown";
 import { NotebookUsageReportView } from "@/components/usage";
@@ -480,7 +480,7 @@ function AssistantTurn({
                   title="Show in sources"
                 >
                   <span className="shrink-0 font-mono text-[0.65rem]">{ns.map((n) => `[${n}]`).join("")}</span>
-                  <span className="min-w-0 max-w-56 truncate">{s ? s.filename : "Deleted source"}</span>
+                  <span className="min-w-0 max-w-56 truncate">{s ? displayName(s) : "Deleted source"}</span>
                 </button>
               );
             })}

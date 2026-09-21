@@ -171,7 +171,7 @@ export function SourcesPanel({
               onReingest={() => act(() => apiFetch(`/sources/${s.id}/reingest`, { token, method: "POST" }))}
               onDownload={() => downloadSource(s.id, token).catch((e) => setError(describeError(e)))}
               onDelete={() => {
-                if (confirm(`Delete “${displayName(s.filename, s.source_type)}”, its chunks and its file?`)) {
+                if (confirm(`Delete “${displayName(s)}”, its chunks and its file?`)) {
                   act(() => apiFetch(`/sources/${s.id}`, { token, method: "DELETE" }));
                 }
               }}
@@ -230,7 +230,7 @@ function SourceItem({
         <Icon className={`mt-0.5 size-4 shrink-0 ${focused ? "text-accent" : "text-muted"}`} />
         <div className="min-w-0 flex-1">
           <p className="truncate text-sm font-medium" title={s.filename}>
-            {displayName(s.filename, s.source_type)}
+            {displayName(s)}
           </p>
           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted">
             <Badge tone={st.tone}>

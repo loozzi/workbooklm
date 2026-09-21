@@ -365,6 +365,9 @@ async def test_a_web_source_is_fetched_archived_and_then_read_back_from_the_arch
     assert source.file_size_bytes == len(page.content)
     assert source.metadata_json["fetch_method"] == "jina"
     assert source.metadata_json["final_url"] == "https://example.com/article/v2"
+    # Named after the page, while `filename` keeps the URL the next re-ingest fetches.
+    assert source.title == "Heading"
+    assert source.filename == "https://example.com/article"
     assert source.status == SourceStatus.PROCESSED
 
 

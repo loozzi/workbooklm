@@ -1,3 +1,5 @@
+import type { Source } from "@/lib/types";
+
 export function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
@@ -16,9 +18,13 @@ export function timeAgo(iso: string, now: number = Date.now()): string {
   return new Date(iso).toLocaleDateString();
 }
 
-// A web source's filename is its URL; show the host + path, not the scheme.
-export function displayName(filename: string, sourceType: string): string {
-  if (sourceType !== "web") return filename;
+// A web source is named by the page's own title once the worker has fetched it.
+// Until then (or for a page with no title) its filename is the URL; show the
+// host + path, not the scheme.
+export function displayName(source: Pick<Source, "filename" | "source_type" | "title">): string {
+  if (source.title) return source.title;
+  const { filename } = source;
+  if (source.source_type !== "web") return filename;
   try {
     const u = new URL(filename);
     return `${u.host}${u.pathname === "/" ? "" : u.pathname}`;

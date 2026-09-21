@@ -236,7 +236,7 @@ function SourceRow({
         <button type="button" onClick={onShow} className="flex min-w-0 flex-1 items-center gap-2 text-left hover:text-accent" title="Show in sources">
           <Icon className="size-4 shrink-0 text-muted" />
           <span className="min-w-0 flex-1 truncate text-sm font-medium">
-            {source ? displayName(source.filename, source.source_type) : "Unknown source"}
+            {source ? displayName(source) : "Unknown source"}
           </span>
         </button>
         {source && !(source.source_type === "web" && source.file_size_bytes === 0) && (

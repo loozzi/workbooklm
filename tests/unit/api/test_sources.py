@@ -152,6 +152,27 @@ async def test_get_one_source_carries_the_same_fields_as_the_list(
     assert body["id"] == str(source.id)
     assert body["chunk_count"] == 7
     assert body["error_message"] is None
+    # An upload has no page title; the client falls back to `filename`.
+    assert body["title"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_fetched_web_source_is_listed_under_its_page_title(
+    client: AsyncClient, session: AsyncSession
+) -> None:
+    notebook_id = await a_notebook(client)
+    source = await a_source(session, notebook_id, filename="https://vi.wikipedia.org/wiki/X")
+    source.source_type = SourceType.WEB
+    source.metadata_json = {"title": "Tên lửa"}
+    await session.commit()
+
+    response = await client.get(
+        f"/notebooks/{notebook_id}/sources", headers=auth_header(OWNER)
+    )
+
+    item = response.json()["items"][0]
+    assert item["title"] == "Tên lửa"
+    assert item["filename"] == "https://vi.wikipedia.org/wiki/X"
 
 
 @pytest.mark.asyncio
