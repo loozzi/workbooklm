@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { BookOpen, Plus, Trash } from "lucide-react";
+import { BookOpen, Pencil, Plus, Trash } from "lucide-react";
 import { useToken } from "@/lib/token-store";
 import { apiFetch, describeError } from "@/lib/api";
 import { timeAgo } from "@/lib/format";
@@ -10,11 +10,13 @@ import type { Notebook } from "@/lib/types";
 export function NotebookList({
   items,
   onCreate,
+  onEdit,
   onDeleted,
   onError,
 }: {
   items: Notebook[] | undefined;
   onCreate: () => void;
+  onEdit: (nb: Notebook) => void;
   onDeleted: (id: string) => void;
   onError: (msg: string) => void;
 }) {
@@ -59,9 +61,9 @@ export function NotebookList({
             <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-accent-soft text-accent">
               <BookOpen className="size-4" />
             </span>
-            <div className="min-w-0 flex-1">
+            <div className="min-w-0 flex-1 pr-14">
               {/* The stretched ::after makes the whole card the link target
-                  while the delete button above it stays independently clickable. */}
+                  while the edit and delete buttons above it stay independently clickable. */}
               <Link href={`/notebooks/${nb.id}`} className="line-clamp-2 font-medium leading-snug after:absolute after:inset-0 after:content-['']">
                 {nb.name}
               </Link>
@@ -69,14 +71,26 @@ export function NotebookList({
           </div>
           <p className="mt-2 line-clamp-2 text-sm text-muted">{nb.description || "No description"}</p>
           <p className="mt-auto text-xs text-muted">Updated {timeAgo(nb.updated_at)}</p>
-          <button
-            type="button"
-            onClick={() => remove(nb)}
-            className="absolute top-3 right-3 z-10 rounded-md p-1.5 text-muted opacity-0 transition group-hover:opacity-100 hover:bg-bad-soft hover:text-bad focus-visible:opacity-100"
-            aria-label={`Delete ${nb.name}`}
-          >
-            <Trash className="size-4" />
-          </button>
+          <div className="absolute top-3 right-3 z-10 flex opacity-0 transition group-focus-within:opacity-100 group-hover:opacity-100">
+            <button
+              type="button"
+              onClick={() => onEdit(nb)}
+              className="rounded-md p-1.5 text-muted hover:bg-surface-2 hover:text-text"
+              aria-label={`Edit ${nb.name}`}
+              title="Edit name and description"
+            >
+              <Pencil className="size-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => remove(nb)}
+              className="rounded-md p-1.5 text-muted hover:bg-bad-soft hover:text-bad"
+              aria-label={`Delete ${nb.name}`}
+              title="Delete"
+            >
+              <Trash className="size-4" />
+            </button>
+          </div>
         </div>
       ))}
     </div>

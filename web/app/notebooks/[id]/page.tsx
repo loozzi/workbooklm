@@ -2,11 +2,12 @@
 
 import Link from "next/link";
 import { use, useEffect, useState, type ReactNode } from "react";
-import { ArrowLeft, Library, MessageSquare } from "lucide-react";
+import { ArrowLeft, Library, MessageSquare, Pencil } from "lucide-react";
 import { useApi } from "@/lib/use-api";
 import type { IngestStatusPayload, Notebook, Page, Source } from "@/lib/types";
 import { SourcesPanel } from "@/components/sources-panel";
 import { ChatPanel } from "@/components/chat-panel";
+import { NotebookDialog } from "@/components/notebook-dialog";
 
 type Pane = "sources" | "chat";
 
@@ -18,6 +19,7 @@ export default function NotebookDetail({ params }: { params: Promise<{ id: strin
   // Below lg the chat and the sources share the screen as tabs; at lg all three columns show.
   const [pane, setPane] = useState<Pane>("chat");
   const [focus, setFocus] = useState<{ id: string; nonce: number } | null>(null);
+  const [editing, setEditing] = useState(false);
 
   const inProgress = status.data?.in_progress ?? false;
   const { reload: reloadSources } = sources;
@@ -55,9 +57,22 @@ export default function NotebookDetail({ params }: { params: Promise<{ id: strin
           <ArrowLeft className="size-4" />
         </Link>
         <div className="min-w-0 flex-1">
-          <h1 className="truncate font-semibold">
-            {notebook.data?.name ?? (notebook.error ? "Notebook unavailable" : " ")}
-          </h1>
+          <div className="flex min-w-0 items-center gap-1">
+            <h1 className="truncate font-semibold">
+              {notebook.data?.name ?? (notebook.error ? "Notebook unavailable" : " ")}
+            </h1>
+            {notebook.data && (
+              <button
+                type="button"
+                onClick={() => setEditing(true)}
+                className="-my-1 shrink-0 rounded-md p-1.5 text-muted hover:bg-surface-2 hover:text-text"
+                aria-label="Edit notebook"
+                title="Edit name and description"
+              >
+                <Pencil className="size-3.5" />
+              </button>
+            )}
+          </div>
           {(notebook.data?.description || notebook.error) && (
             <p className={`truncate text-xs ${notebook.error ? "text-bad" : "text-muted"}`}>{notebook.error ?? notebook.data?.description}</p>
           )}
@@ -91,6 +106,17 @@ export default function NotebookDetail({ params }: { params: Promise<{ id: strin
           />
         </aside>
       </div>
+      {notebook.data && (
+        <NotebookDialog
+          open={editing}
+          notebook={notebook.data}
+          onClose={() => setEditing(false)}
+          onSaved={(nb) => {
+            setEditing(false);
+            notebook.mutate(() => nb);
+          }}
+        />
+      )}
     </main>
   );
 }

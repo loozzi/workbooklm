@@ -4,7 +4,7 @@ import { useState } from "react";
 import { ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import { useApi } from "@/lib/use-api";
 import type { Notebook, Page } from "@/lib/types";
-import { NotebookCreateDialog } from "@/components/notebook-create-dialog";
+import { NotebookDialog } from "@/components/notebook-dialog";
 import { NotebookList } from "@/components/notebook-list";
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/alert";
@@ -14,6 +14,7 @@ const PAGE_SIZE = 12;
 export default function Home() {
   const [page, setPage] = useState(1);
   const [creating, setCreating] = useState(false);
+  const [editing, setEditing] = useState<Notebook | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const notebooks = useApi<Page<Notebook>>(`/notebooks?page=${page}&page_size=${PAGE_SIZE}`);
   const data = notebooks.data;
@@ -45,6 +46,7 @@ export default function Home() {
         <NotebookList
           items={data?.items}
           onCreate={() => setCreating(true)}
+          onEdit={setEditing}
           onDeleted={(id) => {
             notebooks.mutate((d) => ({ ...d, items: d.items.filter((n) => n.id !== id), total: d.total - 1 }));
             notebooks.reload();
@@ -67,13 +69,22 @@ export default function Home() {
         </div>
       )}
 
-      <NotebookCreateDialog
+      <NotebookDialog
         open={creating}
         onClose={() => setCreating(false)}
-        onCreated={() => {
+        onSaved={() => {
           setCreating(false);
           setPage(1);
           notebooks.reload();
+        }}
+      />
+      <NotebookDialog
+        open={editing !== null}
+        notebook={editing ?? undefined}
+        onClose={() => setEditing(null)}
+        onSaved={(nb) => {
+          setEditing(null);
+          notebooks.mutate((d) => ({ ...d, items: d.items.map((n) => (n.id === nb.id ? nb : n)) }));
         }}
       />
     </main>
