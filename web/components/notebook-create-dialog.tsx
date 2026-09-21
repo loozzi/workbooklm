@@ -2,45 +2,77 @@
 
 import { useState } from "react";
 import { useToken } from "@/lib/token-store";
-import { apiFetch, ApiError } from "@/lib/api";
+import { apiFetch, describeError } from "@/lib/api";
 import type { Notebook } from "@/lib/types";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { Input, Textarea } from "@/components/ui/input";
+import { Dialog } from "@/components/ui/dialog";
+import { Alert } from "@/components/ui/alert";
 
-export function NotebookCreateDialog({ onCreated }: { onCreated: (nb: Notebook) => void }) {
+export function NotebookCreateDialog({
+  open,
+  onClose,
+  onCreated,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onCreated: (nb: Notebook) => void;
+}) {
   const { token } = useToken();
-  const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
 
   async function submit() {
+    if (!name.trim() || busy) return;
     setError(null);
+    setBusy(true);
     try {
       const nb = await apiFetch<Notebook>("/notebooks", {
         token,
         method: "POST",
-        json: { name, description: description || null },
+        json: { name: name.trim(), description: description.trim() || null },
       });
-      setOpen(false);
       setName("");
       setDescription("");
       onCreated(nb);
     } catch (e) {
-      setError(e instanceof ApiError ? `${e.code}: ${e.message}` : "Unknown error");
+      setError(describeError(e));
+    } finally {
+      setBusy(false);
     }
   }
 
-  if (!open) return <Button onClick={() => setOpen(true)}>New notebook</Button>;
   return (
-    <div className="flex flex-col gap-2 rounded-lg border border-zinc-200 bg-white p-4">
-      <Input placeholder="Name (required)" value={name} onChange={(e) => setName(e.target.value)} />
-      <Input placeholder="Description (optional)" value={description} onChange={(e) => setDescription(e.target.value)} />
-      {error && <p className="text-sm text-red-600">{error}</p>}
-      <div className="flex gap-2">
-        <Button onClick={submit} disabled={!name.trim()}>Create</Button>
-        <Button variant="ghost" onClick={() => setOpen(false)}>Cancel</Button>
-      </div>
-    </div>
+    <Dialog open={open} onClose={onClose} title="New notebook">
+      <form
+        className="flex flex-col gap-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit();
+        }}
+      >
+        <label className="flex flex-col gap-1.5 text-sm font-medium">
+          Name
+          <Input autoFocus placeholder="e.g. Vector databases" value={name} onChange={(e) => setName(e.target.value)} />
+        </label>
+        <label className="flex flex-col gap-1.5 text-sm font-medium">
+          <span>
+            Description <span className="font-normal text-muted">(optional)</span>
+          </span>
+          <Textarea rows={3} placeholder="What is this notebook about?" value={description} onChange={(e) => setDescription(e.target.value)} />
+        </label>
+        {error && <Alert>{error}</Alert>}
+        <div className="mt-1 flex justify-end gap-2">
+          <Button variant="ghost" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button type="submit" disabled={!name.trim() || busy}>
+            {busy ? "Creating…" : "Create"}
+          </Button>
+        </div>
+      </form>
+    </Dialog>
   );
 }

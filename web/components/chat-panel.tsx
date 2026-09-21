@@ -1,110 +1,114 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ArrowUp, ChevronDown, LoaderCircle, MessageSquare, Plus, RotateCw, Sparkles, Square, Trash } from "lucide-react";
 import { useToken } from "@/lib/token-store";
-import { apiFetch, ApiError } from "@/lib/api";
-import type { AskResponse, ChatMessage, ChatSession, Page } from "@/lib/types";
+import { apiFetch, describeError } from "@/lib/api";
+import { useApi } from "@/lib/use-api";
 import { useChatThread } from "@/lib/use-chat-thread";
+import { useDismiss } from "@/lib/use-dismiss";
+import { fromHistory, fromWire, type CitationView } from "@/lib/citations";
+import { timeAgo } from "@/lib/format";
+import type { AskResponse, ChatMessage, ChatSession, Page, Source } from "@/lib/types";
+import { AnswerMarkdown } from "@/components/answer-markdown";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
-import { Card, CardBody } from "@/components/ui/card";
 
-export function ChatPanel({ notebookId }: { notebookId: string }) {
+const STAGE_LABEL: Record<string, string> = {
+  retrieving: "Searching your sources…",
+  generating: "Writing the answer…",
+  verifying: "Checking citations…",
+};
+
+// The messages route pages at 100 max and defaults to 10 — the old client took
+// the default, so a session past ten messages never showed its newest answer.
+async function fetchAllMessages(path: string, token: string): Promise<ChatMessage[]> {
+  const out: ChatMessage[] = [];
+  for (let page = 1; page <= 20; page++) {
+    const res = await apiFetch<Page<ChatMessage>>(`${path}?page=${page}&page_size=100`, { token });
+    out.push(...res.items);
+    if (!res.has_next) break;
+  }
+  return out.sort((a, b) => a.position - b.position);
+}
+
+const NO_MESSAGES: ChatMessage[] = [];
+
+export function ChatPanel({
+  notebookId,
+  sources,
+  onShowSource,
+}: {
+  notebookId: string;
+  sources: Source[] | undefined;
+  onShowSource: (sourceId: string) => void;
+}) {
   const { token } = useToken();
-  const [sessions, setSessions] = useState<ChatSession[]>([]);
-  const [sessionId, setSessionId] = useState<string | null>(null);
-  const [history, setHistory] = useState<ChatMessage[]>([]);
-  const [question, setQuestion] = useState("");
+  const sessions = useApi<Page<ChatSession>>(`/notebooks/${notebookId}/chat/sessions?page=1&page_size=50`);
+  // undefined = nothing picked yet (follow the newest session); null = a new, unsaved chat.
+  const [picked, setPicked] = useState<string | null | undefined>(undefined);
+  // Until the session list arrives there is no answer to "which chat?" yet —
+  // not "a new chat", which is what treating it as null used to render.
+  const listLoaded = sessions.data !== undefined;
+  const activeId = picked === undefined ? (sessions.data?.items[0]?.id ?? null) : picked;
+  const resolving = picked === undefined && !listLoaded;
+  const history = useApi<ChatMessage[]>(activeId ? `/chat/sessions/${activeId}/messages` : null, fetchAllMessages);
+  const messages = activeId ? history.data : NO_MESSAGES;
+
   const [threadId, setThreadId] = useState<string | null>(null);
+  const [pending, setPending] = useState<{ text: string; afterCount: number } | null>(null);
+  const [asking, setAsking] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const stream = useChatThread(threadId, token);
 
-  const loadSessions = useCallback(async () => {
-    try {
-      const res = await apiFetch<Page<ChatSession>>(`/notebooks/${notebookId}/chat/sessions?page=1&page_size=20`, { token });
-      setSessions(res.items);
-      if (!sessionId && res.items.length > 0) setSessionId(res.items[0].id);
-    } catch (e) {
-      if (e instanceof ApiError && e.code === "AUTH_TOKEN_EXPIRED") {
-        setError(`${e.code}: ${e.message} — refresh your token in the token bar and retry.`);
-      } else if (e instanceof ApiError && e.code === "AUTH_INVALID_TOKEN") {
-        setError(`${e.code}: ${e.message} — paste a fresh token in the token bar.`);
-      } else {
-        setError(e instanceof Error ? (e as ApiError).code ? `${(e as ApiError).code}: ${e.message}` : e.message : "Unknown error");
-      }
-    }
-  }, [notebookId, token, sessionId]);
+  const stream = useChatThread(threadId, token, () => {
+    history.reload();
+    sessions.reload(); // the first question becomes the session title
+  });
 
-  const loadHistory = useCallback(async (sid: string) => {
-    try {
-      const res = await apiFetch<Page<ChatMessage>>(`/chat/sessions/${sid}/messages`, { token });
-      setHistory(res.items);
-    } catch (e) {
-      if (e instanceof ApiError && e.code === "AUTH_TOKEN_EXPIRED") {
-        setError(`${e.code}: ${e.message} — refresh your token in the token bar and retry.`);
-      } else if (e instanceof ApiError && e.code === "AUTH_INVALID_TOKEN") {
-        setError(`${e.code}: ${e.message} — paste a fresh token in the token bar.`);
-      } else {
-        setError(e instanceof Error ? (e as ApiError).code ? `${(e as ApiError).code}: ${e.message}` : e.message : "Unknown error");
-      }
-    }
-  }, [token]);
+  const sourceMap = useMemo(() => new Map((sources ?? []).map((s) => [s.id, s])), [sources]);
+  const readyCount = sources?.filter((s) => s.status === "processed").length ?? 0;
+  const streaming = stream.phase === "streaming";
 
-  useEffect(() => {
-    loadSessions();
-  }, [loadSessions]);
+  // Keep the live answer on screen until history has the persisted copy —
+  // hiding it on `done` left a blank beat before the reload landed.
+  const persisted = !!stream.done && !!messages?.some((m) => m.id === stream.done?.message_id);
+  const showLive = stream.phase !== "idle" && !persisted;
+  const showPending = !!pending && (asking || (messages?.length ?? 0) <= pending.afterCount);
 
-  useEffect(() => {
-    if (sessionId) loadHistory(sessionId);
-  }, [sessionId, loadHistory]);
+  const liveCitations = useMemo(() => stream.citations.map(fromWire), [stream.citations]);
 
-  // When the stream finishes, refresh history so the persisted answer (with
-  // message id + DB citations) replaces the live bubble.
-  useEffect(() => {
-    if (stream.phase === "done" && sessionId) loadHistory(sessionId);
-  }, [stream.phase, sessionId, loadHistory]);
-
-  async function newSession() {
-    try {
-      const s = await apiFetch<ChatSession>(`/notebooks/${notebookId}/chat/sessions`, {
-        token, method: "POST", json: { title: null },
-      });
-      setSessions((prev) => [s, ...prev]);
-      setSessionId(s.id);
-      setHistory([]);
-      setThreadId(null);
-    } catch (e) {
-      if (e instanceof ApiError && e.code === "AUTH_TOKEN_EXPIRED") {
-        setError(`${e.code}: ${e.message} — refresh your token in the token bar and retry.`);
-      } else if (e instanceof ApiError && e.code === "AUTH_INVALID_TOKEN") {
-        setError(`${e.code}: ${e.message} — paste a fresh token in the token bar.`);
-      } else {
-        setError(e instanceof Error ? (e as ApiError).code ? `${(e as ApiError).code}: ${e.message}` : e.message : "Unknown error");
-      }
-    }
+  function selectSession(id: string | null | undefined) {
+    setPicked(id);
+    setThreadId(null);
+    setPending(null);
+    setError(null);
   }
 
-  async function ask() {
-    if (!question.trim()) return;
+  async function ask(question: string) {
+    const q = question.trim();
+    if (!q || asking || streaming) return false;
     setError(null);
+    setAsking(true);
+    setPending({ text: q, afterCount: messages?.length ?? 0 });
     setThreadId(null);
     try {
       const res = await apiFetch<AskResponse>(`/notebooks/${notebookId}/chat`, {
-        token, method: "POST", json: { message: question.trim(), session_id: sessionId },
+        token,
+        method: "POST",
+        json: { message: q, session_id: activeId },
       });
-      setSessionId(res.session_id);
+      setPicked(res.session_id);
       setThreadId(res.thread_id);
-      setQuestion("");
-      loadHistory(res.session_id); // show the question immediately (backend commits it first)
+      history.reload();
+      if (!activeId) sessions.reload();
+      return true;
     } catch (e) {
-      if (e instanceof ApiError && e.code === "AUTH_TOKEN_EXPIRED") {
-        setError(`${e.code}: ${e.message} — refresh your token in the token bar and retry.`);
-      } else if (e instanceof ApiError && e.code === "AUTH_INVALID_TOKEN") {
-        setError(`${e.code}: ${e.message} — paste a fresh token in the token bar.`);
-      } else {
-        setError(e instanceof Error ? (e as ApiError).code ? `${(e as ApiError).code}: ${e.message}` : e.message : "Unknown error");
-      }
+      setError(describeError(e));
+      setPending(null);
+      return false;
+    } finally {
+      setAsking(false);
     }
   }
 
@@ -113,82 +117,373 @@ export function ChatPanel({ notebookId }: { notebookId: string }) {
     try {
       await apiFetch<void>(`/chat/threads/${threadId}`, { token, method: "DELETE" });
     } catch (e) {
-      if (e instanceof ApiError && e.code === "AUTH_TOKEN_EXPIRED") {
-        setError(`${e.code}: ${e.message} — refresh your token in the token bar and retry.`);
-      } else if (e instanceof ApiError && e.code === "AUTH_INVALID_TOKEN") {
-        setError(`${e.code}: ${e.message} — paste a fresh token in the token bar.`);
-      } else {
-        setError(e instanceof Error ? (e as ApiError).code ? `${(e as ApiError).code}: ${e.message}` : e.message : "Unknown error");
-      }
+      setError(describeError(e));
     }
   }
 
+  async function deleteSession(s: ChatSession) {
+    if (!confirm(`Delete the chat “${s.title ?? "Untitled"}”?`)) return;
+    try {
+      await apiFetch<void>(`/chat/sessions/${s.id}`, { token, method: "DELETE" });
+      if (s.id === activeId) selectSession(undefined);
+      sessions.mutate((d) => ({ ...d, items: d.items.filter((x) => x.id !== s.id) }));
+      sessions.reload();
+    } catch (e) {
+      setError(describeError(e));
+    }
+  }
+
+  // Follow the conversation while the reader is at the bottom; leave them be
+  // once they scroll up to read something.
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const pinned = useRef(true);
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el && pinned.current) el.scrollTop = el.scrollHeight;
+  }, [messages, stream.text, stream.stage, showPending, activeId]);
+
+  const activeSession = sessions.data?.items.find((s) => s.id === activeId);
+  const empty = !resolving && messages !== undefined && messages.length === 0 && !showPending && !showLive;
+
   return (
-    <div className="grid grid-cols-3 gap-4">
-      <div className="flex flex-col gap-2">
-        <Button onClick={newSession}>New session</Button>
-        {sessions.map((s) => (
-          <button
-            key={s.id}
-            onClick={() => { setSessionId(s.id); setThreadId(null); }}
-            className={`rounded-md border p-2 text-left text-sm ${s.id === sessionId ? "border-zinc-900" : "border-zinc-200"}`}
-          >
-            {s.title ?? "(untitled)"}
-          </button>
-        ))}
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex items-center gap-2 border-b border-line px-4 py-2.5">
+        <SessionMenu
+          sessions={sessions.data?.items}
+          activeId={activeId}
+          label={resolving ? "Loading chats…" : activeId ? (activeSession?.title ?? "Untitled chat") : "New chat"}
+          onSelect={selectSession}
+          onDelete={deleteSession}
+        />
+        <Button variant="ghost" size="sm" className="ml-auto" onClick={() => selectSession(null)} disabled={resolving || activeId === null}>
+          <Plus className="size-3.5" /> New chat
+        </Button>
       </div>
-      <div className="col-span-2 flex flex-col gap-2">
-        {error && <Badge tone="bad">{error}</Badge>}
-        <Card>
-          <CardBody>
-            <div className="flex max-h-96 flex-col gap-3 overflow-y-auto">
-              {history.map((m) => (
-                <div key={m.id} className={m.role === "user" ? "text-right" : "text-left"}>
-                  <p className="text-sm"><strong>{m.role}:</strong> {m.content}</p>
-                  {m.citations.map((c) => (
-                    <p key={c.ordinal} className="text-xs text-zinc-500">
-                      [{c.ordinal}] {c.claim} {c.verified ? "✓" : "unverified"} ({c.confidence})
-                    </p>
-                  ))}
-                  {m.stopped && <Badge tone="warn">stopped early</Badge>}
-                </div>
-              ))}
-              {stream.phase === "streaming" && (
-                <div className="text-left">
-                  <p className="text-xs text-zinc-500">{stream.status || "answering…"} <Button variant="ghost" onClick={stop}>Stop</Button></p>
-                  <p className="whitespace-pre-wrap text-sm">{stream.text}</p>
-                  {stream.citations.map((c) => (
-                    <p key={c.index} className="text-xs text-zinc-500">
-                      [{c.index}] {c.claim} {c.verified ? "✓" : "unverified"}
-                    </p>
-                  ))}
-                </div>
-              )}
-              {stream.phase === "error" && (
-                <div className="flex items-center gap-2">
-                  <Badge tone="bad">{stream.error}</Badge>
-                  <Button variant="ghost" onClick={stream.retry}>Retry</Button>
-                </div>
-              )}
-              {stream.done && (
-                <p className="text-xs text-zinc-500">
-                  done in {stream.done.generation_time_ms} ms · {stream.done.chunks_used_count} chunks · {stream.done.model_name}
-                  {stream.done.stopped ? " · stopped" : ""}
-                </p>
-              )}
+
+      <div
+        ref={scrollRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        }}
+        className="min-h-0 flex-1 overflow-y-auto"
+      >
+        <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 py-6 sm:px-6">
+          {(sessions.error || history.error) && <Alert>{sessions.error ?? history.error}</Alert>}
+
+          {(resolving || (activeId && messages === undefined)) && !history.error && !sessions.error && (
+            <div className="flex justify-center py-10 text-muted">
+              <LoaderCircle className="size-5 animate-spin" />
             </div>
-          </CardBody>
-        </Card>
-        <div className="flex gap-2">
-          <Input
-            placeholder="Ask a question…"
-            value={question}
-            onChange={(e) => setQuestion(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter") ask(); }}
-          />
-          <Button onClick={ask} disabled={!question.trim() || stream.phase === "streaming"}>Ask</Button>
+          )}
+
+          {empty && <EmptyState readyCount={readyCount} total={sources?.length} onAsk={ask} />}
+
+          {messages?.map((m) =>
+            m.role === "user" ? (
+              <UserBubble key={m.id} text={m.content} />
+            ) : (
+              <AssistantTurn
+                key={m.id}
+                text={m.content}
+                citations={m.citations.map(fromHistory)}
+                sources={sourceMap}
+                meta={
+                  <>
+                    {m.model_name && <span>{m.model_name}</span>}
+                    <span>{timeAgo(m.created_at)}</span>
+                    {m.stopped && <Badge tone="warn">stopped early</Badge>}
+                  </>
+                }
+                onShowSource={onShowSource}
+              />
+            ),
+          )}
+
+          {showPending && pending && <UserBubble text={pending.text} />}
+
+          {showLive && (
+            <AssistantTurn
+              text={stream.text}
+              citations={liveCitations}
+              sources={sourceMap}
+              streaming={streaming}
+              status={streaming && !stream.text ? STAGE_LABEL[stream.stage] ?? "Thinking…" : undefined}
+              meta={
+                stream.done ? (
+                  <>
+                    <span>{stream.done.model_name}</span>
+                    <span>{(stream.done.generation_time_ms / 1000).toFixed(1)} s</span>
+                    <span>{stream.done.chunks_used_count} chunks</span>
+                    {stream.done.stopped && <Badge tone="warn">stopped early</Badge>}
+                  </>
+                ) : streaming && stream.text ? (
+                  <span className="flex items-center gap-1">
+                    <LoaderCircle className="size-3 animate-spin" /> {STAGE_LABEL[stream.stage] ?? "Streaming…"}
+                  </span>
+                ) : null
+              }
+              onShowSource={onShowSource}
+            />
+          )}
+
+          {stream.phase === "error" && (
+            <Alert>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="flex-1">{stream.error}</span>
+                <Button size="sm" variant="secondary" onClick={stream.retry}>
+                  <RotateCw className="size-3.5" /> Retry
+                </Button>
+              </div>
+            </Alert>
+          )}
         </div>
       </div>
+
+      <div className="border-t border-line bg-surface px-4 py-3 sm:px-6">
+        <div className="mx-auto w-full max-w-3xl">
+          {error && (
+            <div className="mb-2">
+              <Alert onClose={() => setError(null)}>{error}</Alert>
+            </div>
+          )}
+          <Composer busy={asking} streaming={streaming} onAsk={ask} onStop={stop} readyCount={readyCount} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function UserBubble({ text }: { text: string }) {
+  return (
+    <div className="flex justify-end">
+      <div className="max-w-[85%] rounded-2xl rounded-br-md bg-accent-soft px-4 py-2.5 text-[0.9375rem] whitespace-pre-wrap text-text">
+        {text}
+      </div>
+    </div>
+  );
+}
+
+function AssistantTurn({
+  text,
+  citations,
+  sources,
+  streaming = false,
+  status,
+  meta,
+  onShowSource,
+}: {
+  text: string;
+  citations: CitationView[];
+  sources: Map<string, Source>;
+  streaming?: boolean;
+  status?: string;
+  meta?: ReactNode;
+  onShowSource: (sourceId: string) => void;
+}) {
+  // Distinct sources behind this answer, in first-cited order.
+  const cited = useMemo(() => {
+    const seen = new Map<string, number[]>();
+    for (const c of [...citations].sort((a, b) => a.n - b.n)) {
+      for (const k of c.chunks) {
+        if (!k.sourceId) continue;
+        const ns = seen.get(k.sourceId) ?? [];
+        if (!ns.includes(c.n)) ns.push(c.n);
+        seen.set(k.sourceId, ns);
+      }
+    }
+    return [...seen];
+  }, [citations]);
+
+  return (
+    <div className="flex gap-3">
+      <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full bg-accent text-accent-fg">
+        <Sparkles className="size-3.5" />
+      </span>
+      <div className="min-w-0 flex-1">
+        {status ? (
+          <p className="flex items-center gap-2 pt-1 text-sm text-muted">
+            <LoaderCircle className="size-4 animate-spin" /> {status}
+          </p>
+        ) : (
+          <AnswerMarkdown text={text} citations={citations} sources={sources} streaming={streaming} onShowSource={onShowSource} />
+        )}
+
+        {cited.length > 0 && (
+          <div className="mt-3 flex flex-wrap gap-1.5">
+            {cited.map(([sid, ns]) => {
+              const s = sources.get(sid);
+              return (
+                <button
+                  key={sid}
+                  type="button"
+                  onClick={() => onShowSource(sid)}
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-1 text-xs text-muted transition hover:border-accent hover:text-accent"
+                  title="Show in sources"
+                >
+                  <span className="shrink-0 font-mono text-[0.65rem]">{ns.map((n) => `[${n}]`).join("")}</span>
+                  <span className="min-w-0 max-w-56 truncate">{s ? s.filename : "Deleted source"}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {meta && <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-muted">{meta}</div>}
+      </div>
+    </div>
+  );
+}
+
+function EmptyState({ readyCount, total, onAsk }: { readyCount: number; total: number | undefined; onAsk: (q: string) => void }) {
+  const suggestions = ["Summarise the key points of these sources", "What are the main concepts and how do they relate?"];
+  return (
+    <div className="flex flex-col items-center gap-4 py-12 text-center">
+      <span className="flex size-12 items-center justify-center rounded-2xl bg-accent-soft text-accent">
+        <MessageSquare className="size-6" />
+      </span>
+      <div>
+        <p className="text-lg font-semibold">Ask your sources</p>
+        <p className="mt-1 max-w-md text-sm text-muted">
+          {total === undefined
+            ? "Answers are grounded only in this notebook's sources."
+            : total === 0
+            ? "Add a source on the left first — answers are grounded only in what you upload."
+            : readyCount === 0
+              ? "Your sources are still being processed. You can ask once one is ready."
+              : `Answers cite the ${readyCount} ready source${readyCount === 1 ? "" : "s"} with numbered markers — click one to see where a claim comes from.`}
+        </p>
+      </div>
+      {readyCount > 0 && (
+        <div className="flex flex-wrap justify-center gap-2">
+          {suggestions.map((s) => (
+            <button
+              key={s}
+              type="button"
+              onClick={() => onAsk(s)}
+              className="rounded-full border border-line bg-surface px-3 py-1.5 text-sm text-muted transition hover:border-accent hover:text-accent"
+            >
+              {s}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Composer({
+  busy,
+  streaming,
+  readyCount,
+  onAsk,
+  onStop,
+}: {
+  busy: boolean;
+  streaming: boolean;
+  readyCount: number;
+  onAsk: (q: string) => Promise<boolean>;
+  onStop: () => void;
+}) {
+  const [value, setValue] = useState("");
+  const rows = Math.min(6, Math.max(1, value.split("\n").length));
+
+  async function send() {
+    if (await onAsk(value)) setValue("");
+  }
+
+  return (
+    <div className="flex items-end gap-2 rounded-2xl border border-line bg-surface p-2 shadow-sm transition focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/20">
+      {/* A bare textarea, not <Textarea>: the wrapper draws the border and focus
+          ring, and the field's own focus styles would stack a second one inside. */}
+      <textarea
+        rows={rows}
+        value={value}
+        onChange={(e) => setValue(e.target.value)}
+        onKeyDown={(e) => {
+          // Enter sends, Shift+Enter breaks the line; ignore Enter while an IME
+          // (Vietnamese Telex/VNI) is still composing a character.
+          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            send();
+          }
+        }}
+        placeholder={readyCount > 0 ? "Ask a question about your sources…" : "Ask a question…"}
+        className="max-h-40 min-h-0 flex-1 resize-none bg-transparent px-2 py-1.5 text-sm text-text outline-none placeholder:text-muted"
+      />
+      {streaming ? (
+        <Button variant="secondary" size="icon" onClick={onStop} aria-label="Stop generating" title="Stop">
+          <Square className="size-3.5 fill-current" />
+        </Button>
+      ) : (
+        <Button size="icon" onClick={send} disabled={!value.trim() || busy} aria-label="Send" title="Send (Enter)">
+          {busy ? <LoaderCircle className="size-4 animate-spin" /> : <ArrowUp className="size-4" />}
+        </Button>
+      )}
+    </div>
+  );
+}
+
+function SessionMenu({
+  sessions,
+  activeId,
+  label,
+  onSelect,
+  onDelete,
+}: {
+  sessions: ChatSession[] | undefined;
+  activeId: string | null;
+  label: string;
+  onSelect: (id: string) => void;
+  onDelete: (s: ChatSession) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useDismiss(open, [ref], () => setOpen(false));
+
+  return (
+    <div ref={ref} className="relative min-w-0">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        className="flex max-w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-sm font-medium hover:bg-surface-2"
+      >
+        <MessageSquare className="size-4 shrink-0 text-muted" />
+        <span className="truncate">{label}</span>
+        <ChevronDown className="size-3.5 shrink-0 text-muted" />
+      </button>
+      {open && (
+        <div className="absolute left-0 z-20 mt-1 w-[min(20rem,calc(100vw-2rem))] rounded-xl border border-line bg-surface p-1 shadow-xl">
+          <p className="px-2.5 pt-1.5 pb-1 text-xs font-medium text-muted">Chats</p>
+          {!sessions?.length && <p className="px-2.5 py-2 text-sm text-muted">No chats yet.</p>}
+          <ul className="max-h-80 overflow-y-auto">
+            {sessions?.map((s) => (
+              <li key={s.id} className={`group flex items-center rounded-lg ${s.id === activeId ? "bg-accent-soft" : "hover:bg-surface-2"}`}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelect(s.id);
+                    setOpen(false);
+                  }}
+                  className="min-w-0 flex-1 px-2.5 py-2 text-left"
+                >
+                  <span className={`block truncate text-sm ${s.id === activeId ? "font-medium text-accent" : ""}`}>{s.title ?? "Untitled chat"}</span>
+                  <span className="block text-xs text-muted">{timeAgo(s.updated_at)}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDelete(s)}
+                  className="mr-1 rounded-md p-1.5 text-muted opacity-0 group-hover:opacity-100 hover:bg-bad-soft hover:text-bad focus-visible:opacity-100"
+                  aria-label={`Delete ${s.title ?? "chat"}`}
+                >
+                  <Trash className="size-3.5" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
     </div>
   );
 }

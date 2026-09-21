@@ -1,41 +1,110 @@
 "use client";
 
-import { use, useEffect, useState } from "react";
-import { useToken } from "@/lib/token-store";
-import { apiFetch } from "@/lib/api";
-import type { Notebook } from "@/lib/types";
-import { SourceUploadForm } from "@/components/source-upload-form";
-import { SourceAddUrlForm } from "@/components/source-add-url-form";
-import { SourceTable } from "@/components/source-table";
+import Link from "next/link";
+import { use, useEffect, useState, type ReactNode } from "react";
+import { ArrowLeft, Library, MessageSquare } from "lucide-react";
+import { useApi } from "@/lib/use-api";
+import type { IngestStatusPayload, Notebook, Page, Source } from "@/lib/types";
+import { SourcesPanel } from "@/components/sources-panel";
 import { ChatPanel } from "@/components/chat-panel";
-import { Button } from "@/components/ui/button";
+
+type Pane = "sources" | "chat";
 
 export default function NotebookDetail({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
-  const { token } = useToken();
-  const [tab, setTab] = useState<"sources" | "chat">("sources");
-  const [notebook, setNotebook] = useState<Notebook | null>(null);
-  const [refreshKey, setRefreshKey] = useState(0);
+  const notebook = useApi<Notebook>(`/notebooks/${id}`);
+  const sources = useApi<Page<Source>>(`/notebooks/${id}/sources?page=1&page_size=100`);
+  const status = useApi<IngestStatusPayload>(`/notebooks/${id}/sources/status`);
+  // Below lg the two panes share the screen as tabs; at lg both are visible.
+  const [pane, setPane] = useState<Pane>("chat");
+  const [focus, setFocus] = useState<{ id: string; nonce: number } | null>(null);
 
+  const inProgress = status.data?.in_progress ?? false;
+  const { reload: reloadSources } = sources;
+  const { reload: reloadStatus } = status;
+
+  // Poll while anything is pending/processing; the interval callback is the
+  // only place this re-fetches, so it stops by itself once ingestion settles.
   useEffect(() => {
-    apiFetch<Notebook>(`/notebooks/${id}`, { token }).then(setNotebook).catch(() => setNotebook(null));
-  }, [id, token]);
+    if (!inProgress) return;
+    const t = setInterval(() => {
+      reloadSources();
+      reloadStatus();
+    }, 2000);
+    return () => clearInterval(t);
+  }, [inProgress, reloadSources, reloadStatus]);
+
+  // The highlight a citation puts on a source fades after a few seconds.
+  useEffect(() => {
+    if (!focus) return;
+    const t = setTimeout(() => setFocus(null), 4000);
+    return () => clearTimeout(t);
+  }, [focus]);
+
+  function showSource(sourceId: string) {
+    setFocus({ id: sourceId, nonce: Date.now() });
+    setPane("sources");
+  }
+
+  const count = sources.data?.items.length;
 
   return (
-    <div className="flex flex-col gap-4">
-      <h1 className="text-xl font-bold">{notebook ? notebook.name : id}</h1>
-      <div className="flex gap-2">
-        <Button variant={tab === "sources" ? "primary" : "ghost"} onClick={() => setTab("sources")}>Sources</Button>
-        <Button variant={tab === "chat" ? "primary" : "ghost"} onClick={() => setTab("chat")}>Chat</Button>
-      </div>
-      {tab === "sources" && (
-        <div className="flex flex-col gap-4">
-          <SourceUploadForm notebookId={id} onUploaded={() => setRefreshKey((k) => k + 1)} />
-          <SourceAddUrlForm notebookId={id} onUploaded={() => setRefreshKey((k) => k + 1)} />
-          <SourceTable notebookId={id} refreshKey={refreshKey} />
+    <main className="flex h-[calc(100dvh-3.5rem)] flex-col">
+      <div className="flex items-center gap-3 border-b border-line bg-surface px-4 py-3 sm:px-6">
+        <Link href="/" className="rounded-lg p-1.5 text-muted hover:bg-surface-2 hover:text-text" aria-label="All notebooks">
+          <ArrowLeft className="size-4" />
+        </Link>
+        <div className="min-w-0 flex-1">
+          <h1 className="truncate font-semibold">
+            {notebook.data?.name ?? (notebook.error ? "Notebook unavailable" : " ")}
+          </h1>
+          {(notebook.data?.description || notebook.error) && (
+            <p className={`truncate text-xs ${notebook.error ? "text-bad" : "text-muted"}`}>{notebook.error ?? notebook.data?.description}</p>
+          )}
         </div>
-      )}
-      {tab === "chat" && <ChatPanel notebookId={id} />}
-    </div>
+        <div className="flex rounded-lg bg-surface-2 p-0.5 lg:hidden" role="tablist">
+          <PaneTab active={pane === "sources"} onClick={() => setPane("sources")} icon={<Library className="size-3.5" />}>
+            Sources{count !== undefined ? ` ${count}` : ""}
+          </PaneTab>
+          <PaneTab active={pane === "chat"} onClick={() => setPane("chat")} icon={<MessageSquare className="size-3.5" />}>
+            Chat
+          </PaneTab>
+        </div>
+      </div>
+
+      <div className="grid min-h-0 flex-1 lg:grid-cols-[minmax(280px,340px)_minmax(0,1fr)]">
+        <aside className={`${pane === "sources" ? "flex" : "hidden"} min-h-0 flex-col border-line bg-surface lg:flex lg:border-r`}>
+          <SourcesPanel
+            notebookId={id}
+            sources={sources.data?.items}
+            loadError={sources.error}
+            inProgress={inProgress}
+            focus={focus}
+            onChanged={() => {
+              reloadSources();
+              reloadStatus();
+            }}
+          />
+        </aside>
+        <section className={`${pane === "chat" ? "flex" : "hidden"} min-h-0 flex-col lg:flex`}>
+          <ChatPanel notebookId={id} sources={sources.data?.items} onShowSource={showSource} />
+        </section>
+      </div>
+    </main>
+  );
+}
+
+function PaneTab({ active, onClick, icon, children }: { active: boolean; onClick: () => void; icon: ReactNode; children: ReactNode }) {
+  return (
+    <button
+      type="button"
+      role="tab"
+      aria-selected={active}
+      onClick={onClick}
+      className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${active ? "bg-surface text-text shadow-sm" : "text-muted"}`}
+    >
+      {icon}
+      {children}
+    </button>
   );
 }

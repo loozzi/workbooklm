@@ -1,49 +1,83 @@
 "use client";
 
 import Link from "next/link";
+import { BookOpen, Plus, Trash } from "lucide-react";
 import { useToken } from "@/lib/token-store";
-import { apiFetch, ApiError } from "@/lib/api";
-import { Button } from "@/components/ui/button";
-import { Card, CardBody } from "@/components/ui/card";
+import { apiFetch, describeError } from "@/lib/api";
+import { timeAgo } from "@/lib/format";
+import type { Notebook } from "@/lib/types";
 
 export function NotebookList({
   items,
+  onCreate,
   onDeleted,
   onError,
 }: {
-  items: { id: string; name: string; description: string | null }[];
+  items: Notebook[] | undefined;
+  onCreate: () => void;
   onDeleted: (id: string) => void;
   onError: (msg: string) => void;
 }) {
   const { token } = useToken();
 
-  async function remove(id: string) {
-    if (!confirm("Delete this notebook and everything in it?")) return;
+  async function remove(nb: Notebook) {
+    if (!confirm(`Delete “${nb.name}” and all of its sources and chats?`)) return;
     try {
-      await apiFetch<void>(`/notebooks/${id}`, { token, method: "DELETE" });
-      onDeleted(id);
+      await apiFetch<void>(`/notebooks/${nb.id}`, { token, method: "DELETE" });
+      onDeleted(nb.id);
     } catch (e) {
-      onError(e instanceof ApiError ? `${e.code}: ${e.message}` : "Unknown error");
+      onError(describeError(e));
     }
   }
 
-  if (items.length === 0) return <p className="text-sm text-zinc-500">No notebooks yet — create one.</p>;
+  if (!items) {
+    return (
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        {Array.from({ length: 3 }, (_, i) => (
+          <div key={i} className="h-36 animate-pulse rounded-xl border border-line bg-surface" />
+        ))}
+      </div>
+    );
+  }
+
   return (
-    <div className="flex flex-col gap-2">
+    <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      <button
+        type="button"
+        onClick={onCreate}
+        className="flex h-36 flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-line text-sm text-muted transition hover:border-accent hover:bg-accent-soft hover:text-accent"
+      >
+        <Plus className="size-5" />
+        {items.length === 0 ? "Create your first notebook" : "New notebook"}
+      </button>
       {items.map((nb) => (
-        <Card key={nb.id}>
-          <CardBody>
-            <div className="flex items-center justify-between gap-4">
-              <div>
-                <Link className="font-medium underline" href={`/notebooks/${nb.id}`}>
-                  {nb.name}
-                </Link>
-                {nb.description && <p className="text-sm text-zinc-500">{nb.description}</p>}
-              </div>
-              <Button variant="danger" onClick={() => remove(nb.id)}>Delete</Button>
+        <div
+          key={nb.id}
+          className="group relative flex h-36 flex-col rounded-xl border border-line bg-surface p-4 transition hover:border-accent/50 hover:shadow-md"
+        >
+          <div className="flex items-start gap-3">
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-accent-soft text-accent">
+              <BookOpen className="size-4" />
+            </span>
+            <div className="min-w-0 flex-1">
+              {/* The stretched ::after makes the whole card the link target
+                  while the delete button above it stays independently clickable. */}
+              <Link href={`/notebooks/${nb.id}`} className="line-clamp-2 font-medium leading-snug after:absolute after:inset-0 after:content-['']">
+                {nb.name}
+              </Link>
             </div>
-          </CardBody>
-        </Card>
+          </div>
+          <p className="mt-2 line-clamp-2 text-sm text-muted">{nb.description || "No description"}</p>
+          <p className="mt-auto text-xs text-muted">Updated {timeAgo(nb.updated_at)}</p>
+          <button
+            type="button"
+            onClick={() => remove(nb)}
+            className="absolute top-3 right-3 z-10 rounded-md p-1.5 text-muted opacity-0 transition group-hover:opacity-100 hover:bg-bad-soft hover:text-bad focus-visible:opacity-100"
+            aria-label={`Delete ${nb.name}`}
+          >
+            <Trash className="size-4" />
+          </button>
+        </div>
       ))}
     </div>
   );

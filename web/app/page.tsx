@@ -1,68 +1,81 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { useToken } from "@/lib/token-store";
-import { apiFetch, ApiError } from "@/lib/api";
+import { useState } from "react";
+import { ChevronLeft, ChevronRight, Plus } from "lucide-react";
+import { useApi } from "@/lib/use-api";
 import type { Notebook, Page } from "@/lib/types";
 import { NotebookCreateDialog } from "@/components/notebook-create-dialog";
 import { NotebookList } from "@/components/notebook-list";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
+import { Alert } from "@/components/ui/alert";
 
-const PAGE_SIZE = 10;
+const PAGE_SIZE = 12;
 
 export default function Home() {
-  const { token } = useToken();
   const [page, setPage] = useState(1);
-  const [data, setData] = useState<Page<Notebook> | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const load = useCallback(async () => {
-    setError(null);
-    try {
-      const res = await apiFetch<Page<Notebook>>(`/notebooks?page=${page}&page_size=${PAGE_SIZE}`, { token });
-      setData(res);
-    } catch (e) {
-      if (e instanceof ApiError && e.code === "AUTH_TOKEN_EXPIRED") {
-        setError(`${e.code}: ${e.message} — refresh your token in the token bar and retry.`);
-      } else if (e instanceof ApiError && e.code === "AUTH_INVALID_TOKEN") {
-        setError(`${e.code}: ${e.message} — paste a fresh token in the token bar.`);
-      } else {
-        setError(e instanceof Error ? (e as ApiError).code ? `${(e as ApiError).code}: ${e.message}` : e.message : "Unknown error");
-      }
-    }
-  }, [token, page]);
-
-  useEffect(() => {
-    load();
-  }, [load]);
+  const [creating, setCreating] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const notebooks = useApi<Page<Notebook>>(`/notebooks?page=${page}&page_size=${PAGE_SIZE}`);
+  const data = notebooks.data;
+  const pages = data ? Math.max(1, Math.ceil(data.total / data.page_size)) : 1;
+  const error = actionError ?? notebooks.error;
 
   return (
-    <div className="flex flex-col gap-4">
-      <div className="flex items-center justify-between">
-        <h1 className="text-xl font-bold">Notebooks</h1>
-        <NotebookCreateDialog
-          onCreated={() => {
-            setPage(1);
-            load();
+    <main className="mx-auto w-full max-w-6xl px-4 py-8 sm:px-6">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">Notebooks</h1>
+          <p className="mt-1 text-sm text-muted">
+            {data ? `${data.total} notebook${data.total === 1 ? "" : "s"}` : "Loading…"} · upload sources, then ask questions
+            grounded in them.
+          </p>
+        </div>
+        <Button onClick={() => setCreating(true)}>
+          <Plus className="size-4" /> New notebook
+        </Button>
+      </div>
+
+      {error && (
+        <div className="mt-6">
+          <Alert onClose={actionError ? () => setActionError(null) : undefined}>{error}</Alert>
+        </div>
+      )}
+
+      <div className="mt-6">
+        <NotebookList
+          items={data?.items}
+          onCreate={() => setCreating(true)}
+          onDeleted={(id) => {
+            notebooks.mutate((d) => ({ ...d, items: d.items.filter((n) => n.id !== id), total: d.total - 1 }));
+            notebooks.reload();
           }}
+          onError={setActionError}
         />
       </div>
-      {error && <Badge tone="bad">{error}</Badge>}
-      {data && (
-        <>
-          <NotebookList
-            items={data.items}
-            onDeleted={(id) => setData({ ...data, items: data.items.filter((n) => n.id !== id), total: data.total - 1 })}
-            onError={setError}
-          />
-          <div className="flex items-center gap-2 text-sm">
-            <Button variant="ghost" disabled={!data.has_previous} onClick={() => setPage((p) => p - 1)}>Prev</Button>
-            <span>page {data.page} / {Math.max(1, Math.ceil(data.total / data.page_size))} ({data.total})</span>
-            <Button variant="ghost" disabled={!data.has_next} onClick={() => setPage((p) => p + 1)}>Next</Button>
-          </div>
-        </>
+
+      {data && pages > 1 && (
+        <div className="mt-6 flex items-center justify-center gap-3 text-sm text-muted">
+          <Button variant="secondary" size="icon" disabled={!data.has_previous} onClick={() => setPage((p) => p - 1)} aria-label="Previous page">
+            <ChevronLeft className="size-4" />
+          </Button>
+          <span>
+            Page {data.page} of {pages}
+          </span>
+          <Button variant="secondary" size="icon" disabled={!data.has_next} onClick={() => setPage((p) => p + 1)} aria-label="Next page">
+            <ChevronRight className="size-4" />
+          </Button>
+        </div>
       )}
-    </div>
+
+      <NotebookCreateDialog
+        open={creating}
+        onClose={() => setCreating(false)}
+        onCreated={() => {
+          setCreating(false);
+          setPage(1);
+          notebooks.reload();
+        }}
+      />
+    </main>
   );
 }
