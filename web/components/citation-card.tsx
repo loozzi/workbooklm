@@ -56,24 +56,41 @@ export function CitationCard({
       const vw = window.innerWidth;
       const vh = window.innerHeight;
       const w = Math.min(CARD_W, vw - MARGIN * 2);
-      const h = card.offsetHeight;
-      const left = Math.min(Math.max(r.left + r.width / 2 - w / 2, MARGIN), vw - w - MARGIN);
-      const below = r.bottom + GAP;
-      const fitsBelow = below + h <= vh - MARGIN;
-      const top = fitsBelow || r.top - GAP - h < MARGIN ? below : r.top - GAP - h;
       card.style.width = `${w}px`;
+      // The card's natural height — what it would take uncapped — read off the
+      // scrolling body rather than by lifting the cap to measure: lifting it, even
+      // for a moment, collapses the body's overflow and throws the reader's
+      // scroll position back to the top.
+      const body = card.querySelector<HTMLElement>("[data-card-body]");
+      const h = card.offsetHeight + (body ? body.scrollHeight - body.clientHeight : 0);
+      const left = Math.min(Math.max(r.left + r.width / 2 - w / 2, MARGIN), vw - w - MARGIN);
+      const spaceBelow = vh - MARGIN - (r.bottom + GAP);
+      const spaceAbove = r.top - GAP - MARGIN;
+      // Below if it fits, else above if it fits, else whichever side is roomier —
+      // capped to that side, so the body scrolls inside the card instead of the
+      // card running off the screen (it used to be placed below regardless).
+      const below = h <= spaceBelow || (h > spaceAbove && spaceBelow >= spaceAbove);
+      const room = Math.max(below ? spaceBelow : spaceAbove, 120);
+      const shown = Math.min(h, room);
+      card.style.maxHeight = `${room}px`;
       card.style.left = `${left}px`;
-      card.style.top = `${top}px`;
+      card.style.top = `${below ? r.bottom + GAP : r.top - GAP - shown}px`;
       card.style.visibility = "visible";
     };
     place();
     window.addEventListener("resize", place);
-    window.addEventListener("scroll", place, true); // capture: the chat scroller, not the window, scrolls
+    // Capture: the chat scroller, not the window, scrolls. That also catches the
+    // card's own body scrolling, which moves nothing the card is placed against.
+    const onScroll = (e: Event) => {
+      if (e.target instanceof Node && card.contains(e.target)) return;
+      place();
+    };
+    window.addEventListener("scroll", onScroll, true);
     const ro = new ResizeObserver(place); // content height changes when the citation arrives
     ro.observe(card);
     return () => {
       window.removeEventListener("resize", place);
-      window.removeEventListener("scroll", place, true);
+      window.removeEventListener("scroll", onScroll, true);
       ro.disconnect();
     };
   }, [anchor]);
@@ -94,9 +111,9 @@ export function CitationCard({
       role="dialog"
       aria-label={`Citation ${n}`}
       style={{ position: "fixed", visibility: "hidden", top: 0, left: 0 }}
-      className="z-50 rounded-xl border border-line bg-surface text-text shadow-2xl shadow-black/15"
+      className="z-50 flex flex-col overflow-hidden rounded-xl border border-line bg-surface text-text shadow-2xl shadow-black/15"
     >
-      <div className="flex items-center gap-2 border-b border-line px-4 py-2.5">
+      <div className="flex shrink-0 items-center gap-2 border-b border-line px-4 py-2.5">
         <span className="flex size-6 items-center justify-center rounded-full bg-accent text-xs font-semibold text-accent-fg">{n}</span>
         <span className="text-sm font-medium">Citation</span>
         {citation && <VerifiedBadge verified={citation.verified} />}
@@ -110,7 +127,7 @@ export function CitationCard({
           <LoaderCircle className="size-4 animate-spin" /> Matching this marker to its source…
         </div>
       ) : (
-        <div className="flex max-h-[60vh] flex-col gap-3 overflow-y-auto px-4 py-3">
+        <div data-card-body className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain px-4 py-3">
           <figure className="relative rounded-lg bg-surface-2 px-3 py-2.5 pl-8 text-sm leading-relaxed">
             <Quote className="absolute top-2.5 left-2.5 size-3.5 text-muted" />
             {citation.claim}
