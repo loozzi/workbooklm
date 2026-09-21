@@ -1,30 +1,31 @@
 # /src/services/chat_answers.py
 """Turning a question into the event sequence a thread is made of.
 
-Two things live here. `AnswerEngineProtocol` is the seam generation will implement —
-a question in, `(event, payload)` pairs out — and `PlaceholderAnswerEngine` stands in
-until `GenerationService` exists, so the gateway can be built, tested and run end to
-end without pretending a model is wired up.
+Three things live here. `AnswerEngineProtocol` is the seam an engine implements — a
+question in, `(event, payload)` pairs out; `RagAnswerEngine` (services/rag_answers.py)
+is the real one, and `PlaceholderAnswerEngine` is the fallback the API boots with
+when no chat model could be built, so a stack with no API key still runs.
 
-`build_producer` is the other half: it wraps an engine so that the run also *writes*
-the answer down. That belongs here rather than in the runner, which must stay
-ignorant of what an answer is, and rather than in the route, which is finished long
-before the run is.
+`build_producer` is the other half: it wraps an engine so that the run also *reads*
+the conversation so far and *writes* the answer down. That belongs here rather than
+in the runner, which must stay ignorant of what an answer is, and rather than in the
+route, which is finished long before the run is.
 """
 
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from models.chat import ChatSession
+from models.chat import ChatRole, ChatSession
 from models.source import Source
+from rag.schemas import ChatTurn
 from repo.chat import ChatRepository, CitationDraft
 from services.chat_runner import AnswerProducer, StopSignal
 from services.chat_stream import EVENT_CITATION, EVENT_DONE, EVENT_STATUS, EVENT_TOKEN
@@ -37,12 +38,32 @@ log = structlog.get_logger(__name__)
 SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
 
+@dataclass
+class AnswerRun:
+    """The scratch pad one run and its producer share, beside the event stream.
+
+    Some of what an answer produces is not an event. `retrieved_chunks` is the
+    diagnostic snapshot of what retrieval found (D34): it is written to the message
+    row, never sent to the client, and inventing a private event name to carry it
+    would put it on the wire for every reader to ignore. The engine fills this in;
+    `build_producer` reads it once, after the last event.
+    """
+
+    retrieved_chunks: list[dict] | None = None
+
+
 class AnswerEngineProtocol(Protocol):
     """Produces one answer as a stream of events.
 
     Yields `token` and `citation` events, and may yield `status`. It does **not**
     yield `done` — that is written by `build_producer`, which is the only thing that
     knows the message id, because it is what persisted the message.
+
+    Everything past `question` is keyword-only and optional, which is what lets a
+    scripted test engine declare `**kwargs` and ignore all of it: `notebook_id`
+    (which notebook to retrieve from), `history` (the conversation so far, as
+    `rag/` types), `source_ids` (a subset of the notebook's sources) and `run` (the
+    `AnswerRun` above).
     """
 
     def answer(self, question: str, **kwargs: object) -> AsyncIterator[tuple[str, dict]]: ...
@@ -52,9 +73,10 @@ class PlaceholderAnswerEngine:
     """A stand-in that echoes the question back, one word at a time.
 
     Deliberately not a mock of a model: it emits the real event shapes, so the
-    gateway, the SSE contract and the persistence path are all exercised for real
-    while `rag/generation/` is still empty. Replacing it is one line in
-    `dependencies.py` the day `GenerationService` lands.
+    gateway, the SSE contract and the persistence path are all exercised for real.
+    It is what `api/app.py` falls back to when the configured chat model cannot be
+    constructed — a missing API key makes chat useless, not the whole API, and the
+    log line at startup says which it is.
     """
 
     async def answer(self, question: str, **_: object) -> AsyncIterator[tuple[str, dict]]:
@@ -69,6 +91,7 @@ def build_producer(
     session_factory: SessionFactory,
     session_id: uuid.UUID,
     question: str,
+    notebook_id: uuid.UUID | None = None,
     model_name: str | None = None,
 ) -> AnswerProducer:
     """Wrap an engine so the finished answer is persisted and `done` carries its id.
@@ -76,14 +99,25 @@ def build_producer(
     The message is written *after* the last token and before `done`, so the id in
     `done` always names a row a client can immediately fetch. A client that reloads
     mid-answer sees the question and no answer yet, which is the truth.
+
+    The conversation is read here too, in the run's own session, rather than handed
+    over by the route: the route's session is closed by the time the first token is
+    generated, and reading the history inside the run is also what makes it *current*
+    — it includes the question this run is answering, which the route has committed.
     """
 
     async def produce(stop: StopSignal) -> AsyncIterator[tuple[str, dict]]:
         started = time.perf_counter()
         text_parts: list[str] = []
         citations: list[CitationDraft] = []
+        run = AnswerRun()
 
-        async for event, data in engine.answer(question):
+        async with session_factory() as session:
+            history = await _history(session, session_id)
+
+        async for event, data in engine.answer(
+            question, notebook_id=notebook_id, history=history, run=run
+        ):
             if event == EVENT_TOKEN:
                 text_parts.append(str(data.get("text", "")))
             elif event == EVENT_CITATION:
@@ -105,6 +139,7 @@ def build_producer(
                 "".join(text_parts).strip(),
                 model_name=model_name,
                 citations=citations,
+                retrieved_chunks=run.retrieved_chunks,
                 stopped=stop.requested,
             )
             await session.commit()
@@ -115,13 +150,40 @@ def build_producer(
             "message_id": str(message_id),
             "generation_time_ms": int((time.perf_counter() - started) * 1000),
             "model_name": model_name,
-            "chunks_used_count": sum(len(citation.chunks) for citation in citations),
+            # What generation actually read, not how many chunks got cited: the
+            # number answers "how much evidence was behind this?", and an answer
+            # that cited two of ten sources still stood on ten.
+            "chunks_used_count": len(run.retrieved_chunks or []),
             # `done`, not `error`: the answer ended the way the user asked it to, and
             # the message id below names a row they can read back.
             "stopped": stop.requested,
         }
 
     return produce
+
+
+async def _history(session: AsyncSession, session_id: uuid.UUID) -> list[ChatTurn]:
+    """The conversation so far as `rag/` types, newest turn last.
+
+    The mapping from ORM rows to `ChatTurn` happens here because it has to happen
+    somewhere outside `rag/` (constraint 5: no ORM object crosses the boundary), and
+    this is the caller that owns the session the rows came from.
+
+    The final turn is dropped: it is the question being answered, which the route
+    committed before starting the run. Leaving it in would hand the condenser a
+    transcript whose last line is the question it was asked to resolve, and hand
+    generation the user's message twice.
+    """
+    repo = ChatRepository(session)
+    messages = await repo.load_history(session_id)
+    turns = [
+        ChatTurn(role=message.role.value, content=message.content)
+        for message in messages
+        if message.role in (ChatRole.USER, ChatRole.ASSISTANT)
+    ]
+    if turns and turns[-1].role == "user":
+        turns.pop()
+    return turns
 
 
 async def _drop_unknown_sources(
@@ -163,17 +225,30 @@ async def _drop_unknown_sources(
 def _to_draft(data: dict) -> CitationDraft:
     """A `citation` event as the row it becomes.
 
-    The wire format carries one `source_id` for the whole citation (architecture.md
-    §7.2) while the table records one per chunk, because a claim can rest on chunks
-    from two different documents. Until the engine says otherwise, every chunk in one
-    citation shares the event's source.
+    The table records one source per chunk, because a claim can rest on chunks from
+    two different documents. An engine that knows which is which says so in
+    `source_ids`, parallel to `source_chunk_ids`; one that does not sends only the
+    singular `source_id` of the documented contract (architecture.md §7.2), and every
+    chunk in the citation is attributed to it.
+
+    A `source_ids` shorter than `source_chunk_ids` falls back per chunk rather than
+    being rejected: the citation is still worth storing, and the chunk id — the part
+    that names the passage — is the one that came from the engine's own data.
     """
-    source_id = data.get("source_id")
-    source = uuid.UUID(source_id) if source_id else None
+    fallback = _as_uuid(data.get("source_id"))
+    sources = [_as_uuid(source_id) for source_id in data.get("source_ids", [])]
+    chunk_ids = [uuid.UUID(chunk_id) for chunk_id in data.get("source_chunk_ids", [])]
     return CitationDraft(
         ordinal=int(data["index"]),
         claim=str(data["claim"]),
         confidence=float(data.get("confidence", 0.0)),
         verified=bool(data.get("verified", False)),
-        chunks=[(uuid.UUID(chunk_id), source) for chunk_id in data.get("source_chunk_ids", [])],
+        chunks=[
+            (chunk_id, sources[position] if position < len(sources) else fallback)
+            for position, chunk_id in enumerate(chunk_ids)
+        ],
     )
+
+
+def _as_uuid(value: object) -> uuid.UUID | None:
+    return uuid.UUID(str(value)) if value else None

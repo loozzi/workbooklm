@@ -15,13 +15,17 @@ from api.errors import register_error_handlers
 from api.routes import chat, health, me, notebooks, sources
 from common.logging import configure_logging
 from config import Settings, get_settings
+from rag.retrieval.embeddings import EmbeddingService
+from rag.retrieval.sparse_encoder import SparseEncoder
 from rag.retrieval.vector_store import VectorStore
-from services.chat_answers import PlaceholderAnswerEngine
+from services.chat_answers import AnswerEngineProtocol, PlaceholderAnswerEngine
 from services.chat_runner import ChatRunner
 from services.chat_stream import ChatStream
 from services.database import Database
 from services.identity import build_identity_verifier
+from services.llm.factory import build_chat_model
 from services.queue import QueueClient
+from services.rag_answers import RagAnswerEngine
 from services.storage import ObjectStorage
 
 log = structlog.get_logger(__name__)
@@ -44,8 +48,61 @@ def _build_clients(app: FastAPI, settings: Settings) -> None:
     # The run outlives its request, so it cannot borrow the request's session.
     app.state.chat_session_factory = app.state.database.session
     app.state.chat_runner = ChatRunner(app.state.chat_stream)
-    # The placeholder until rag/generation/ exists; one line to swap (D35).
-    app.state.answer_engine = PlaceholderAnswerEngine()
+    app.state.answer_engine = _build_answer_engine(settings, app.state.vector_store)
+
+
+def _build_answer_engine(
+    settings: Settings, vector_store: VectorStore
+) -> AnswerEngineProtocol:
+    """The real engine, or the placeholder when a model cannot be built at all.
+
+    Same principle as the lifespan below: an API that refuses to start cannot tell
+    anyone what is wrong with it. A missing API key or a provider with no branch in
+    `factory.py` makes *chat* unusable, not notebooks, sources, ingestion or
+    /health — so the failure is logged with the reason and confined to the one
+    feature it belongs to, and every answer says plainly that it is an echo.
+
+    Constructing the chat model is the only part that can fail here; it resolves a
+    provider and opens a connection pool. Nothing below it talks to the network.
+    """
+    try:
+        chat_model = build_chat_model(settings)
+    except Exception:
+        log.warning(
+            "chat.model_unavailable",
+            provider=settings.llm.provider,
+            model=settings.llm.model,
+            detail="falling back to the placeholder answer engine; chat will echo",
+            exc_info=True,
+        )
+        return PlaceholderAnswerEngine()
+
+    # Loose constructor parameters, not a Settings object: `rag/` never imports
+    # `config` (constraint 2), so this mapping is the entry point's job — the same
+    # one `workers/settings.py` does for ingestion, against the same engine.
+    embedding_service = EmbeddingService(
+        provider=settings.embedding.provider,
+        model=settings.embedding.model,
+        base_url=settings.embedding.base_url,
+        api_key=settings.embedding.api_key,
+    )
+    sparse_encoder = (
+        SparseEncoder(
+            model=settings.sparse_embedding.model,
+            language=settings.sparse_embedding.language,
+            disable_stemmer=settings.sparse_embedding.disable_stemmer,
+            cache_dir=settings.sparse_embedding.cache_dir,
+        )
+        if settings.sparse_embedding.enabled
+        else None
+    )
+    return RagAnswerEngine(
+        settings=settings,
+        chat_model=chat_model,
+        embedding_service=embedding_service,
+        vector_store=vector_store,
+        sparse_encoder=sparse_encoder,
+    )
 
 
 class RequestContextMiddleware:

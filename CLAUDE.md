@@ -9,11 +9,15 @@ in [README.md](README.md)): infrastructure, config, storage, migrations, auth, `
 and the sources API are implemented, and ingestion is being written now on `feature/ingestion` —
 `rag/ingestion/` has the loader protocol, the PDF/text/web loaders, the baseline
 `RecursiveChunker`, and `IngestionService` wired end to end into `workers/ingestion_worker.py`.
-`rag/retrieval/` has `EmbeddingService` and `VectorStore`; the rest of it, plus `rag/generation/`
-and `scripts/`, are still empty placeholder files. `eval/` scores retrieval end to end
-(`run_eval.py` → result JSON, `compare.py` → paired bootstrap + §9 gates); generation and judge
-metrics (`metrics/faithfulness.py`, `judge/`) wait on `GenerationService`. An empty file there is a planned module,
-not a bug.
+`rag/retrieval/` has `EmbeddingService`, `VectorStore`, `SparseEncoder`, the LLM-backed condenser
+and rewriter, and `RetrievalPipeline`; no reranker is implemented, so `rerank_strategy` must stay
+`"none"`. `rag/generation/` has `GenerationService` (one streamed provider call, `[n]` markers
+parsed back into citations) and `CitationVerifier`; `summarizer.py` and the summary route are
+still empty. `services/rag_answers.py` is the entry point that wires the two together behind the
+chat gateway, and `api/app.py` falls back to `PlaceholderAnswerEngine` when no chat model can be
+built. `scripts/` is still empty. `eval/` scores retrieval end to end (`run_eval.py` → result JSON,
+`compare.py` → paired bootstrap + §9 gates); the judge metrics (`metrics/faithfulness.py`,
+`judge/`) are still unwritten. An empty file is a planned module, not a bug.
 
 ## Commands
 
@@ -117,7 +121,11 @@ These are rules, not preferences (`docs/software-architecture.md` §10):
   enum member, never a new loader class — the loader still returns one `LoadedDocument`, and
   the guards (address blocklist, size cap, redirect cap) must apply to every method (D25).
 - `src/services/llm/` — the one door to a chat model (`architecture.md` §8.3, D27): `LLMClient`
-  times, prices and records every call into an injected `UsageSink`. It is shared by `api/`,
+  times, prices and records every call into an injected `UsageSink`, through `ainvoke` or
+  `astream` — a caller that needs tokens must not hold the chat model itself, or its call leaves
+  no ledger row. Provider quirks (OpenAI's `stream_usage`, Ollama's `num_predict`) live in
+  `factory.py`, never on the wrapper's signature. A model missing from `pricing.py` records
+  `cost_usd=None`, which reads as "unpriced" rather than as free — add the row, do not guess. It is shared by `api/`,
   `workers/`, `eval/` **and `rag/`** — the only `services/` package `rag/` may import. The exception
   holds only while the package stays a leaf: no FastAPI, no SQLAlchemy, no import from `api/`,
   `workers/`, `models/` or another `services/` module, and no `get_settings()` call (taking a

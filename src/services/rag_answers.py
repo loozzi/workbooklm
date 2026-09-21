@@ -1,0 +1,243 @@
+# /src/services/rag_answers.py
+"""The answer engine that actually calls a model: retrieval, then generation.
+
+This is the seam `PlaceholderAnswerEngine` was holding open (D35). It is the entry
+point in the `rag/` sense — the one place that reads `Settings`, builds the
+collaborators the engine needs and maps configuration onto the plain Pydantic
+objects `rag/` trades in. `rag/` itself reads no environment (enforced constraint 2),
+so this mapping is deliberately duplicated here rather than pushed inward; it is the
+same mapping `workers/settings.py` does for ingestion, and the one `eval/` copies to
+prove its numbers describe production.
+
+**Why the LLM client is built per answer and the chat model is not.** The chat model
+owns an HTTP connection pool and is expensive to construct, so it is built once at
+startup and shared. `LLMClient` is the opposite: it carries the notebook id and the
+usage sink for *this* answer, and is cheap (§8.3). One long-lived model, one wrapper
+per run — and because condenser, rewriter and generation all take that same wrapper,
+every provider call an answer makes lands in one sink under one notebook id.
+"""
+
+import uuid
+from collections.abc import AsyncIterator, Sequence
+
+import structlog
+from langchain_core.language_models.chat_models import BaseChatModel
+
+from config import Settings
+from rag.generation.service import GenerationService
+from rag.generation.verifier import CitationVerifier
+from rag.retrieval.embeddings import EmbeddingService
+from rag.retrieval.pipeline import RetrievalPipeline
+from rag.retrieval.query_condenser import LLMQueryCondenser
+from rag.retrieval.query_rewriter import LLMQueryRewriter
+from rag.retrieval.sparse_encoder import SparseEncoder
+from rag.retrieval.vector_store import VectorStore
+from rag.schemas import (
+    AnswerStreamEvent,
+    ChatTurn,
+    CitationEvent,
+    GenerationConfig,
+    RetrievalConfig,
+    RetrievalResult,
+    StatusEvent,
+    TokenEvent,
+)
+from services.chat_answers import AnswerRun
+from services.chat_stream import EVENT_CITATION, EVENT_STATUS, EVENT_TOKEN
+from services.llm.client import LLMClient
+from services.llm.usage import ListUsageSink
+
+log = structlog.get_logger(__name__)
+
+
+def retrieval_config(settings: Settings) -> RetrievalConfig:
+    """`InferenceSettings` -> what the pipeline obeys. Field for field, no cleverness.
+
+    Written out rather than `RetrievalConfig(**settings.inference.model_dump())`: the
+    two models share most field names today and must not be coupled by that
+    coincidence. A generation field added to `InferenceSettings` would otherwise
+    arrive here as a `ValidationError` at boot.
+    """
+    inference = settings.inference
+    return RetrievalConfig(
+        condense_history_max_tokens=inference.condense_history_max_tokens,
+        rewrite_strategy=inference.rewrite_strategy,
+        multi_query_count=inference.multi_query_count,
+        dense_enabled=inference.dense_enabled,
+        dense_top_k=inference.dense_top_k,
+        sparse_enabled=inference.sparse_enabled,
+        sparse_top_k=inference.sparse_top_k,
+        fusion_strategy=inference.fusion_strategy,
+        rrf_k=inference.rrf_k,
+        rerank_strategy=inference.rerank_strategy,
+        rerank_top_k=inference.rerank_top_k,
+        rerank_threshold=inference.rerank_threshold,
+        final_top_k=inference.final_top_k,
+    )
+
+
+def generation_config(settings: Settings) -> GenerationConfig:
+    """`InferenceSettings` -> what generation obeys. The other half of the mapping."""
+    inference = settings.inference
+    return GenerationConfig(
+        max_context_tokens=inference.max_context_tokens,
+        tokenizer=inference.tokenizer,
+        history_turns=inference.history_turns,
+        verify_citations=inference.verify_citations,
+        verification_threshold=inference.verification_threshold,
+    )
+
+
+class RagAnswerEngine:
+    """Retrieval + generation behind the `AnswerEngineProtocol` the gateway reads.
+
+    Holds only long-lived collaborators. Everything per-answer — the LLM client, the
+    pipeline, the generation service — is built inside `answer`, which costs a few
+    object allocations and buys the property that two concurrent answers in two
+    notebooks never share a usage sink or a notebook id.
+    """
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        chat_model: BaseChatModel,
+        embedding_service: EmbeddingService,
+        vector_store: VectorStore,
+        sparse_encoder: SparseEncoder | None = None,
+    ) -> None:
+        self._settings = settings
+        self._chat_model = chat_model
+        self._embedding_service = embedding_service
+        self._vector_store = vector_store
+        self._sparse_encoder = sparse_encoder
+        self._retrieval_config = retrieval_config(settings)
+        self._generation_config = generation_config(settings)
+        # Built once: it holds the embedding service and two numbers, and nothing
+        # about it is per-answer.
+        self._verifier = CitationVerifier(
+            embedding_service,
+            embedding_dimension=settings.embedding.dimensions,
+            similarity_threshold=settings.inference.verification_threshold,
+        )
+        if self._retrieval_config.sparse_enabled and sparse_encoder is None:
+            # The pipeline would raise this on the first question instead, which is
+            # a 500 per user rather than one line at startup.
+            log.warning(
+                "answer_engine.sparse_without_encoder",
+                detail="inference.sparse_enabled is on but no SparseEncoder was built",
+            )
+
+    async def answer(
+        self,
+        question: str,
+        *,
+        notebook_id: uuid.UUID | None = None,
+        history: Sequence[ChatTurn] = (),
+        source_ids: Sequence[uuid.UUID] | None = None,
+        run: AnswerRun | None = None,
+        **_: object,
+    ) -> AsyncIterator[tuple[str, dict]]:
+        """One answer as wire events: `status`, `token`s, then a `citation` per marker.
+
+        No `done` and no `error`. `done` needs the persisted message id and belongs
+        to `build_producer`; an exception raised here becomes `error` in `ChatRunner`,
+        which is the one place that guarantees a thread ends exactly once.
+        """
+        if notebook_id is None:
+            raise ValueError("RagAnswerEngine.answer requires a notebook_id")
+
+        llm = LLMClient(
+            model=self._chat_model,
+            provider=self._settings.llm.provider,
+            model_name=self._settings.llm.model,
+            sink=ListUsageSink(),
+            notebook_id=notebook_id,
+        )
+        turns = list(history)
+
+        yield EVENT_STATUS, {"stage": "retrieving"}
+        result = await self._retrieve(llm, notebook_id, question, turns, source_ids)
+        if run is not None:
+            run.retrieved_chunks = _snapshot(result)
+
+        generation = GenerationService(llm, self._verifier, self._generation_config)
+        async for event in generation.astream_answer(question, result.chunks, turns):
+            yield _to_wire(event)
+
+    async def _retrieve(
+        self,
+        llm: LLMClient,
+        notebook_id: uuid.UUID,
+        question: str,
+        history: list[ChatTurn],
+        source_ids: Sequence[uuid.UUID] | None,
+    ) -> RetrievalResult:
+        pipeline = RetrievalPipeline(
+            embedding_service=self._embedding_service,
+            vector_store=self._vector_store,
+            embedding_dimension=self._settings.embedding.dimensions,
+            sparse_encoder=self._sparse_encoder,
+            condenser=LLMQueryCondenser(llm),
+            rewriter=LLMQueryRewriter(llm, self._retrieval_config.multi_query_count),
+            # No reranker is implemented yet. `RetrievalConfig.rerank_strategy`
+            # defaults to "none", and setting it to anything else fails loudly in
+            # `_check_wiring` rather than silently skipping the stage.
+            reranker=None,
+        )
+        return await pipeline.aretrieve(
+            notebook_id,
+            question,
+            config=self._retrieval_config,
+            history=history,
+            source_ids=source_ids,
+        )
+
+
+def _to_wire(event: AnswerStreamEvent) -> tuple[str, dict]:
+    """A `rag/` event as the (name, payload) pair the stream publishes (§7.2).
+
+    The translation happens here, at the boundary, rather than inside `rag/`: the
+    engine must not know that its output becomes SSE, and the wire contract must not
+    be changeable by an edit inside the engine.
+    """
+    match event:
+        case StatusEvent():
+            return EVENT_STATUS, {"stage": event.stage.value}
+        case TokenEvent():
+            return EVENT_TOKEN, {"text": event.text}
+        case CitationEvent():
+            citation = event.citation
+            return EVENT_CITATION, {
+                "index": citation.index,
+                "claim": citation.claim,
+                "source_chunk_ids": [str(chunk_id) for chunk_id in citation.source_chunk_ids],
+                # Parallel to source_chunk_ids — chunk i came from source i. The
+                # singular `source_id` stays for the documented contract and for a
+                # client that only wants somewhere to link to.
+                "source_ids": [str(source_id) for source_id in citation.source_ids],
+                "source_id": str(citation.source_ids[0]) if citation.source_ids else None,
+                "confidence": citation.confidence,
+                "verified": citation.verified,
+            }
+    raise TypeError(f"unhandled answer event: {type(event).__name__}")
+
+
+def _snapshot(result: RetrievalResult) -> list[dict]:
+    """What retrieval returned, as the JSON a human reads when an answer looks wrong.
+
+    `chat_messages.retrieved_chunks_json` is a diagnostic, never queried (D34), so it
+    holds the identifiers and the scores rather than the chunk text: the text is in
+    Qdrant under exactly these ids, and copying it into every transcript row would
+    multiply the size of the table by the size of the corpus.
+    """
+    return [
+        {
+            "chunk_id": str(scored.chunk.point_id),
+            "source_id": str(scored.chunk.source_id),
+            "chunk_index": scored.chunk.chunk_index,
+            "score": scored.score,
+            "retriever": scored.source,
+        }
+        for scored in result.chunks
+    ]

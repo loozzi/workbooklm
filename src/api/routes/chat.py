@@ -339,6 +339,7 @@ async def ask(
             session_factory=session_factory,
             session_id=chat_session.id,
             question=body.message,
+            notebook_id=notebook.id,
             model_name=settings.llm.model,
         ),
     )

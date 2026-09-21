@@ -527,3 +527,113 @@ class RetrievalResult(BaseModel):
     timings: StageTimings
     candidate_count: int # The number of candidates retrieved before reranking and final filtering.
     source_ids: list[uuid.UUID] | None = None
+
+
+# ---------------------------------------------------------------------------
+# Generation I/O (architecture.md §5.3)
+# ---------------------------------------------------------------------------
+
+
+class Citation(BaseModel):
+    """One claim and the chunks that support it.
+
+    `index` is the `[n]` marker as it appears in `CitedAnswer.answer_text`, and `n`
+    is the 1-based position of a chunk in the context the model was given. It is
+    also `chat_citations.ordinal`, which is unique per message — so there is exactly
+    one citation per marker, and a marker used by two sentences produces one
+    citation whose claim names both. Numbering the citations independently of the
+    markers would leave the text pointing at `[3]` while the third row said
+    something else.
+
+    `source_ids` is parallel to `source_chunk_ids`: chunk i came from source i. A
+    claim can rest on chunks from two documents, which is exactly what
+    `chat_citation_chunks` records one row per.
+    """
+
+    index: int = Field(ge=1)
+    claim: str
+    source_chunk_ids: list[uuid.UUID]
+    source_ids: list[uuid.UUID]
+    # 0.0 until a verifier has run. Not None: "not verified" and "verified at 0.0"
+    # are told apart by `verified`, and a float that is sometimes None makes every
+    # consumer branch for a case the pair already covers.
+    confidence: float = 0.0
+    verified: bool = False
+
+
+class CitedAnswer(BaseModel):
+    """A finished answer: the text, what justifies it, and what it cost in time.
+
+    `chunks_used` is the context the model actually saw after the token budget was
+    applied — not everything retrieval returned. That is the list a citation's `[n]`
+    indexes into, so storing anything wider would make the markers lie.
+    """
+
+    answer_text: str
+    citations: list[Citation] = Field(default_factory=list)
+    chunks_used: list[ScoredChunk] = Field(default_factory=list)
+    model_name: str
+    generation_time_ms: int = 0
+    # True when the model was never called because retrieval returned nothing. The
+    # answer is then the refusal below, and it is not a failure — it is the grounded
+    # behaviour, and the caller may want to say so differently in the UI.
+    abstained: bool = False
+
+
+class StatusStage(enum.StrEnum):
+    """What a `status` event says is happening. The wire values of architecture.md §7.2."""
+
+    RETRIEVING = "retrieving"
+    GENERATING = "generating"
+    VERIFYING = "verifying"
+
+
+class StatusEvent(BaseModel):
+    type: Literal["status"] = "status"
+    stage: StatusStage
+
+
+class TokenEvent(BaseModel):
+    type: Literal["token"] = "token"
+    # Carries its own spacing: the client concatenates and never re-joins, because
+    # only the model knows whether a piece starts a new word.
+    text: str
+
+
+class CitationEvent(BaseModel):
+    type: Literal["citation"] = "citation"
+    citation: Citation
+
+
+# What `GenerationService` yields while streaming. A tagged union rather than one
+# model with three optional payloads, so a handler that forgets a branch fails at
+# the match instead of reading a None. `done` is deliberately not here: only the
+# caller that persisted the message knows its id (services/chat_answers.py).
+AnswerStreamEvent = StatusEvent | TokenEvent | CitationEvent
+
+
+class GenerationConfig(BaseModel):
+    """The rules generation obeys, injected rather than read from the environment.
+
+    Same contract as `RetrievalConfig` and `ChunkConfig`: `rag/` reads no settings of
+    its own (CLAUDE.md, enforced constraint 2), and the defaults mirror
+    `config.InferenceSettings` so `eval/` and a CLI reproduce production without
+    repeating the mapping.
+    """
+
+    # How much of the retrieved context reaches the prompt, in cl100k tokens. The
+    # budget is enforced by dropping whole chunks from the end of the ranked list,
+    # never by truncating one: half a chunk is a citation that points at text the
+    # model never saw.
+    max_context_tokens: int = 6000
+    tokenizer: str = "cl100k_base"
+    # How many turns of the conversation go into the generation prompt. Distinct
+    # from `RetrievalConfig.condense_history_max_tokens`, which decides what is
+    # *searched* for — a model answering "and the second one?" needs the previous
+    # turn even though retrieval already resolved it into a standalone question.
+    history_turns: int = 6
+    verify_citations: bool = True
+    # D6: cosine similarity between the claim and the chunk it cites. 0.75 is the
+    # documented default; below it the claim is shown with `verified: false` rather
+    # than dropped, because a claim the UI dims is more honest than one it hides.
+    verification_threshold: float = 0.75

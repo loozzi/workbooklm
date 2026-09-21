@@ -244,6 +244,45 @@ class IngestionSettings(BaseModel):
         return self.max_file_size_mb * 1024 * 1024
 
 
+class InferenceSettings(BaseModel):
+    """The knobs of the read path: what gets retrieved, and how it gets answered.
+
+    Mirrors `rag.schemas.RetrievalConfig` and `rag.schemas.GenerationConfig` field for
+    field, the way `IngestionSettings` mirrors `ChunkConfig`. The duplication is the
+    price of enforced constraint 2 — `rag/` reads no environment of its own — and the
+    mapping lives at the entry point (`api/app.py`), which is also what lets `eval/`
+    drive the engine with a config no `.env` ever named.
+
+    Separate from `LLMSettings`, which says *which model* answers. These say what the
+    engine does around it, and they are the fields an experiment moves.
+    """
+
+    # Retrieval (rag.schemas.RetrievalConfig)
+    condense_history_max_tokens: int = 2000
+    rewrite_strategy: Literal["hyde", "multi-query", "none"] = "hyde"
+    multi_query_count: int = 3
+    dense_enabled: bool = True
+    dense_top_k: int = 10
+    sparse_enabled: bool = True
+    sparse_top_k: int = 10
+    fusion_strategy: Literal["rrf", "none"] = "rrf"
+    rrf_k: int = 60
+    rerank_strategy: Literal["cohere", "bge", "none"] = "none"
+    rerank_top_k: int = 5
+    rerank_threshold: float = 0.0
+    final_top_k: int = 10
+
+    # Generation (rag.schemas.GenerationConfig)
+    max_context_tokens: int = 6000
+    history_turns: int = 6
+    verify_citations: bool = True
+    verification_threshold: float = 0.75
+    # The tokenizer both budgets are counted in. One field, not two: a context budget
+    # and a history budget measured in different units would be incomparable, and
+    # nothing here is model-specific enough to justify the second knob.
+    tokenizer: str = "cl100k_base"
+
+
 class LoggingSettings(BaseModel):
     """How every process in the system writes its logs.
 
@@ -313,6 +352,7 @@ class Settings(BaseSettings):
     embedding: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
     sparse_embedding: SparseEmbeddingSettings = Field(default_factory=SparseEmbeddingSettings)
     llm: LLMSettings = Field(default_factory=LLMSettings)
+    inference: InferenceSettings = Field(default_factory=InferenceSettings)
     chat: ChatSettings = Field(default_factory=ChatSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
     auth: AuthSettings = Field(default_factory=AuthSettings)

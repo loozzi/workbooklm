@@ -12,13 +12,13 @@ importing the client must not import `config` or a provider SDK into the engine.
 """
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from time import perf_counter
 from typing import Any
 
 import structlog
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, UsageMetadata
+from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, UsageMetadata
 
 from services.llm.pricing import PRICING_VERSION, price
 from services.llm.schemas import LLMUsage, Operation
@@ -84,6 +84,64 @@ class LLMClient:
             raise
         self._emit(operation, response.usage_metadata, started, attempt)
         return response
+
+    async def astream(
+        self,
+        operation: Operation,
+        messages: Sequence[BaseMessage],
+        *,
+        attempt: int = 1,
+        **kwargs: Any,
+    ) -> AsyncIterator[AIMessageChunk]:
+        """Stream one call, yielding chunks, and record exactly one `LLMUsage` at the end.
+
+        The streaming twin of `ainvoke`, and the reason `LLMClient` can stay the one
+        door: a caller that needed token-by-token output would otherwise have to hold
+        the `BaseChatModel` itself, and every such call would vanish from the ledger.
+
+        Usage arrives on the *last* chunk, not the first, so the record is emitted
+        after the iterator is exhausted — which means a consumer that abandons the
+        stream half way (a Stop, a disconnect) records what was billed up to the
+        point it stopped, through the `GeneratorExit`/`CancelledError` path below.
+        Providers that only report usage when asked are configured in `factory.py`;
+        one that reports nothing still gets a row, with zero tokens.
+
+        Args:
+            operation (Operation): The pipeline step responsible for this call.
+            messages (Sequence[BaseMessage]): Sent to the model unchanged.
+            attempt (int): This call's ordinal when the caller retries.
+            **kwargs: Forwarded to the model's `astream`.
+
+        Yields:
+            AIMessageChunk: Each piece as the provider sends it. `chunk.text` is the
+                text to concatenate; a chunk carrying only usage has an empty one.
+        """
+        started = perf_counter()
+        # Accumulated rather than tracked by hand: adding AIMessageChunks is how
+        # LangChain merges partial usage across providers that split it over several
+        # chunks, and re-implementing that sum here would be a second, worse copy.
+        accumulated: AIMessageChunk | None = None
+        try:
+            async for chunk in self._model.astream(messages, **kwargs):
+                accumulated = chunk if accumulated is None else accumulated + chunk
+                yield chunk
+        # A consumer that stops iterating closes this generator, which arrives here as
+        # GeneratorExit. That is the Stop button, not a failure: the call happened and
+        # was billed, so it is recorded with status "ok" and whatever usage had
+        # arrived. Recording it as an error would put every Stop on the error rate.
+        except GeneratorExit:
+            self._emit(operation, self._usage_of(accumulated), started, attempt)
+            raise
+        # BaseException, not Exception, for the reason ainvoke gives: a cancelled
+        # request raises CancelledError and the provider bills that call anyway.
+        except BaseException as exc:
+            self._emit(operation, self._usage_of(accumulated), started, attempt, error=exc)
+            raise
+        self._emit(operation, self._usage_of(accumulated), started, attempt)
+
+    @staticmethod
+    def _usage_of(accumulated: AIMessageChunk | None) -> UsageMetadata | None:
+        return accumulated.usage_metadata if accumulated is not None else None
 
     def _emit(
         self,
