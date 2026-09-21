@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Download, FileText, Globe, Link2, LoaderCircle, RotateCw, Trash, Upload } from "lucide-react";
 import { useToken } from "@/lib/token-store";
-import { apiFetch, ApiError, describeError } from "@/lib/api";
+import { apiFetch, describeError } from "@/lib/api";
 import { displayName, formatBytes } from "@/lib/format";
 import type { Source, SourceStatus } from "@/lib/types";
 import { Button } from "@/components/ui/button";
@@ -240,9 +240,12 @@ function SourceItem({
           {s.error_message && <p className="mt-1 text-xs break-words text-bad">{s.error_message}</p>}
         </div>
         <div className="flex shrink-0 items-center opacity-0 transition group-focus-within:opacity-100 group-hover:opacity-100">
-          <a href={`/api/sources/${s.id}/download`} className="rounded-md p-1.5 text-muted hover:bg-surface hover:text-text" title="Download">
-            <Download className="size-3.5" />
-          </a>
+          {/* A web page has nothing to download until the worker has fetched it. */}
+          {!(s.source_type === "web" && s.file_size_bytes === 0) && (
+            <a href={`/api/sources/${s.id}/download`} className="rounded-md p-1.5 text-muted hover:bg-surface hover:text-text" title="Download">
+              <Download className="size-3.5" />
+            </a>
+          )}
           <button type="button" onClick={onReingest} disabled={busy} className="rounded-md p-1.5 text-muted hover:bg-surface hover:text-text disabled:opacity-40" title="Re-ingest">
             <RotateCw className="size-3.5" />
           </button>
@@ -267,17 +270,11 @@ function AddUrlForm({ notebookId, onAdded }: { notebookId: string; onAdded: () =
     setBusy(true);
     try {
       await apiFetch(`/notebooks/${notebookId}/add-url`, { token, method: "POST", json: { url: url.trim() } });
-      setMsg({ ok: true, text: "Queued for fetching." });
+      setMsg({ ok: true, text: "Queued — the page is fetched in the background." });
       setUrl("");
       onAdded();
     } catch (e) {
-      setMsg({
-        ok: false,
-        text:
-          e instanceof ApiError && e.status === 404 && e.code === "UNKNOWN"
-            ? "ADD_URL_UNSUPPORTED: this backend has no POST /notebooks/{id}/add-url yet."
-            : describeError(e),
-      });
+      setMsg({ ok: false, text: describeError(e) });
     } finally {
       setBusy(false);
     }

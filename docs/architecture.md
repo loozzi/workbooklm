@@ -1,10 +1,12 @@
 # WorkbookLM — Architecture Detail Document
 
-> **Version:** 1.8
+> **Version:** 1.9
 > **Author:** Nguyen Quang Thao
 > **Date:** September 2026
 > **Parent Document:** WorkbookLM Project Proposal v1.1
 > **Status:** Living Document
+
+> **Changelog v1.9** — `POST /notebooks/{id}/add-url` is implemented as specified (§6.2, D22–D24): `SourceIntakeService.accept_url` validates, normalizes and dedupes the URL and writes a `pending` web row for the worker to fetch. Validation now also refuses credentials in the URL and applies the 500-character cap after normalization; the trailing-slash and query-sort rules are spelled out for a bare `/` and repeated keys. `GET /sources/{id}/download` returns `409 SOURCE_UNAVAILABLE` for a web source not fetched yet.
 
 > **Changelog v1.8** — Chat sessions are titled automatically: the first question's thread carries a new `title` SSE event before `done`, produced by one `title` LLM call run alongside the answer and persisted to `chat_sessions.title` (§6.2, D37). New `title` ledger operation (§4.1, §8.3). `POST /notebooks/{id}/chat` now rejects a `session_id` belonging to another notebook with `404 CHAT_SESSION_NOT_FOUND` (§6.2).
 
@@ -1324,7 +1326,7 @@ Two fields, deliberately. The row is not finished — `chunk_count`, `metadata_j
 
 A separate path rather than a second body shape on `/sources` (D22), and `source_type` is not a field: this endpoint produces `web` sources and nothing else, so accepting the value would only create a way for a client to contradict the path it called.
 
-**What this request does not do: fetch the page.** It validates the scheme (`http`/`https`), that the URL parses and has a host, that it is ≤ 500 characters, and the per-notebook source cap; then it normalizes the URL, hashes it, writes a `pending` row and enqueues. Everything else about the URL is unknown until the worker runs, and a fetch failure is reported the way every other ingestion failure is — `status = failed` with an `error_message` — not as a synchronous error here. An earlier draft (UC-1b step 4) sent a `HEAD` request with a 5s timeout to check reachability: it was dropped because it puts a third-party network call in a request path, fetches the site twice, opens the SSRF surface inside the API process instead of the worker, and still cannot promise the page is reachable a second later when the job actually runs.
+**What this request does not do: fetch the page.** It validates the scheme (`http`/`https`), that the URL parses and has a host and a valid port, that it carries no username or password (the URL becomes the source's visible name, and stripping credentials silently would fetch a different page than the one meant), that it is ≤ 500 characters both as submitted and after normalization (the length of `sources.filename`), and the per-notebook source cap; then it normalizes the URL, hashes it, writes a `pending` row and enqueues. Everything else about the URL is unknown until the worker runs, and a fetch failure is reported the way every other ingestion failure is — `status = failed` with an `error_message` — not as a synchronous error here. An earlier draft (UC-1b step 4) sent a `HEAD` request with a 5s timeout to check reachability: it was dropped because it puts a third-party network call in a request path, fetches the site twice, opens the SSRF surface inside the API process instead of the worker, and still cannot promise the page is reachable a second later when the job actually runs.
 
 **URL normalization.** This is the string `content_hash` is computed over (D23), and therefore the exact definition of "this link is already in the notebook":
 
@@ -1333,13 +1335,15 @@ A separate path rather than a second body shape on `/sources` (D22), and `source
 | Lowercase the scheme and host | `HTTPS://Example.COM/a` → `https://example.com/a` |
 | Drop the default port | `https://example.com:443/a` → `https://example.com/a` |
 | Drop the fragment | `.../article#section-2` → `.../article` |
-| Strip one trailing slash from a non-empty path | `.../article/` → `.../article` |
+| Strip one trailing slash from a non-empty path (a bare `/` becomes empty) | `.../article/` → `.../article`; `https://example.com/` → `https://example.com` |
 | Drop known tracking parameters (`utm_*`, `fbclid`, `gclid`, `mc_eid`) | `?utm_source=x&id=7` → `?id=7` |
-| Sort the remaining query parameters | `?b=2&a=1` → `?a=1&b=2` |
+| Sort the remaining query parameters by key, stably (a repeated key keeps its order) | `?b=2&a=1` → `?a=1&b=2`; `?a=2&a=1` unchanged |
 
 The rest of the query string is kept: on a large part of the web, `?id=7` *is* the document. Note what normalization does **not** attempt — following redirects, resolving `www.`, or comparing page content. Two URLs that differ after these rules are two sources, even if they serve the same article (D23).
 
-**Errors:** `409 SOURCE_DUPLICATE` (this link is already in the notebook), `422 SOURCE_INVALID_URL`, `422 SOURCE_LIMIT_REACHED`.
+**Errors:** `409 SOURCE_DUPLICATE` (this link is already in the notebook), `422 SOURCE_INVALID_URL` (the message says which rule failed), `422 SOURCE_LIMIT_REACHED`.
+
+Until the worker has fetched and archived the page, the source has a reserved `storage_key` and no object: `GET /sources/{id}/download` answers `409 SOURCE_UNAVAILABLE` for it rather than signing a URL to nothing. Implemented by `SourceIntakeService.accept_url` and `normalize_url` in `services/sources.py`.
 
 #### POST /notebooks/{id}/chat
 
