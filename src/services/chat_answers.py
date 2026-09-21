@@ -12,6 +12,7 @@ in the runner, which must stay ignorant of what an answer is, and rather than in
 route, which is finished long before the run is.
 """
 
+import asyncio
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -25,10 +26,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.chat import ChatRole, ChatSession
 from models.source import Source
+from rag.generation.titler import fallback_title
 from rag.schemas import ChatTurn
 from repo.chat import ChatRepository, CitationDraft
 from services.chat_runner import AnswerProducer, StopSignal
-from services.chat_stream import EVENT_CITATION, EVENT_DONE, EVENT_STATUS, EVENT_TOKEN
+from services.chat_stream import (
+    EVENT_CITATION,
+    EVENT_DONE,
+    EVENT_STATUS,
+    EVENT_TITLE,
+    EVENT_TOKEN,
+)
 
 log = structlog.get_logger(__name__)
 
@@ -36,6 +44,11 @@ log = structlog.get_logger(__name__)
 # moment the response is sent, and the run outlives the response by design — reusing
 # it would be a use-after-close on the first token.
 SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
+
+# How long the run waits for the title once the answer is finished. The title call
+# started with the answer and is a few output tokens, so it is almost always done by
+# now; a provider that is slow for this one call must not hold `done` hostage.
+TITLE_WAIT_SECONDS = 10.0
 
 
 @dataclass
@@ -69,6 +82,21 @@ class AnswerEngineProtocol(Protocol):
     def answer(self, question: str, **kwargs: object) -> AsyncIterator[tuple[str, dict]]: ...
 
 
+class SessionTitlerProtocol(Protocol):
+    """Names a session from its first question. Must not raise for a model failure —
+    degrade to a worse title instead; `build_producer` still guards against it."""
+
+    async def title(self, question: str, *, notebook_id: uuid.UUID | None = None) -> str: ...
+
+
+class TruncatingTitler:
+    """The question itself, cut to fit. No model: the titler for a stack without one,
+    and what a test app gets when it installs no titler of its own."""
+
+    async def title(self, question: str, **_: object) -> str:
+        return fallback_title(question)
+
+
 class PlaceholderAnswerEngine:
     """A stand-in that echoes the question back, one word at a time.
 
@@ -84,6 +112,9 @@ class PlaceholderAnswerEngine:
         for word in f"You asked: {question}".split():
             yield EVENT_TOKEN, {"text": f"{word} "}
 
+    async def title(self, question: str, **_: object) -> str:
+        return fallback_title(question)
+
 
 def build_producer(
     *,
@@ -93,6 +124,7 @@ def build_producer(
     question: str,
     notebook_id: uuid.UUID | None = None,
     model_name: str | None = None,
+    titler: SessionTitlerProtocol | None = None,
 ) -> AnswerProducer:
     """Wrap an engine so the finished answer is persisted and `done` carries its id.
 
@@ -104,6 +136,10 @@ def build_producer(
     over by the route: the route's session is closed by the time the first token is
     generated, and reading the history inside the run is also what makes it *current*
     — it includes the question this run is answering, which the route has committed.
+
+    With a `titler` (the route passes one only for a session's first question), the
+    title is generated concurrently with the answer, written in the same commit as
+    the answer, and sent as a `title` event just before `done` (D37).
     """
 
     async def produce(stop: StopSignal) -> AsyncIterator[tuple[str, dict]]:
@@ -111,39 +147,62 @@ def build_producer(
         text_parts: list[str] = []
         citations: list[CitationDraft] = []
         run = AnswerRun()
+        # Started now, beside the answer, so it costs the user no waiting: by the
+        # time the last token is out, a six-word title has long been written.
+        title_task = (
+            asyncio.create_task(titler.title(question, notebook_id=notebook_id))
+            if titler is not None
+            else None
+        )
 
-        async with session_factory() as session:
-            history = await _history(session, session_id)
+        try:
+            async with session_factory() as session:
+                history = await _history(session, session_id)
 
-        async for event, data in engine.answer(
-            question, notebook_id=notebook_id, history=history, run=run
-        ):
-            if event == EVENT_TOKEN:
-                text_parts.append(str(data.get("text", "")))
-            elif event == EVENT_CITATION:
-                citations.append(_to_draft(data))
-            yield event, data
-            # Checked after yielding, not before: whatever the engine produced is
-            # already the user's, so it is published first and kept below. Stopping
-            # then falls through to the same persistence path a finished answer
-            # takes — Stop is an early ending, not a failure.
-            if stop.requested:
-                break
+            async for event, data in engine.answer(
+                question, notebook_id=notebook_id, history=history, run=run
+            ):
+                if event == EVENT_TOKEN:
+                    text_parts.append(str(data.get("text", "")))
+                elif event == EVENT_CITATION:
+                    citations.append(_to_draft(data))
+                yield event, data
+                # Checked after yielding, not before: whatever the engine produced is
+                # already the user's, so it is published first and kept below. Stopping
+                # then falls through to the same persistence path a finished answer
+                # takes — Stop is an early ending, not a failure.
+                if stop.requested:
+                    break
 
-        async with session_factory() as session:
-            repo = ChatRepository(session)
-            citations = await _drop_unknown_sources(session, citations)
-            chat_session = await session.get(ChatSession, session_id)
-            message = await repo.append_assistant_message(
-                chat_session,
-                "".join(text_parts).strip(),
-                model_name=model_name,
-                citations=citations,
-                retrieved_chunks=run.retrieved_chunks,
-                stopped=stop.requested,
-            )
-            await session.commit()
-            message_id = message.id
+            title = await _settle_title(title_task, question) if title_task else None
+
+            async with session_factory() as session:
+                repo = ChatRepository(session)
+                citations = await _drop_unknown_sources(session, citations)
+                chat_session = await session.get(ChatSession, session_id)
+                message = await repo.append_assistant_message(
+                    chat_session,
+                    "".join(text_parts).strip(),
+                    model_name=model_name,
+                    citations=citations,
+                    retrieved_chunks=run.retrieved_chunks,
+                    stopped=stop.requested,
+                )
+                # Only into an empty slot: a rename that landed while the answer was
+                # streaming is the user's choice and outranks the generated one.
+                if title is not None and chat_session.title is None:
+                    chat_session.title = title
+                else:
+                    title = None
+                await session.commit()
+                message_id = message.id
+        finally:
+            # A run cancelled mid-answer must not leave the title call running on.
+            if title_task is not None and not title_task.done():
+                title_task.cancel()
+
+        if title is not None:
+            yield EVENT_TITLE, {"session_id": str(session_id), "title": title}
 
         yield EVENT_DONE, {
             "session_id": str(session_id),
@@ -160,6 +219,20 @@ def build_producer(
         }
 
     return produce
+
+
+async def _settle_title(task: "asyncio.Task[str]", question: str) -> str:
+    """The generated title, or the question cut to fit when it cannot be had in time.
+
+    A titler is asked not to raise, but a title is decoration: nothing it does —
+    raising, hanging — may cost the answer its `done`.
+    """
+    try:
+        title = await asyncio.wait_for(task, timeout=TITLE_WAIT_SECONDS)
+    except Exception as exc:  # noqa: BLE001 - TimeoutError included, see above
+        log.warning("session_title.unavailable", error_type=type(exc).__name__)
+        return fallback_title(question)
+    return title.strip() or fallback_title(question)
 
 
 async def _history(session: AsyncSession, session_id: uuid.UUID) -> list[ChatTurn]:

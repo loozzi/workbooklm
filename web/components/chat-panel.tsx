@@ -61,10 +61,18 @@ export function ChatPanel({
   const [asking, setAsking] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const stream = useChatThread(threadId, token, () => {
-    history.reload();
-    sessions.reload(); // the first question becomes the session title
-  });
+  const stream = useChatThread(
+    threadId,
+    token,
+    () => {
+      history.reload();
+      sessions.reload();
+    },
+    // Rename in place the moment the event lands, rather than waiting for the
+    // session-list refetch that follows `done`.
+    ({ session_id, title }) =>
+      sessions.mutate((d) => ({ ...d, items: d.items.map((s) => (s.id === session_id ? { ...s, title } : s)) })),
+  );
 
   const sourceMap = useMemo(() => new Map((sources ?? []).map((s) => [s.id, s])), [sources]);
   const readyCount = sources?.filter((s) => s.status === "processed").length ?? 0;

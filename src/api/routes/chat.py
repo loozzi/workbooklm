@@ -16,6 +16,7 @@ from api.dependencies import (
     ChatStreamDep,
     PageParamsDep,
     SessionDep,
+    SessionTitlerDep,
     SettingsDep,
 )
 from api.errors import (
@@ -316,6 +317,7 @@ async def ask(
     engine: AnswerEngineDep,
     session_factory: ChatSessionFactoryDep,
     settings: SettingsDep,
+    titler: SessionTitlerDep,
 ) -> AskResponse:
     """Start an answer and hand back the thread it will be written to.
 
@@ -325,7 +327,11 @@ async def ask(
     `GET /chat/threads/{id}/events` for how it is read.
     """
     chat_session = await _resolve_session(chat_repo, current_user, notebook, body.session_id)
-    await chat_repo.append_user_message(chat_session, body.message)
+    question = await chat_repo.append_user_message(chat_session, body.message)
+    # Titled once, from the question that opened the session (D37). `position == 1`
+    # rather than "title is None": a user who cleared the title with PATCH asked for
+    # an untitled session, and the next question must not undo that.
+    needs_title = chat_session.title is None and question.position == 1
     await session.commit()
 
     thread_id = uuid.uuid4()
@@ -341,6 +347,7 @@ async def ask(
             question=body.message,
             notebook_id=notebook.id,
             model_name=settings.llm.model,
+            titler=titler if needs_title else None,
         ),
     )
     return AskResponse(thread_id=thread_id, session_id=chat_session.id)

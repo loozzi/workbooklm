@@ -31,6 +31,9 @@ EVENT_CITATION = "citation"
 EVENT_STATUS = "status"
 EVENT_DONE = "done"
 EVENT_ERROR = "error"
+# Once per session, on the thread of its first question, just before `done`: the
+# session's generated title (D37). Not terminal.
+EVENT_TITLE = "title"
 
 # An answer ends exactly once, in one of two ways. A reader that sees either stops;
 # anything else means more is coming.

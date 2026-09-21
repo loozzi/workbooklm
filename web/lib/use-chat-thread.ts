@@ -21,6 +21,11 @@ export interface DonePayload {
   stopped: boolean;
 }
 
+export interface TitlePayload {
+  session_id: string;
+  title: string;
+}
+
 type Phase = "idle" | "streaming" | "done" | "error";
 
 interface ThreadView {
@@ -65,11 +70,17 @@ function parseFrames(buffer: string): { frames: { id: string; event: string; dat
  * the effect, and a finished run's "done" line can no longer leak into the next
  * session.
  */
-export function useChatThread(threadId: string | null, token: string, onDone?: (done: DonePayload) => void) {
+export function useChatThread(
+  threadId: string | null,
+  token: string,
+  onDone?: (done: DonePayload) => void,
+  onTitle?: (title: TitlePayload) => void,
+) {
   const [attempt, setAttempt] = useState(0);
   const runKey = threadId ? `${threadId}:${attempt}` : null;
   const [state, setState] = useState<ThreadView & { runKey: string | null }>({ ...IDLE, runKey: null });
   const fireDone = useEffectEvent((d: DonePayload) => onDone?.(d));
+  const fireTitle = useEffectEvent((t: TitlePayload) => onTitle?.(t));
 
   useEffect(() => {
     if (!threadId || !runKey) return;
@@ -105,6 +116,9 @@ export function useChatThread(threadId: string | null, token: string, onDone?: (
               const c = data as WireCitation;
               // A replay after Retry re-sends citations; keep one per marker.
               patch((s) => ({ citations: [...s.citations.filter((x) => x.index !== c.index), c] }));
+            } else if (f.event === "title") {
+              // Once per session, just before `done` on its first question (D37).
+              fireTitle(data as TitlePayload);
             } else if (f.event === "done") {
               patch(() => ({ done: data as DonePayload, phase: "done" }));
               fireDone(data as DonePayload);

@@ -50,6 +50,10 @@ def _build_clients(app: FastAPI, settings: Settings) -> None:
     app.state.chat_session_factory = app.state.database.session
     app.state.chat_runner = ChatRunner(app.state.chat_stream)
     app.state.answer_engine = _build_answer_engine(settings, app.state.vector_store)
+    # Both engines name sessions too: the real one with a model call, the placeholder
+    # by cutting the question. One object, so there is never a titler without an
+    # engine or the other way round.
+    app.state.session_titler = app.state.answer_engine
 
 
 def _build_answer_engine(

@@ -31,6 +31,7 @@ from openinference.semconv.trace import (
 from common.tracing import operation_span
 from config import Settings
 from rag.generation.service import GenerationService
+from rag.generation.titler import LLMSessionTitler
 from rag.generation.verifier import CitationVerifier
 from rag.retrieval.embeddings import EmbeddingService
 from rag.retrieval.pipeline import RetrievalPipeline
@@ -170,6 +171,23 @@ class RagAnswerEngine:
         generation = GenerationService(llm, self._verifier, self._generation_config)
         async for event in generation.astream_answer(question, result.chunks, turns):
             yield _to_wire(event)
+
+    async def title(self, question: str, *, notebook_id: uuid.UUID | None = None) -> str:
+        """A session title from its first question — `SessionTitlerProtocol`.
+
+        On the engine because the engine already owns the one chat model and the
+        per-call `LLMClient` recipe; a separate titler class would hold the same two
+        things. Its own client rather than the answer's, since it runs concurrently
+        with the answer and a sink shared across two tasks interleaves their rows.
+        """
+        llm = LLMClient(
+            model=self._chat_model,
+            provider=self._settings.llm.provider,
+            model_name=self._settings.llm.model,
+            sink=ListUsageSink(),
+            notebook_id=notebook_id,
+        )
+        return await LLMSessionTitler(llm).atitle(question)
 
     async def _retrieve(
         self,

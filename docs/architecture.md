@@ -1,10 +1,12 @@
 # WorkbookLM — Architecture Detail Document
 
-> **Version:** 1.7
+> **Version:** 1.8
 > **Author:** Nguyen Quang Thao
 > **Date:** September 2026
 > **Parent Document:** WorkbookLM Project Proposal v1.1
 > **Status:** Living Document
+
+> **Changelog v1.8** — Chat sessions are titled automatically: the first question's thread carries a new `title` SSE event before `done`, produced by one `title` LLM call run alongside the answer and persisted to `chat_sessions.title` (§6.2, D37). New `title` ledger operation (§4.1, §8.3). `POST /notebooks/{id}/chat` now rejects a `session_id` belonging to another notebook with `404 CHAT_SESSION_NOT_FOUND` (§6.2).
 
 > **Changelog v1.7** — Every chunk carries `char_start`/`char_end` into `LoadedDocument.canonical()`, recorded while it is cut, from both chunkers (§5.1; `evaluation.md` §3.1). `_select_chunker` now returns `StructuralChunker` for pdf and web (§5.1); `VectorStore.delete_source` trims a re-ingested source's leftover points after the upsert (§4.2, D32). A pdf/web chunk that no heading governs has `section_path == [document.title]` rather than `[]`, and `validate_chunk` rejects an empty path for those two types (D31); `PdfLoader` falls back to the filename for its title. Tables are chunked inside `StructuralChunker` rather than by a composed `TableChunker` (§5.1, D30): a TABLE block is always its own chunk, captioned by its `section_path`, and an oversized one is cut by row with the header repeated on every piece (`chunkers/table.py::split_table`). `StructuralChunker` now serves both pdf and web.
 
@@ -404,7 +406,7 @@ The cost ledger. One row per attempted call to a text-generating model, written 
 | notebook_id | UUID | FK → notebooks.id, NULLABLE, ON DELETE SET NULL | Null for calls made outside a notebook (CLI, eval). Set null rather than cascade — spend history outlives the notebook it was spent on |
 | message_id | UUID | FK → chat_messages.id, NULLABLE, ON DELETE SET NULL | Set on the Q&A read path |
 | job_id | UUID | FK → ingestion_jobs.id, NULLABLE, ON DELETE SET NULL | Set for calls made inside a worker job |
-| operation | VARCHAR(32) | NOT NULL | `condense_query` \| `query_rewrite` \| `hyde` \| `generate` \| `summarize` \| `deep_search` \| `graph_extract` *(P8)* \| `judge` *(eval)* |
+| operation | VARCHAR(32) | NOT NULL | `condense_query` \| `query_rewrite` \| `hyde` \| `generate` \| `summarize` \| `title` \| `deep_search` \| `graph_extract` *(P8)* \| `judge` *(eval)* |
 | provider | VARCHAR(32) | NOT NULL | `openai` \| `anthropic` \| `ollama` |
 | model | VARCHAR(100) | NOT NULL | Exact model string sent to the provider |
 | input_tokens | INTEGER | NOT NULL, default 0 | |
@@ -1363,6 +1365,14 @@ that asked for it (D35), so this returns the thread to read and nothing else.
 The question is committed before the run starts, so a client that refreshes
 immediately sees what it asked rather than an empty session.
 
+A session's first question also names it: the thread carries a `title` event before
+`done` (below, D37). The response itself never waits for the title.
+
+`session_id` must name a session of **this** notebook. One owned by the caller in
+another notebook is `404 CHAT_SESSION_NOT_FOUND`, the same as a session that does not
+exist — continuing it here would retrieve from one corpus and write the turn into
+another notebook's history.
+
 #### GET /chat/threads/{thread_id}/events
 
 The thread as SSE. Sends `Last-Event-ID` to resume — `EventSource` does this
@@ -1390,18 +1400,23 @@ id: 1728044103100-0
 event: citation
 data: {"index": 1, "claim": "The system uses event-driven architecture", "source_chunk_ids": ["chunk_uuid"], "source_ids": ["source_uuid"], "source_id": "source_uuid", "confidence": 0.92, "verified": true}
 
+id: 1728044103150-0
+event: title
+data: {"session_id": "uuid", "title": "Key architectural decisions"}
+
 id: 1728044103200-0
 event: done
 data: {"session_id": "uuid", "message_id": "uuid", "generation_time_ms": 3200, "model_name": "gpt-4o-mini", "chunks_used_count": 5}
 ```
 
-**The five events.** A client that handles these handles every answer.
+**The six events.** A client that handles these handles every answer.
 
 | Event | Payload | Meaning |
 |---|---|---|
 | `status` | `{"stage": "retrieving" \| "generating"}` | Progress, for a UI that wants to say what is happening. Optional and repeatable; never required to appear |
 | `token` | `{"text": "..."}` | One piece of the answer. Concatenate in order; the text includes its own spacing |
 | `citation` | `{"index", "claim", "source_chunk_ids", "source_ids", "source_id", "confidence", "verified"}` | One claim and what supports it. `index` is the `[n]` marker in the answer text, and there is exactly one citation per marker — a marker two sentences use is one citation naming both. `source_ids` is parallel to `source_chunk_ids` (chunk *i* came from source *i*), because a claim can rest on chunks from two documents; `source_id` stays as the one thing to link to. Stored relationally (D34) |
+| `title` | `{"session_id", "title"}` | At most once per session: on the thread of the session's first question, after the last `citation` and before `done`, when the session had no title. The title is already persisted, so `GET /notebooks/{id}/chat/sessions` returns it too. Generated by one `title` LLM call made alongside the answer; if that call fails or takes longer than 10 s after the answer ends, the title is the question cut to 60 characters. Not sent when the session was created with a title, or renamed while the answer streamed (D37) |
 | `done` | `{"session_id", "message_id", "generation_time_ms", "model_name", "chunks_used_count", "stopped"}` | Terminal. The answer is persisted; `message_id` names a row `GET /chat/sessions/{id}/messages` will return. `stopped` is true when the user pressed Stop — the text is what had been generated by then |
 | `error` | `{"message": "..."}` | Terminal. The run failed, was cancelled by a shutdown, or ended without completing |
 
@@ -1894,7 +1909,7 @@ Every call to a text-generating model is recorded: what it cost, how long it too
 # services/llm/schemas.py
 class LLMUsage(BaseModel):
     operation: Literal[
-        "condense_query", "query_rewrite", "hyde", "generate", "summarize",
+        "condense_query", "query_rewrite", "hyde", "generate", "summarize", "title",
         "deep_search", "graph_extract", "judge",
     ]
     notebook_id: UUID | None            # From the client that made the call; None for eval/CLI
@@ -2283,6 +2298,7 @@ Key architectural decisions and their rationale, for interview reference.
 | D34 | Citations are **rows** — `chat_citations` (one per claim) plus `chat_citation_chunks` (one per supporting chunk, carrying `source_id`) — not a `citations_json` column as §4.1 originally specified | `citations_json` JSONB array of {claim, source_chunk_id, source_id, confidence}; one flat table repeating the claim per chunk; a JSON column plus a generated index | A JSON array serves exactly one access pattern: render the message it belongs to. Every other question about citations — which source is cited most, how often the verifier disagrees, which claims rest on a source since deleted — becomes a full scan with a parse per row, and no index helps. As rows it is a GROUP BY over an indexed column, which is what `GET /notebooks/{id}/chat/cited-sources` is. The flat single table was rejected because a claim stops being an entity with an id: editing or deleting one means matching on its text. `source_id` is a real FK, so ON DELETE SET NULL keeps the transcript honest when a document is removed; `chunk_id` is not, because chunks live in Qdrant. Cost: two extra tables, a two-level `selectinload` on the read path, and citations written in the same flush as their message (an answer whose citations failed to save renders as unsourced, which is worse than an error the caller can retry). `retrieved_chunks_json` stays JSON on purpose — it is the diagnostic snapshot of everything retrieved, read by a human, never queried. |
 | D36 | LLM **tracing** is Arize Phoenix over OTLP, instrumented globally at the entry point via OpenInference, with one explicit span per unit of work; off by default | Decorate `rag/` with a tracer; LangSmith; a hand-rolled span per stage; rely on the `llm_calls` ledger and structlog alone | The ledger answers "what did it cost?" and deliberately holds no prompt or completion text (§8.3), and structlog answers "what happened?"; neither can show the prompt a wrong answer came from, or where 9 seconds went across condense → rewrite → search → generate. OpenInference instruments `langchain_core` through a global callback handler, so **`rag/` needs no change at all** — no SDK import, no tracer argument, no decorator — which is exactly what the dependency rule (§3.1) exists to protect, and is why a decorator inside `rag/` was rejected: the first one someone forgot would make `eval/` and production diverge silently. LangSmith was rejected for being hosted-only for the feature set that matters here; self-hosted Phoenix keeps prompts, which are user documents, on the same machine as the rest of the data (§8.5). The explicit `chat.answer` / `ingest.source` spans exist because instrumentation alone yields four unrelated traces per answer with nothing saying they were one question — OpenTelemetry parents a span to whatever is current, so one block at the entry point groups them and stamps every log line in between. Off by default because an exporter retrying against a collector nobody is running is a cost with no benefit; `make up` starts one, and `WORKBOOKLM_TRACING__ENABLED=true` is the whole switch. Endpoint and key are passed as arguments, never read by `phoenix.otel` from its own environment variables, because `Settings` is the single reader of the environment (enforced constraint 2) and a second channel would be invisible to it. Cost: ~14 transitive OpenTelemetry packages, and the collector's own container. |
 | D35 | Chat is a **gateway**: `POST /chat` starts a run and returns a `thread_id`; the run writes events to a Redis Stream; `GET /chat/threads/{id}/events` is only a reader, and a disconnect cancels nothing | SSE response *is* the generation (the original design — stream tokens straight out of the POST, cancel the run when the client goes away); Pub/Sub instead of a Stream; a List; run the answer in an ARQ worker | Tying the run to the response means a phone that locks its screen throws away an answer already paid for, and a reconnect has nothing to reconnect *to*. Splitting them makes the failure recoverable: events live in Redis for `chat.thread_ttl_seconds`, and `Last-Event-ID` resumes exactly where the client stopped rendering. Pub/Sub was rejected for having no history — a two-second reconnect loses exactly the two seconds it was meant to recover — and a List for consuming entries, so two tabs on one thread would split the answer between them. An ARQ worker would survive an API restart, but makes chat unavailable whenever the worker is down and adds a hop to the first token; the run is an asyncio task in the API process instead, owned by `ChatRunner`, which holds a strong reference (a task nobody references can be garbage collected mid-run), always ends a thread with a terminal event, and on shutdown drains for `chat.shutdown_grace_seconds` before cancelling. **This supersedes the cancel-on-disconnect behaviour**: a client who asks and walks away still pays for the answer, bounded by the run itself. Stopping is therefore explicit — `DELETE /chat/threads/{id}` — and cooperative: the producer is asked to wind up, persists what it has and sends `done` with `stopped: true`, because `task.cancel()` cannot save the text the user pressed Stop to keep. Forced cancellation remains the fallback for a run that will not honour the signal. |
+| D37 | A session is **titled by one LLM call made alongside its first answer**, persisted before `done` and announced by a `title` SSE event on that thread; the fallback is the question cut to 60 characters | Generate the title inside `POST /chat` and return it in the 202; title from the question alone with no model; title after the answer from question + answer; let the client name sessions | The answer is what the user is waiting for, so nothing may delay its first token — generating in the POST would put a whole model round-trip in front of the stream. Started as a concurrent task when the run starts, a six-word title is finished long before the last token, so waiting for it after the answer costs nothing in practice, and a 10 s cap (`TITLE_WAIT_SECONDS`) keeps a slow provider from holding back `done`. Titling from question + answer would name the session better for vague questions but serialises the call after generation, which is exactly the latency this avoids. The event rather than a field on `done` because `done` describes a message and a title describes a session; a client that ignores it still sees the title on its next session-list fetch. Titled once, on the question at `position == 1`, and only into an empty `title`: a session created with a title, or renamed while the answer streamed, keeps the user's name, and clearing a title with PATCH is respected on later questions. The titler degrades and never fails the answer — a failed, blank or late call yields the truncated question. The call is ledgered as operation `title` under the answer's notebook. Implemented as `title()` on both engines (`RagAnswerEngine` with the model, `PlaceholderAnswerEngine` by truncation), with the prompt and output cleaning in `rag/generation/titler.py`. |
 
 ---
 

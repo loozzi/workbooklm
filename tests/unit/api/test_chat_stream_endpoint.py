@@ -234,7 +234,9 @@ async def test_the_stream_replays_the_documented_events(
     body = (await gateway.get(f"/chat/threads/{thread_id}/events", headers=auth_header(OWNER))).text
 
     events = parse_sse(body)
-    assert [name for name, _ in events] == ["status", "token", "token", "citation", "done"]
+    assert [name for name, _ in events] == [
+        "status", "token", "token", "citation", "title", "done",
+    ]
     assert events[1][1] == {"text": "Hello"}
     citation = dict(events[3][1])
     assert set(citation) == {
@@ -345,7 +347,7 @@ async def test_reconnecting_resumes_after_the_last_event_seen(
     )
 
     assert [name for name, _ in parse_sse(resumed.text)] == [
-        "token", "token", "citation", "done",
+        "token", "token", "citation", "title", "done",
     ]
 
 
@@ -525,3 +527,136 @@ async def test_a_session_from_another_notebook_is_a_404(gateway: AsyncClient) ->
         f"/chat/sessions/{session_b}/messages", headers=auth_header(OWNER)
     )
     assert "Crossing over?" not in [m["content"] for m in history.json()["items"]]
+
+
+# ── session titles (D37) ──────────────────────────────────────────────────────
+
+
+class RecordingTitler:
+    """A titler that answers from a script, or raises, or never answers."""
+
+    def __init__(self, title: str = "Sky colour", *, error: Exception | None = None,
+                 hang: bool = False) -> None:
+        self._title = title
+        self._error = error
+        self._hang = hang
+        self.questions: list[str] = []
+
+    async def title(self, question: str, **_: object) -> str:
+        self.questions.append(question)
+        if self._hang:
+            await asyncio.Event().wait()
+        if self._error:
+            raise self._error
+        return self._title
+
+
+async def thread_events(client: AsyncClient, thread_id: str) -> list[tuple[str, dict]]:
+    return parse_sse(
+        (await client.get(f"/chat/threads/{thread_id}/events", headers=auth_header(OWNER))).text
+    )
+
+
+async def session_title(client: AsyncClient, notebook_id: str, session_id: str) -> str | None:
+    sessions = await client.get(
+        f"/notebooks/{notebook_id}/chat/sessions", headers=auth_header(OWNER)
+    )
+    return next(s["title"] for s in sessions.json()["items"] if s["id"] == session_id)
+
+
+@pytest.mark.asyncio
+async def test_the_first_question_titles_the_session_before_done(
+    gateway: AsyncClient, answer_engine: ScriptedEngine
+) -> None:
+    titler = RecordingTitler("Sky colour")
+    gateway.app.state.session_titler = titler  # type: ignore[attr-defined]
+    notebook_id = await a_notebook(gateway)
+    body = (await ask(gateway, notebook_id, "Why is the sky blue?")).json()
+    await answer_engine.finished.wait()
+
+    events = await thread_events(gateway, body["thread_id"])
+
+    assert events[-2] == ("title", {"session_id": body["session_id"], "title": "Sky colour"})
+    assert events[-1][0] == "done"
+    assert titler.questions == ["Why is the sky blue?"]
+    assert await session_title(gateway, notebook_id, body["session_id"]) == "Sky colour"
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_question_is_not_titled_again(
+    gateway: AsyncClient, answer_engine: ScriptedEngine
+) -> None:
+    titler = RecordingTitler()
+    gateway.app.state.session_titler = titler  # type: ignore[attr-defined]
+    notebook_id = await a_notebook(gateway)
+    first = (await ask(gateway, notebook_id, "Why is the sky blue?")).json()
+    await thread_events(gateway, first["thread_id"])  # reads to `done`
+
+    second = (
+        await gateway.post(
+            f"/notebooks/{notebook_id}/chat",
+            json={"message": "And at sunset?", "session_id": first["session_id"]},
+            headers=auth_header(OWNER),
+        )
+    ).json()
+    events = await thread_events(gateway, second["thread_id"])
+
+    assert "title" not in [name for name, _ in events]
+    assert titler.questions == ["Why is the sky blue?"]
+
+
+@pytest.mark.asyncio
+async def test_a_session_created_with_a_title_keeps_it(
+    gateway: AsyncClient, answer_engine: ScriptedEngine
+) -> None:
+    titler = RecordingTitler()
+    gateway.app.state.session_titler = titler  # type: ignore[attr-defined]
+    notebook_id = await a_notebook(gateway)
+    created = await gateway.post(
+        f"/notebooks/{notebook_id}/chat/sessions",
+        json={"title": "Mine"},
+        headers=auth_header(OWNER),
+    )
+    session_id = created.json()["id"]
+
+    body = (
+        await gateway.post(
+            f"/notebooks/{notebook_id}/chat",
+            json={"message": "Why is the sky blue?", "session_id": session_id},
+            headers=auth_header(OWNER),
+        )
+    ).json()
+    events = await thread_events(gateway, body["thread_id"])
+
+    assert "title" not in [name for name, _ in events]
+    assert titler.questions == []
+    assert await session_title(gateway, notebook_id, session_id) == "Mine"
+
+
+@pytest.mark.asyncio
+async def test_a_failing_titler_falls_back_to_the_question(
+    gateway: AsyncClient, answer_engine: ScriptedEngine
+) -> None:
+    gateway.app.state.session_titler = RecordingTitler(error=RuntimeError("down"))  # type: ignore[attr-defined]
+    notebook_id = await a_notebook(gateway)
+    body = (await ask(gateway, notebook_id, "Why is the sky blue?")).json()
+
+    events = await thread_events(gateway, body["thread_id"])
+
+    assert ("title", {"session_id": body["session_id"], "title": "Why is the sky blue?"}) in events
+    assert events[-1][0] == "done"
+
+
+@pytest.mark.asyncio
+async def test_a_hanging_titler_does_not_hold_back_done(
+    gateway: AsyncClient, answer_engine: ScriptedEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("services.chat_answers.TITLE_WAIT_SECONDS", 0.05)
+    gateway.app.state.session_titler = RecordingTitler(hang=True)  # type: ignore[attr-defined]
+    notebook_id = await a_notebook(gateway)
+    body = (await ask(gateway, notebook_id, "Why is the sky blue?")).json()
+
+    events = await thread_events(gateway, body["thread_id"])
+
+    assert ("title", {"session_id": body["session_id"], "title": "Why is the sky blue?"}) in events
+    assert events[-1][0] == "done"
