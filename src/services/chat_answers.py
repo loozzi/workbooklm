@@ -153,7 +153,7 @@ def build_producer(
     generated, and reading the history inside the run is also what makes it *current*
     — it includes the question this run is answering, which the route has committed.
 
-    With a `titler` (the route passes one only for a session's first question), the
+    With a `titler` (the route passes one only until a session has an answer), the
     title is generated concurrently with the answer, written in the same commit as
     the answer, and sent as a `title` event just before `done` (D37).
 
@@ -297,26 +297,31 @@ async def _settle_title(task: "asyncio.Task[str]", question: str) -> str:
 
 
 async def _history(session: AsyncSession, session_id: uuid.UUID) -> list[ChatTurn]:
-    """The conversation so far as `rag/` types, newest turn last.
+    """The conversation so far as `rag/` types, newest turn last — answered turns only.
 
     The mapping from ORM rows to `ChatTurn` happens here because it has to happen
     somewhere outside `rag/` (constraint 5: no ORM object crosses the boundary), and
     this is the caller that owns the session the rows came from.
 
-    The final turn is dropped: it is the question being answered, which the route
-    committed before starting the run. Leaving it in would hand the condenser a
-    transcript whose last line is the question it was asked to resolve, and hand
-    generation the user's message twice.
+    A question is kept only together with its answer. The route commits a question
+    before the run starts, so two kinds of question have none: the one being answered
+    now, and one whose run failed — its row stays, because the user did ask it, but
+    handed to the model it reads as two questions in a row, and the condenser folds
+    the dead one into the live one. An answer stopped before its first token is
+    dropped with its question for the same reason: an empty assistant line is noise.
     """
     repo = ChatRepository(session)
     messages = await repo.load_history(session_id)
-    turns = [
-        ChatTurn(role=message.role.value, content=message.content)
-        for message in messages
-        if message.role in (ChatRole.USER, ChatRole.ASSISTANT)
-    ]
-    if turns and turns[-1].role == "user":
-        turns.pop()
+    turns: list[ChatTurn] = []
+    question: ChatTurn | None = None
+    for message in messages:
+        if message.role == ChatRole.USER:
+            # A later question replaces an earlier one that never got an answer.
+            question = ChatTurn(role="user", content=message.content)
+        elif message.role == ChatRole.ASSISTANT and question is not None:
+            if message.content.strip():
+                turns += [question, ChatTurn(role="assistant", content=message.content)]
+            question = None
     return turns
 
 

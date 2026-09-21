@@ -333,11 +333,13 @@ async def ask(
     `GET /chat/threads/{id}/events` for how it is read.
     """
     chat_session = await _resolve_session(chat_repo, current_user, notebook, body.session_id)
-    question = await chat_repo.append_user_message(chat_session, body.message)
-    # Titled once, from the question that opened the session (D37). `position == 1`
-    # rather than "title is None": a user who cleared the title with PATCH asked for
-    # an untitled session, and the next question must not undo that.
-    needs_title = chat_session.title is None and question.position == 1
+    # Titled once, from the first question that gets answered (D37) — "no answer
+    # yet" rather than "title is None": a user who cleared the title with PATCH asked
+    # for an untitled session, and the next question must not undo that. Nor
+    # `position == 1`: the title is written with the answer, so a first question
+    # whose run failed would have left the session untitled for good.
+    needs_title = chat_session.title is None and not await chat_repo.has_answer(chat_session.id)
+    await chat_repo.append_user_message(chat_session, body.message)
     await session.commit()
 
     thread_id = uuid.uuid4()

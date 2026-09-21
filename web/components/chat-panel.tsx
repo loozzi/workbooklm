@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowUp, ChevronDown, LoaderCircle, MessageSquare, Pencil, Plus, RotateCw, Sparkles, Square, Trash } from "lucide-react";
+import { ArrowUp, ChevronDown, CircleAlert, LoaderCircle, MessageSquare, Pencil, Plus, RotateCw, Sparkles, Square, Trash } from "lucide-react";
 import { useToken } from "@/lib/token-store";
 import { apiFetch, describeError } from "@/lib/api";
 import { useApi } from "@/lib/use-api";
@@ -205,9 +205,22 @@ export function ChatPanel({
 
           {empty && <EmptyState readyCount={readyCount} total={sources?.length} onAsk={ask} />}
 
-          {messages?.map((m) =>
+          {messages?.map((m, i) =>
             m.role === "user" ? (
-              <UserBubble key={m.id} text={m.content} />
+              <UserBubble
+                key={m.id}
+                text={m.content}
+                // The question is committed before its run starts, so a run that
+                // failed leaves it with no answer after it. The newest question is
+                // exempt while this tab holds its thread: that run is still going,
+                // or its own error is already on screen below.
+                onAskAgain={
+                  messages[i + 1]?.role !== "assistant" && !(threadId && i === messages.length - 1)
+                    ? () => ask(m.content)
+                    : undefined
+                }
+                busy={asking || streaming}
+              />
             ) : (
               <AssistantTurn
                 notebookId={notebookId}
@@ -282,12 +295,21 @@ export function ChatPanel({
   );
 }
 
-function UserBubble({ text }: { text: string }) {
+function UserBubble({ text, onAskAgain, busy = false }: { text: string; onAskAgain?: () => void; busy?: boolean }) {
   return (
-    <div className="flex justify-end">
+    <div className="flex flex-col items-end gap-1.5">
       <div className="max-w-[85%] rounded-2xl rounded-br-md bg-accent-soft px-4 py-2.5 text-[0.9375rem] whitespace-pre-wrap text-text">
         {text}
       </div>
+      {onAskAgain && (
+        <div className="flex items-center gap-2 text-xs text-muted">
+          <CircleAlert className="size-3.5 text-warn" />
+          <span>No answer — this run failed.</span>
+          <button type="button" onClick={onAskAgain} disabled={busy} className="font-medium text-accent hover:underline disabled:opacity-40 disabled:hover:no-underline">
+            Ask again
+          </button>
+        </div>
+      )}
     </div>
   );
 }

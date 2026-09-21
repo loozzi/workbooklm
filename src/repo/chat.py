@@ -186,6 +186,15 @@ class ChatRepository:
         )
         return (highest or 0) + 1
 
+    async def has_answer(self, session_id: uuid.UUID) -> bool:
+        """Whether any run in this session has written an answer, stopped ones included."""
+        found = await self.db_session.scalar(
+            select(ChatMessage.id)
+            .where(ChatMessage.session_id == session_id, ChatMessage.role == ChatRole.ASSISTANT)
+            .limit(1)
+        )
+        return found is not None
+
     async def load_history(self, session_id: uuid.UUID) -> Sequence[ChatMessage]:
         """Every turn of a session, oldest first, citations and chunks already loaded.
 

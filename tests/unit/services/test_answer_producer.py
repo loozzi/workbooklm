@@ -176,6 +176,60 @@ async def test_the_first_question_of_a_conversation_has_an_empty_history(
     assert engine.seen["history"] == []
 
 
+async def test_a_question_whose_run_failed_is_left_out_of_the_history(
+    session: AsyncSession, notebook: Notebook, session_factory
+):
+    """Its row stays — the user did ask it — but handed to the model it reads as two
+    questions in a row, and the condenser would fold the dead one into the live one."""
+    repo = ChatRepository(session)
+    chat_session = await repo.create_session(notebook.id)
+    await repo.append_user_message(chat_session, "What is RRF?")
+    await repo.append_assistant_message(chat_session, "Reciprocal rank fusion.")
+    await repo.append_user_message(chat_session, "a question whose run failed")
+    await repo.append_user_message(chat_session, "and the second one?")
+    await session.commit()
+    engine = RecordingEngine()
+
+    await run(
+        build_producer(
+            engine=engine,
+            session_factory=session_factory,
+            session_id=chat_session.id,
+            question="and the second one?",
+            notebook_id=notebook.id,
+        )
+    )
+
+    assert [(t.role, t.content) for t in engine.seen["history"]] == [
+        ("user", "What is RRF?"),
+        ("assistant", "Reciprocal rank fusion."),
+    ]
+
+
+async def test_an_answer_stopped_before_its_first_token_is_left_out_with_its_question(
+    session: AsyncSession, notebook: Notebook, session_factory
+):
+    repo = ChatRepository(session)
+    chat_session = await repo.create_session(notebook.id)
+    await repo.append_user_message(chat_session, "Stopped at once")
+    await repo.append_assistant_message(chat_session, "", stopped=True)
+    await repo.append_user_message(chat_session, "Next question")
+    await session.commit()
+    engine = RecordingEngine()
+
+    await run(
+        build_producer(
+            engine=engine,
+            session_factory=session_factory,
+            session_id=chat_session.id,
+            question="Next question",
+            notebook_id=notebook.id,
+        )
+    )
+
+    assert engine.seen["history"] == []
+
+
 # ── what the run writes down ─────────────────────────────────────────────────
 
 
