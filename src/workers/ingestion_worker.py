@@ -86,8 +86,14 @@ async def ingest_source(ctx, source_id: str) -> None:
         source = await source_repo.get_source_by_id(uuid.UUID(source_id))
 
         if not source:
-            log.error("ingest.source_missing")
-            raise ValueError(f"Source with ID {source_id} not found.")
+            # Every enqueue happens after its row is committed, so a missing row means
+            # the source was deleted (itself, or with its notebook) while the job sat
+            # in Redis — or the database was reset under a live queue. There is nothing
+            # to ingest and no row to mark `failed`, and a retry cannot make the row
+            # reappear, so the job ends as a no-op rather than an arq failure with a
+            # traceback that reads like a bug.
+            log.warning("ingest.source_missing")
+            return
 
         structlog.contextvars.bind_contextvars(notebook_id=str(source.notebook_id))
         log.info("ingest.started", source_type=source.source_type.value)

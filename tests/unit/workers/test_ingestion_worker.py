@@ -232,9 +232,12 @@ async def test_one_attempt_writes_exactly_one_ingestion_job_row(session, monkeyp
     assert len(jobs) == 1
 
 
-async def test_a_missing_source_raises_instead_of_hanging(session):
-    with pytest.raises(ValueError, match="not found"):
-        await ingest_source(ctx_for(session, job_try=1), str(uuid.uuid4()))
+async def test_a_source_deleted_before_its_job_ran_is_skipped_without_raising(session):
+    source_id = uuid.uuid4()
+
+    await ingest_source(ctx_for(session, job_try=1), str(source_id))
+
+    assert await IngestionJobRepository(session).list_for_source(source_id) == []
 
 
 async def test_a_successful_ingest_downloads_the_object_and_records_the_chunk_count(session):
