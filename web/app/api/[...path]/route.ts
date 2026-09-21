@@ -7,6 +7,8 @@ const UPSTREAM = process.env.WORKBOOKLM_API_URL ?? "http://localhost:8000";
 // keeps browser junk (cookies, next internals) off the backend.
 const FORWARD_HEADERS = ["authorization", "content-type", "accept", "last-event-id"] as const;
 const RETURN_HEADERS = ["content-type", "location", "cache-control"] as const;
+// Proxy-only, never forwarded upstream (it is not in FORWARD_HEADERS).
+const RESOLVE_REDIRECT_HEADER = "x-workbooklm-resolve-redirect";
 
 async function proxy(req: NextRequest, ctx: { params: Promise<{ path: string[] }> }) {
   const { path } = await ctx.params;
@@ -38,6 +40,14 @@ async function proxy(req: NextRequest, ctx: { params: Promise<{ path: string[] }
       { error: { code: "UPSTREAM_UNREACHABLE", message: `Backend unreachable at ${UPSTREAM}. Is 'make api' running?` } },
       { status: 502 },
     );
+  }
+  // A browser fetch can follow a redirect or stop at an opaque one, but it can never
+  // read its Location. Downloads need exactly that: the backend answers with a 307
+  // to a presigned object-store URL, and a plain <a href> cannot carry the bearer
+  // token. So a caller that asks gets the target as JSON instead of the redirect.
+  const location = upstream.headers.get("location");
+  if (req.headers.get(RESOLVE_REDIRECT_HEADER) === "1" && upstream.status >= 300 && upstream.status < 400 && location) {
+    return Response.json({ url: location });
   }
   const out = new Headers();
   for (const name of RETURN_HEADERS) {

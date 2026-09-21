@@ -180,6 +180,10 @@ async def test_most_cited_sources_ranks_them(
     ranked = await repo.most_cited_sources(notebook.id)
 
     assert ranked == [(source.id, 3), (quiet.id, 1)]
+    # Paged like every other list: the second page starts where the first stopped,
+    # and the count is of distinct sources, not of citation rows.
+    assert await repo.most_cited_sources(notebook.id, limit=1, offset=1) == [(quiet.id, 1)]
+    assert await repo.count_cited_sources(notebook.id) == 2
 
 
 @pytest.mark.asyncio
@@ -197,3 +201,4 @@ async def test_citation_counting_ignores_other_notebooks(
     await session.commit()
 
     assert await repo.most_cited_sources(notebook.id) == []
+    assert await repo.count_cited_sources(notebook.id) == 0

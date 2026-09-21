@@ -237,3 +237,31 @@ async def test_most_cited_sources_is_served_per_notebook(
 
     assert response.status_code == 200
     assert response.json()["items"] == [{"source_id": str(source.id), "times_cited": 1}]
+
+
+@pytest.mark.asyncio
+async def test_most_cited_sources_is_paged_with_a_real_total(
+    client: AsyncClient, session: AsyncSession
+) -> None:
+    """`total` is every cited source, not the length of this page, so `has_next` works."""
+    notebook_id = await a_notebook(client)
+    for _ in range(3):
+        await an_exchange(session, notebook_id, await a_source(session, notebook_id))
+
+    first = await client.get(
+        f"/notebooks/{notebook_id}/chat/cited-sources?page=1&page_size=2",
+        headers=auth_header(OWNER),
+    )
+    last = await client.get(
+        f"/notebooks/{notebook_id}/chat/cited-sources?page=2&page_size=2",
+        headers=auth_header(OWNER),
+    )
+
+    assert (first.json()["total"], len(first.json()["items"]), first.json()["has_next"]) == (
+        3, 2, True,
+    )
+    assert (last.json()["page"], len(last.json()["items"]), last.json()["has_next"]) == (
+        2, 1, False,
+    )
+    seen = {i["source_id"] for i in first.json()["items"] + last.json()["items"]}
+    assert len(seen) == 3

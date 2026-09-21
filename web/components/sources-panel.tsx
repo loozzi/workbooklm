@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Download, FileText, Globe, Link2, LoaderCircle, RotateCw, Trash, Upload } from "lucide-react";
 import { useToken } from "@/lib/token-store";
-import { apiFetch, describeError } from "@/lib/api";
+import { apiFetch, describeError, downloadSource } from "@/lib/api";
 import { displayName, formatBytes } from "@/lib/format";
 import type { Source, SourceStatus } from "@/lib/types";
 import { Button } from "@/components/ui/button";
@@ -169,6 +169,7 @@ export function SourcesPanel({
               source={s}
               focusNonce={focus?.id === s.id ? focus.nonce : null}
               onReingest={() => act(() => apiFetch(`/sources/${s.id}/reingest`, { token, method: "POST" }))}
+              onDownload={() => downloadSource(s.id, token).catch((e) => setError(describeError(e)))}
               onDelete={() => {
                 if (confirm(`Delete “${displayName(s.filename, s.source_type)}”, its chunks and its file?`)) {
                   act(() => apiFetch(`/sources/${s.id}`, { token, method: "DELETE" }));
@@ -198,11 +199,13 @@ function SourceItem({
   source: s,
   focusNonce,
   onReingest,
+  onDownload,
   onDelete,
 }: {
   source: Source;
   focusNonce: number | null;
   onReingest: () => void;
+  onDownload: () => void;
   onDelete: () => void;
 }) {
   const ref = useRef<HTMLLIElement>(null);
@@ -242,9 +245,9 @@ function SourceItem({
         <div className="flex shrink-0 items-center opacity-0 transition group-focus-within:opacity-100 group-hover:opacity-100">
           {/* A web page has nothing to download until the worker has fetched it. */}
           {!(s.source_type === "web" && s.file_size_bytes === 0) && (
-            <a href={`/api/sources/${s.id}/download`} className="rounded-md p-1.5 text-muted hover:bg-surface hover:text-text" title="Download">
+            <button type="button" onClick={onDownload} className="rounded-md p-1.5 text-muted hover:bg-surface hover:text-text" title="Download">
               <Download className="size-3.5" />
-            </a>
+            </button>
           )}
           <button type="button" onClick={onReingest} disabled={busy} className="rounded-md p-1.5 text-muted hover:bg-surface hover:text-text disabled:opacity-40" title="Re-ingest">
             <RotateCw className="size-3.5" />

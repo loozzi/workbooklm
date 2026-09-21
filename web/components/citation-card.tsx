@@ -5,7 +5,9 @@ import { createPortal } from "react-dom";
 import { Download, FileText, Globe, LoaderCircle, Quote, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import type { CitationView } from "@/lib/citations";
 import type { ChunkView, Source } from "@/lib/types";
+import { describeError, downloadSource } from "@/lib/api";
 import { displayName } from "@/lib/format";
+import { useToken } from "@/lib/token-store";
 import { useApi } from "@/lib/use-api";
 import { useDismiss } from "@/lib/use-dismiss";
 
@@ -192,6 +194,8 @@ function SourceRow({
   answered: boolean; // the chunks request succeeded, so a missing chunk is really gone
   onShow: () => void;
 }) {
+  const { token } = useToken();
+  const [downloadError, setDownloadError] = useState<string | null>(null);
   if (!sourceId) {
     return <li className="rounded-lg border border-dashed border-line px-3 py-2 text-sm text-muted">Source deleted since this answer</li>;
   }
@@ -207,11 +211,20 @@ function SourceRow({
           </span>
         </button>
         {source && !(source.source_type === "web" && source.file_size_bytes === 0) && (
-          <a href={`/api/sources/${source.id}/download`} className="rounded-md p-1 text-muted hover:bg-surface hover:text-text" title="Download original">
+          <button
+            type="button"
+            onClick={() => {
+              setDownloadError(null);
+              downloadSource(source.id, token).catch((e) => setDownloadError(describeError(e)));
+            }}
+            className="rounded-md p-1 text-muted hover:bg-surface hover:text-text"
+            title="Download original"
+          >
             <Download className="size-4" />
-          </a>
+          </button>
         )}
       </div>
+      {downloadError && <p className="px-3 pt-2 text-xs text-bad">{downloadError}</p>}
       <div className="flex flex-col divide-y divide-line">
         {loading &&
           passages.map((_, i) => (

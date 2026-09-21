@@ -204,8 +204,32 @@ class ChatRepository:
 
     # ── what the relational shape buys ────────────────────────────────────────
 
+    def _cited_in_notebook(self, notebook_id: uuid.UUID) -> Select:
+        """Citation chunks of one notebook that still name a source — the rows both
+        the ranking and its count are taken over, so the two cannot disagree."""
+        return (
+            select(ChatCitationChunk.source_id)
+            .join(ChatCitation, ChatCitation.id == ChatCitationChunk.citation_id)
+            .join(ChatMessage, ChatMessage.id == ChatCitation.message_id)
+            .join(ChatSession, ChatSession.id == ChatMessage.session_id)
+            .where(
+                ChatSession.notebook_id == notebook_id,
+                ChatCitationChunk.source_id.is_not(None),
+            )
+        )
+
+    async def count_cited_sources(self, notebook_id: uuid.UUID) -> int:
+        """How many distinct sources the notebook's answers cite — `total` for the
+        paged ranking, which the page's own length cannot stand in for."""
+        query = select(func.count()).select_from(
+            self._cited_in_notebook(notebook_id)
+            .group_by(ChatCitationChunk.source_id)
+            .subquery()
+        )
+        return (await self.db_session.execute(query)).scalar_one()
+
     async def most_cited_sources(
-        self, notebook_id: uuid.UUID, *, limit: int = 10
+        self, notebook_id: uuid.UUID, *, limit: int = 10, offset: int = 0
     ) -> list[tuple[uuid.UUID, int]]:
         """(source_id, times cited) for one notebook, most cited first.
 
@@ -218,17 +242,14 @@ class ChatRepository:
         gone.
         """
         query = (
-            select(ChatCitationChunk.source_id, func.count().label("times"))
-            .join(ChatCitation, ChatCitation.id == ChatCitationChunk.citation_id)
-            .join(ChatMessage, ChatMessage.id == ChatCitation.message_id)
-            .join(ChatSession, ChatSession.id == ChatMessage.session_id)
-            .where(
-                ChatSession.notebook_id == notebook_id,
-                ChatCitationChunk.source_id.is_not(None),
-            )
+            self._cited_in_notebook(notebook_id)
+            .add_columns(func.count().label("times"))
             .group_by(ChatCitationChunk.source_id)
+            # source_id breaks ties, so a page boundary never falls between two
+            # equally cited sources differently from one request to the next.
             .order_by(func.count().desc(), ChatCitationChunk.source_id)
             .limit(limit)
+            .offset(offset)
         )
         result = await self.db_session.execute(query)
         return [(row.source_id, row.times) for row in result.all()]

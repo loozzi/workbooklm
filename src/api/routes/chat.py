@@ -270,11 +270,17 @@ async def most_cited_sources(
     One GROUP BY over an indexed column — the query `citations_json` could not have
     served without reading and parsing every message ever written (D34).
     """
-    ranked = await chat_repo.most_cited_sources(notebook.id, limit=page_params.page_size)
+    ranked = await chat_repo.most_cited_sources(
+        notebook.id,
+        limit=page_params.page_size,
+        offset=(page_params.page - 1) * page_params.page_size,
+    )
     return Page[CitedSourceResponse](
         items=[CitedSourceResponse(source_id=sid, times_cited=n) for sid, n in ranked],
-        total=len(ranked),
-        page=1,
+        # Every cited source, not len(ranked): a page-sized total made `has_next`
+        # false on page 1 and pinned `page` to 1 whatever the client asked for.
+        total=await chat_repo.count_cited_sources(notebook.id),
+        page=page_params.page,
         page_size=page_params.page_size,
     )
 
