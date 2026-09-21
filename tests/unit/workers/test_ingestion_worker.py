@@ -16,6 +16,7 @@ Everything below the `rag/` boundary is stubbed. This suite runs on in-memory SQ
 with no Docker, so there is no MinIO to download from and no Qdrant to upsert into.
 """
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -230,6 +231,49 @@ async def test_one_attempt_writes_exactly_one_ingestion_job_row(session, monkeyp
 
     jobs = await IngestionJobRepository(session).list_for_source(source.id)
     assert len(jobs) == 1
+
+
+class HangingIngestionService:
+    """An ingest that outlives any deadline — a CPU-only embedder on a long page."""
+
+    async def ingest(self, *args, **kwargs):
+        await asyncio.sleep(3600)
+
+
+def ctx_with_job_timeout(session: AsyncSession, *, job_try: int, seconds: int) -> dict:
+    ctx = ctx_for(session, job_try=job_try)
+    ctx["ingestion_service"] = HangingIngestionService()
+    ctx["settings"] = Settings(
+        _env_file=None,
+        environment="test",
+        auth={"enabled": False},
+        queue={"job_timeout_seconds": seconds},
+    )
+    return ctx
+
+
+async def test_an_ingest_that_outlives_the_job_timeout_is_retried_not_cancelled(session):
+    # Before the deadline, arq's own timeout cancelled the task: CancelledError walked
+    # past every except clause and left the attempt `running` with no retry coming.
+    source = await make_source(session)
+
+    with pytest.raises(Retry):
+        await ingest_source(ctx_with_job_timeout(session, job_try=1, seconds=1), str(source.id))
+
+    jobs = await IngestionJobRepository(session).list_for_source(source.id)
+    assert [job.status for job in jobs] == [IngestionJobStatus.FAILED]
+    assert "did not finish within" in jobs[0].error_message
+
+
+async def test_an_ingest_that_outlives_the_job_timeout_on_its_last_try_ends_failed(session):
+    source = await make_source(session)
+
+    with pytest.raises(TimeoutError):
+        await ingest_source(ctx_with_job_timeout(session, job_try=3, seconds=1), str(source.id))
+
+    await session.refresh(source)
+    assert source.status is SourceStatus.FAILED
+    assert "did not finish within" in source.error_message
 
 
 async def test_a_source_deleted_before_its_job_ran_is_skipped_without_raising(session):

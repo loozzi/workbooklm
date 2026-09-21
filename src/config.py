@@ -50,9 +50,10 @@ class QueueSettings(BaseModel):
     # calls over a document that may be hundreds of pages, and ARQ enforces this by
     # *cancelling* the task — which raises CancelledError, not Exception, so it walks
     # straight past the worker's error taxonomy and leaves the source stuck in
-    # `processing` (the one outcome job-status-tracking.md §5 forbids). Until the
-    # reconciliation sweep for stalled sources exists, the timeout has to be longer
-    # than real work takes rather than a tripwire the happy path can hit.
+    # `processing` (the one outcome job-status-tracking.md §5 forbids). The worker
+    # therefore stops itself a little earlier (`_deadline_seconds`), so running out
+    # is a retried TimeoutError rather than a cancellation. Still size this above
+    # real work: a CPU-only embedder over a long web page can take minutes.
     job_timeout_seconds: int = 300
 
     @property

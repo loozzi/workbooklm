@@ -13,6 +13,7 @@ three are byte-for-byte the same code path, which is why `_materialize` returns 
 path and metadata rather than each branch running its own pipeline.
 """
 
+import asyncio
 import tempfile
 import time
 import uuid
@@ -40,6 +41,9 @@ from repo.sources import SourceRepository
 from services.storage import ObjectStorage
 
 log = structlog.get_logger(__name__)
+
+# How long before arq's own timeout the job gives up by itself; see _deadline_seconds.
+_DEADLINE_MARGIN_SECONDS = 15
 
 
 async def ingest_source(ctx, source_id: str) -> None:
@@ -113,31 +117,46 @@ async def ingest_source(ctx, source_id: str) -> None:
         await source_repo.set_status(source, status=SourceStatus.PROCESSING)
         await db_session.commit()
 
+        deadline = _deadline_seconds(settings)
         try:
             # A directory, not a NamedTemporaryFile: the leaf name carries the
             # original extension, which is what TextLoader reads to tell a Markdown
             # file from a log excerpt and what WebLoader reads to tell an HTML
             # archive from a Markdown one. It is removed on every path out.
             with tempfile.TemporaryDirectory(prefix="workbooklm-ingest-") as tmpdir:
-                file_path, metadata = await _materialize(
-                    source,
-                    directory=Path(tmpdir),
-                    storage=storage,
-                    source_repo=source_repo,
-                    settings=settings,
-                )
-                # The fetch above is the one write a web source makes before parsing;
-                # commit it separately so a parse failure still leaves the archive
-                # reachable for debugging rather than rolling it back into a row that
-                # points at an object nobody can find.
-                await db_session.commit()
+                budget = asyncio.timeout(deadline)
+                try:
+                    async with budget:
+                        file_path, metadata = await _materialize(
+                            source,
+                            directory=Path(tmpdir),
+                            storage=storage,
+                            source_repo=source_repo,
+                            settings=settings,
+                        )
+                        # The fetch above is the one write a web source makes before
+                        # parsing; commit it separately so a parse failure still
+                        # leaves the archive reachable for debugging rather than
+                        # rolling it back into a row that points at an object nobody
+                        # can find.
+                        await db_session.commit()
 
-                chunks = await ingestion_service.ingest(
-                    file_path,
-                    metadata,
-                    _chunk_config(settings),
-                    notebook_id=source.notebook_id,
-                )
+                        chunks = await ingestion_service.ingest(
+                            file_path,
+                            metadata,
+                            _chunk_config(settings),
+                            notebook_id=source.notebook_id,
+                        )
+                except TimeoutError as e:
+                    # str(TimeoutError()) is "", and that is what error_message would
+                    # show the user; say what actually ran out. Only for our own
+                    # deadline — a socket timeout inside keeps its own message.
+                    if not budget.expired():
+                        raise
+                    raise TimeoutError(
+                        f"Ingestion did not finish within {deadline:.0f}s "
+                        "(queue.job_timeout_seconds)."
+                    ) from e
 
             await source_repo.record_chunks(source, chunk_count=len(chunks))
             await source_repo.set_status(source, status=SourceStatus.PROCESSED)
@@ -280,6 +299,20 @@ async def _materialize(
             # LoaderError: a source type with no branch here is a bug in this file,
             # not content that failed to parse.
             raise ValueError(f"Unsupported source type: {unsupported}")
+
+
+def _deadline_seconds(settings: Settings) -> float:
+    """The job's own budget: a little under arq's `timeout`, so this one fires first.
+
+    arq enforces its timeout by *cancelling* the task, and CancelledError is not an
+    Exception — it walks past every except clause in `ingest_source`, the attempt is
+    never recorded, arq does not retry it, and the source sits in `processing` for
+    good (job-status-tracking.md §5). Hitting our own deadline first turns the same
+    event into a TimeoutError, which the generic branch retries and, on the last
+    try, marks `failed`. The margin is what those final writes have to run in.
+    """
+    timeout = settings.queue.job_timeout_seconds
+    return timeout - min(_DEADLINE_MARGIN_SECONDS, timeout * 0.1)
 
 
 def _chunk_config(settings: Settings) -> ChunkConfig:
