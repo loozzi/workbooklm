@@ -74,3 +74,15 @@ export interface AskResponse {
   thread_id: string;
   session_id: string;
 }
+
+// GET /notebooks/{id}/chunks — the passage behind a citation's chunk id.
+export interface ChunkView {
+  chunk_id: string;
+  source_id: string;
+  source_type: string;
+  chunk_index: number;
+  text: string;
+  section_path: string[];
+  page_number: number | null;
+  url: string | null;
+}

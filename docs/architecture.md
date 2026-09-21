@@ -1,10 +1,12 @@
 # WorkbookLM — Architecture Detail Document
 
-> **Version:** 1.10
+> **Version:** 1.11
 > **Author:** Nguyen Quang Thao
 > **Date:** September 2026
 > **Parent Document:** WorkbookLM Project Proposal v1.1
 > **Status:** Living Document
+
+> **Changelog v1.11** — Added `GET /notebooks/{id}/chunks?ids=…` (§6.1–6.2): the passages behind a citation's chunk ids, read with `VectorStore.get_chunks` — a `scroll` whose filter carries the notebook scope and the IDs together, so the D29 rule covers reads by id as well as searches (§4.2).
 
 > **Changelog v1.10** — The `llm_calls` ledger exists (§4.1): model `LlmCall`, migration `add_llm_calls`, and `LlmCallRepository.add_many`. The chat path persists every LLM call of an answer — including the session `title` call — linked to `notebook_id`, `user_id` and `message_id`, in its own transaction after the answer commits; a failed run still writes the calls it made (§8.3). `GET /notebooks/{id}/usage` and the `cost_tracking_enabled` setting remain unimplemented.
 
@@ -475,7 +477,7 @@ sparse_vectors_config={
 
 **Payload indexes:** `notebook_id` and `source_id`, both `PayloadSchemaType.UUID` (Qdrant ≥ 1.11). `ensure_collection` creates them on every call rather than only on creation, so a collection made before they existed gains them on its next ingest; re-creating an existing index is a no-op on the server.
 
-**Scoping (D29):** every search carries `must: [notebook_id == <id>]`, plus `source_id ∈ source_ids` when a subset is requested, on every leg — the dense query, the sparse query, and each RRF prefetch as well as the fused query. The collection already isolates the notebook (D7); the filter is the second layer, so a wrongly resolved collection returns nothing rather than another notebook's chunks. Results are never filtered afterwards in Python: asking Qdrant for 10 and dropping 7 would return 3, and nothing downstream could tell a thin answer from a thin notebook. `source_ids=[]` selects nothing and returns no chunks without querying.
+**Scoping (D29):** every read — each search, and `get_chunks`, the read by point ID behind `GET /notebooks/{id}/chunks` — carries the notebook filter inside Qdrant. Every search carries `must: [notebook_id == <id>]`, plus `source_id ∈ source_ids` when a subset is requested, on every leg — the dense query, the sparse query, and each RRF prefetch as well as the fused query. The collection already isolates the notebook (D7); the filter is the second layer, so a wrongly resolved collection returns nothing rather than another notebook's chunks. Results are never filtered afterwards in Python: asking Qdrant for 10 and dropping 7 would return 3, and nothing downstream could tell a thin answer from a thin notebook. `source_ids=[]` selects nothing and returns no chunks without querying.
 
 ### 4.3 Object Storage Layout
 
@@ -1272,6 +1274,7 @@ All routes are prefixed with `/api/v1`. Every route requires `Authorization: Bea
 | PATCH | `/chat/sessions/{id}` | owner | Rename a conversation | 200 + ChatSession |
 | DELETE | `/chat/sessions/{id}` | owner | Delete a conversation; messages, citations and their chunks cascade in Postgres. Nothing to do in Qdrant or MinIO — a transcript owns no chunks and no bytes | 204 |
 | GET | `/notebooks/{id}/chat/cited-sources` | owner | Which sources the notebook's answers lean on, most cited first (D34) | 200 + Page[{source_id, times_cited}] |
+| GET | `/notebooks/{id}/chunks?ids=…` | owner | The passages behind a citation's chunk ids (1–20), read from Qdrant and scoped to the notebook inside it | 200 + `{items: Chunk[]}` |
 | POST | `/notebooks/{id}/summary` | owner | Generate notebook summary (SSE stream) | 200 + SSE stream |
 | POST | `/notebooks/{id}/deep-search` | owner | Search the web for sources | 200 + SearchResult[] |
 | POST | `/notebooks/{id}/deep-search/ingest` | owner | Ingest selected search results | 202 + Source[] |
@@ -1493,6 +1496,49 @@ them as events.
   ]
 }
 ```
+
+#### GET /notebooks/{id}/chunks
+
+The passage behind a citation. Citations store Qdrant point IDs, not text (D34 — the
+text lives in Qdrant under exactly those IDs), so this is the read that turns
+`chunks[].chunk_id` from `GET /chat/sessions/{id}/messages`, or `source_chunk_ids`
+from a `citation` event, back into what the claim rests on.
+
+Query: `ids` repeated, 1–20 UUIDs (`?ids=…&ids=…`). More or none is `422`.
+
+**Response (200):**
+
+```json
+{
+  "items": [
+    {
+      "chunk_id": "uuid",
+      "source_id": "uuid",
+      "source_type": "pdf",
+      "chunk_index": 12,
+      "text": "HNSW builds a layered proximity graph…",
+      "section_path": ["Vector databases", "Indexing"],
+      "page_number": 4,
+      "url": null
+    }
+  ]
+}
+```
+
+Items come back in the order asked for. An ID with no point is **absent**, not an
+error: its source was deleted, or re-ingested into fewer chunks (D32) — the citation
+outlives its passage, and the client shows the claim alone. Note the converse too: a
+re-ingest that produces the same `chunk_index` overwrites the point in place (D4), so
+an old citation reads the *current* text at that index.
+
+Scoping follows D29: `VectorStore.get_chunks` is a `scroll` whose filter carries the
+notebook condition and a `HasIdCondition` together, never `retrieve(ids)` followed by
+a check in Python. An ID from another notebook therefore reads nothing — the same
+empty answer as an ID that never existed — and a notebook with no collection yet
+returns `{"items": []}`. No vectors and no `char_start`/`char_end` are returned; they
+serve retrieval and evaluation, not a reader.
+
+**Errors:** `401`, `404 NOTEBOOK_NOT_FOUND`, `422` (no `ids`, more than 20, or not UUIDs).
 
 #### GET /notebooks/{id}/usage
 

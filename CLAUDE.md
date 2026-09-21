@@ -89,7 +89,9 @@ These are rules, not preferences (`docs/software-architecture.md` §10):
    everyone — so this is the one thing to double-check when adding a router.
 8. Every Qdrant search filters on `notebook_id` inside Qdrant — every leg, each RRF prefetch
    included — and `source_ids` narrows the same query (`VectorStore._scope_filter`, D29). Never
-   filter retrieved chunks in Python: it breaks top-k silently. Points are stamped with
+   filter retrieved chunks in Python: it breaks top-k silently. Reads by point ID follow the
+   same rule — `VectorStore.get_chunks` scrolls with the scope filter plus a `HasIdCondition`,
+   never `retrieve(ids)` checked afterwards. Points are stamped with
    `notebook_id` at upsert; ones ingested before that stamp existed match nothing until re-ingested.
 
 ### Key seams

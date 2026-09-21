@@ -192,6 +192,7 @@ export function ChatPanel({
               <UserBubble key={m.id} text={m.content} />
             ) : (
               <AssistantTurn
+                notebookId={notebookId}
                 key={m.id}
                 text={m.content}
                 citations={m.citations.map(fromHistory)}
@@ -212,6 +213,7 @@ export function ChatPanel({
 
           {showLive && (
             <AssistantTurn
+              notebookId={notebookId}
               text={stream.text}
               citations={liveCitations}
               sources={sourceMap}
@@ -273,6 +275,7 @@ function UserBubble({ text }: { text: string }) {
 }
 
 function AssistantTurn({
+  notebookId,
   text,
   citations,
   sources,
@@ -281,6 +284,7 @@ function AssistantTurn({
   meta,
   onShowSource,
 }: {
+  notebookId: string;
   text: string;
   citations: CitationView[];
   sources: Map<string, Source>;
@@ -314,7 +318,14 @@ function AssistantTurn({
             <LoaderCircle className="size-4 animate-spin" /> {status}
           </p>
         ) : (
-          <AnswerMarkdown text={text} citations={citations} sources={sources} streaming={streaming} onShowSource={onShowSource} />
+          <AnswerMarkdown
+            text={text}
+            notebookId={notebookId}
+            citations={citations}
+            sources={sources}
+            streaming={streaming}
+            onShowSource={onShowSource}
+          />
         )}
 
         {cited.length > 0 && (

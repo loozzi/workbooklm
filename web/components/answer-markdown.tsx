@@ -42,11 +42,13 @@ const COMPONENTS: Components = {
 export function AnswerMarkdown({
   text,
   citations,
+  notebookId,
   sources,
   streaming = false,
   onShowSource,
 }: {
   text: string;
+  notebookId: string;
   citations: CitationView[];
   sources: Map<string, Source>;
   streaming?: boolean;
@@ -71,6 +73,7 @@ export function AnswerMarkdown({
           n={open.n}
           citation={byN.get(open.n)}
           anchor={open.anchor}
+          notebookId={notebookId}
           sources={sources}
           onClose={() => setOpen(null)}
           onShowSource={onShowSource}

@@ -1,29 +1,32 @@
 "use client";
 
-import { useLayoutEffect, useRef } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Download, FileText, Globe, LoaderCircle, Quote, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import type { CitationView } from "@/lib/citations";
-import type { Source } from "@/lib/types";
+import type { ChunkView, Source } from "@/lib/types";
 import { displayName } from "@/lib/format";
+import { useApi } from "@/lib/use-api";
 import { useDismiss } from "@/lib/use-dismiss";
 
-const CARD_W = 360;
+const CARD_W = 400;
 const GAP = 8;
 const MARGIN = 12;
 
 /**
- * The card a citation chip opens: the claim, whether the verifier accepted it,
- * and which sources back it.
+ * The card a citation chip opens: the claim, the passages it rests on, whether
+ * the verifier accepted it, and which sources they come from.
  *
- * No chunk text: the API returns chunk ids only (the text lives in Qdrant and
- * no route serves it), so the card names the source and lets the reader jump
- * to it in the sources panel or download the original.
+ * The passages are fetched when the card opens (GET /notebooks/{id}/chunks):
+ * citations carry chunk ids only, and the text lives in Qdrant. A chunk whose
+ * source was deleted or re-ingested since is simply missing from the reply,
+ * and the card falls back to naming the source.
  */
 export function CitationCard({
   citation,
   n,
   anchor,
+  notebookId,
   sources,
   onClose,
   onShowSource,
@@ -31,6 +34,7 @@ export function CitationCard({
   citation: CitationView | undefined; // undefined while the event has not arrived yet
   n: number;
   anchor: HTMLElement;
+  notebookId: string;
   sources: Map<string, Source>;
   onClose: () => void;
   onShowSource: (sourceId: string) => void;
@@ -72,9 +76,15 @@ export function CitationCard({
     };
   }, [anchor]);
 
-  // One row per source, however many of its chunks the claim rests on.
-  const bySource = new Map<string | null, number>();
-  for (const c of citation?.chunks ?? []) bySource.set(c.sourceId, (bySource.get(c.sourceId) ?? 0) + 1);
+  // One group per source, however many of its chunks the claim rests on.
+  const bySource = new Map<string | null, string[]>();
+  for (const c of citation?.chunks ?? []) bySource.set(c.sourceId, [...(bySource.get(c.sourceId) ?? []), c.chunkId]);
+
+  const ids = citation?.chunks.map((c) => c.chunkId) ?? [];
+  const passages = useApi<{ items: ChunkView[] }>(
+    ids.length ? `/notebooks/${notebookId}/chunks?${ids.map((id) => `ids=${id}`).join("&")}` : null,
+  );
+  const byChunk = new Map((passages.data?.items ?? []).map((c) => [c.chunk_id, c]));
 
   return createPortal(
     <div
@@ -104,19 +114,19 @@ export function CitationCard({
             {citation.claim}
           </figure>
 
-          <Confidence value={citation.confidence} verified={citation.verified} />
-
           <div>
             <p className="mb-1.5 text-xs font-medium tracking-wide text-muted uppercase">
-              {bySource.size === 1 ? "Source" : `Sources (${bySource.size})`}
+              {bySource.size === 1 ? "From the source" : `From ${bySource.size} sources`}
             </p>
-            <ul className="flex flex-col gap-1.5">
-              {[...bySource].map(([sourceId, passages]) => (
+            <ul className="flex flex-col gap-2">
+              {[...bySource].map(([sourceId, chunkIds]) => (
                 <SourceRow
                   key={sourceId ?? "deleted"}
                   source={sourceId ? sources.get(sourceId) : undefined}
                   sourceId={sourceId}
-                  passages={passages}
+                  passages={chunkIds.map((id) => byChunk.get(id))}
+                  loading={passages.loading && !passages.data}
+                  answered={passages.data !== undefined}
                   onShow={() => {
                     if (sourceId) onShowSource(sourceId);
                     onClose();
@@ -124,7 +134,10 @@ export function CitationCard({
                 />
               ))}
             </ul>
+            {passages.error && <p className="mt-1.5 text-xs text-muted">Passages unavailable: {passages.error}</p>}
           </div>
+
+          <Confidence value={citation.confidence} verified={citation.verified} />
         </div>
       )}
     </div>,
@@ -168,35 +181,73 @@ function SourceRow({
   source,
   sourceId,
   passages,
+  loading,
+  answered,
   onShow,
 }: {
   source: Source | undefined;
   sourceId: string | null;
-  passages: number;
+  passages: (ChunkView | undefined)[];
+  loading: boolean;
+  answered: boolean; // the chunks request succeeded, so a missing chunk is really gone
   onShow: () => void;
 }) {
   if (!sourceId) {
     return <li className="rounded-lg border border-dashed border-line px-3 py-2 text-sm text-muted">Source deleted since this answer</li>;
   }
   const Icon = source?.source_type === "web" ? Globe : FileText;
+  const found = passages.filter((p): p is ChunkView => p !== undefined);
   return (
-    <li className="flex items-center gap-2 rounded-lg border border-line px-2.5 py-2">
-      <button type="button" onClick={onShow} className="flex min-w-0 flex-1 items-center gap-2 text-left hover:text-accent" title="Show in sources">
-        <Icon className="size-4 shrink-0 text-muted" />
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-sm font-medium">
+    <li className="overflow-hidden rounded-lg border border-line">
+      <div className="flex items-center gap-2 bg-surface-2/60 px-2.5 py-1.5">
+        <button type="button" onClick={onShow} className="flex min-w-0 flex-1 items-center gap-2 text-left hover:text-accent" title="Show in sources">
+          <Icon className="size-4 shrink-0 text-muted" />
+          <span className="min-w-0 flex-1 truncate text-sm font-medium">
             {source ? displayName(source.filename, source.source_type) : "Unknown source"}
           </span>
-          <span className="block text-xs text-muted">
-            {passages} passage{passages === 1 ? "" : "s"} cited{source ? ` · ${source.source_type.toUpperCase()}` : ""}
-          </span>
-        </span>
-      </button>
-      {source && (
-        <a href={`/api/sources/${source.id}/download`} className="rounded-md p-1.5 text-muted hover:bg-surface-2 hover:text-text" title="Download original">
-          <Download className="size-4" />
-        </a>
-      )}
+        </button>
+        {source && !(source.source_type === "web" && source.file_size_bytes === 0) && (
+          <a href={`/api/sources/${source.id}/download`} className="rounded-md p-1 text-muted hover:bg-surface hover:text-text" title="Download original">
+            <Download className="size-4" />
+          </a>
+        )}
+      </div>
+      <div className="flex flex-col divide-y divide-line">
+        {loading &&
+          passages.map((_, i) => (
+            <div key={i} className="flex flex-col gap-1.5 px-3 py-2.5">
+              <div className="h-2.5 w-11/12 animate-pulse rounded bg-surface-2" />
+              <div className="h-2.5 w-4/5 animate-pulse rounded bg-surface-2" />
+              <div className="h-2.5 w-2/3 animate-pulse rounded bg-surface-2" />
+            </div>
+          ))}
+        {!loading && found.map((p) => <Passage key={p.chunk_id} chunk={p} />)}
+        {answered && found.length < passages.length && (
+          <p className="px-3 py-2 text-xs text-muted">
+            {passages.length - found.length === passages.length ? "The cited passage" : `${passages.length - found.length} cited passage(s)`} no
+            longer exists — the source was re-ingested or changed since this answer.
+          </p>
+        )}
+      </div>
     </li>
+  );
+}
+
+function Passage({ chunk }: { chunk: ChunkView }) {
+  const [expanded, setExpanded] = useState(false);
+  const long = chunk.text.length > 420;
+  const where = [chunk.page_number ? `p. ${chunk.page_number}` : null, chunk.section_path.join(" › ") || null]
+    .filter(Boolean)
+    .join(" · ");
+  return (
+    <div className="px-3 py-2.5">
+      {where && <p className="mb-1 truncate text-xs font-medium text-muted" title={where}>{where}</p>}
+      <p className={`text-[0.8125rem] leading-relaxed whitespace-pre-line ${expanded || !long ? "" : "line-clamp-6"}`}>{chunk.text}</p>
+      {long && (
+        <button type="button" onClick={() => setExpanded((e) => !e)} className="mt-1 text-xs font-medium text-accent hover:underline">
+          {expanded ? "Show less" : "Show more"}
+        </button>
+      )}
+    </div>
   );
 }

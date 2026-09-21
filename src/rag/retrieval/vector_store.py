@@ -215,6 +215,45 @@ class VectorStore:
             return
         await self.client.delete_collection(collection_name=collection_name)
 
+    async def get_chunks(
+        self,
+        notebook_id: object,
+        chunk_ids: Sequence[uuid.UUID],
+    ) -> list[Chunk]:
+        """The stored chunks behind these point IDs, in the order they were asked for.
+
+        What a citation card shows: a citation carries point IDs (`Citation.
+        source_chunk_ids`), and the chunk text lives only here. A `scroll` with the
+        notebook scope *and* the IDs in one Qdrant filter rather than `retrieve(ids)`:
+        `retrieve` takes no filter, and enforced constraint 8 is that nothing read
+        from Qdrant is scoped in Python afterwards. So a point ID from another notebook
+        — or a foreign point inside this collection — matches nothing.
+
+        An ID with no point (its source was deleted, or re-ingested into fewer
+        chunks, D32) is simply absent from the result. A notebook with no collection
+        yet has no chunks, which is an empty answer rather than an error.
+        """
+        if not chunk_ids:
+            return []
+        collection_name = self.collection_name(notebook_id)
+        await self.connect()
+        if not await self.client.collection_exists(collection_name=collection_name):
+            return []
+
+        scope = self._scope_filter(notebook_id, None)
+        scope.must.append(  # type: ignore[union-attr]  # _scope_filter builds a list
+            models.HasIdCondition(has_id=[str(chunk_id) for chunk_id in chunk_ids])
+        )
+        points, _next = await self.client.scroll(
+            collection_name=collection_name,
+            scroll_filter=scope,
+            limit=len(chunk_ids),
+            with_payload=True,
+            with_vectors=False,
+        )
+        found = {str(point.id): Chunk.model_validate(point.payload) for point in points}
+        return [found[str(chunk_id)] for chunk_id in chunk_ids if str(chunk_id) in found]
+
     @staticmethod
     def _payload(notebook_id: object, chunk: Chunk) -> dict[str, object]:
         """The chunk as stored, stamped with the notebook it belongs to.
