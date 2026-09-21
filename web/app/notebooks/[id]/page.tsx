@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { use, useEffect, useState, type ReactNode } from "react";
-import { ArrowLeft, ChartColumn, Library, MessageSquare, Pencil } from "lucide-react";
+import { ArrowLeft, Library, MessageSquare, Pencil } from "lucide-react";
 import { useApi } from "@/lib/use-api";
 import type { IngestStatusPayload, Notebook, Page, Source } from "@/lib/types";
 import { SourcesPanel } from "@/components/sources-panel";
@@ -79,16 +79,6 @@ export default function NotebookDetail({
                 <Pencil className="size-3.5" />
               </button>
             )}
-            {notebook.data && (
-              <Link
-                href={`/usage/${id}`}
-                className="-my-1 shrink-0 rounded-md p-1.5 text-muted hover:bg-surface-2 hover:text-text"
-                aria-label="Notebook usage"
-                title="Usage"
-              >
-                <ChartColumn className="size-3.5" />
-              </Link>
-            )}
           </div>
           {(notebook.data?.description || notebook.error) && (
             <p className={`truncate text-xs ${notebook.error ? "text-bad" : "text-muted"}`}>{notebook.error ?? notebook.data?.description}</p>
@@ -106,8 +96,10 @@ export default function NotebookDetail({
 
       {/* Chats · conversation · sources from lg up; below that, the chat and the
           sources are tabs and the chat list is the dropdown in the chat header.
-          ChatPanel renders the first two cells (see there for why). */}
-      <div className="grid min-h-0 flex-1 lg:grid-cols-[220px_minmax(0,1fr)_280px] xl:grid-cols-[260px_minmax(0,1fr)_340px]">
+          ChatPanel renders the first two cells (see there for why). The one-column
+          track is declared rather than implicit: an implicit track sizes to its
+          content, so a long chat name widened the page instead of truncating. */}
+      <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] lg:grid-cols-[220px_minmax(0,1fr)_280px] xl:grid-cols-[260px_minmax(0,1fr)_340px]">
         <ChatPanel
           notebookId={id}
           sources={sources.data?.items}

@@ -3,7 +3,10 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { formatCost, formatCount } from "@/lib/format";
-import type { OperationUsage, UsageFigures } from "@/lib/types";
+import { useState } from "react";
+import { useApi } from "@/lib/use-api";
+import type { NotebookUsageReport, OperationUsage, UsageFigures } from "@/lib/types";
+import { Alert } from "@/components/ui/alert";
 
 // The pipeline steps the ledger names (`Operation` in services/llm/schemas.py),
 // in words. An operation not listed here shows under its own name.
@@ -88,6 +91,7 @@ export interface UsageRow {
   key: string;
   label: ReactNode;
   href?: string;
+  onSelect?: () => void; // in place of `href` where the row acts on this page (the modal)
   // The "Other" bucket: spend whose notebook or chat no longer exists.
   other?: boolean;
   figures: UsageFigures;
@@ -144,12 +148,16 @@ export function UsageTable({
                 // By calls when nothing was priced, so a free model still shows its share.
                 const share = totalCost > 0 ? cost / totalCost : totalCalls > 0 ? r.figures.calls / totalCalls : 0;
                 return (
-                  <tr key={r.key} className={r.href ? "hover:bg-surface-2/60" : ""}>
+                  <tr key={r.key} className={r.href || r.onSelect ? "hover:bg-surface-2/60" : ""}>
                     <td className="max-w-0 px-4 py-2.5">
                       {r.href ? (
                         <Link href={r.href} className="block truncate font-medium hover:text-accent">
                           {r.label}
                         </Link>
+                      ) : r.onSelect ? (
+                        <button type="button" onClick={r.onSelect} className="block w-full truncate text-left font-medium hover:text-accent">
+                          {r.label}
+                        </button>
                       ) : (
                         <span className={`block truncate ${r.other ? "text-muted italic" : "font-medium"}`}>{r.label}</span>
                       )}
@@ -184,11 +192,62 @@ export function operationRows(ops: OperationUsage[] | undefined): UsageRow[] | u
 }
 
 export function WindowNote({ since, until }: { since?: string; until?: string }) {
-  if (!since || !until) return null;
+  if (!since || !until) return <span />;
   const fmt = (iso: string) => new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
   return (
     <p className="text-xs text-muted">
       {fmt(since)} – {fmt(until)}
     </p>
+  );
+}
+
+/**
+ * One notebook's spend by chat and by step (GET /notebooks/{id}/usage), shared by
+ * the `/usage/{id}` page and the notebook's usage modal. Calls with no chat left
+ * to name — deleted, or older than the ledger's session link with its message
+ * gone — are one "Other" row. `chatRow` decides what a chat row does: a link on
+ * the page, "open this chat" in the modal.
+ */
+export function NotebookUsageReportView({
+  notebookId,
+  chatRow,
+}: {
+  notebookId: string;
+  chatRow: (sessionId: string) => Pick<UsageRow, "href" | "onSelect">;
+}) {
+  const [range, setRange] = useState<Range>("30d");
+  const [since, setSince] = useState<string | null>(() => sinceFor("30d"));
+  const report = useApi<NotebookUsageReport>(withSince(`/notebooks/${notebookId}/usage`, since));
+  const data = report.data;
+
+  const sessions = data?.by_session.map((s) =>
+    s.session_id
+      ? { key: s.session_id, label: s.title ?? "Untitled chat", ...chatRow(s.session_id), figures: s }
+      : { key: "other", label: "Other — deleted chats, unlinked calls", other: true, figures: s },
+  );
+
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <WindowNote since={data?.window.since} until={data?.window.until} />
+        <RangePicker
+          value={range}
+          onChange={(r) => {
+            setRange(r);
+            setSince(sinceFor(r));
+          }}
+        />
+      </div>
+      {report.error && <Alert>{report.error}</Alert>}
+      <TotalsCards totals={data?.totals} />
+      <UsageTable title="By chat" nameHeader="Chat" rows={sessions} total={data?.totals} empty="No LLM calls in this period." />
+      <UsageTable
+        title="By pipeline step"
+        nameHeader="Step"
+        rows={operationRows(data?.by_operation)}
+        total={data?.totals}
+        empty="No LLM calls in this period."
+      />
+    </div>
   );
 }

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowUp, ChevronDown, CircleAlert, LoaderCircle, MessageSquare, Pencil, Plus, RotateCw, Sparkles, Square, Trash } from "lucide-react";
+import { ArrowUp, ChartColumn, ChevronDown, CircleAlert, LoaderCircle, MessageSquare, Pencil, Plus, RotateCw, Sparkles, Square, Trash } from "lucide-react";
 import { useToken } from "@/lib/token-store";
 import { apiFetch, describeError } from "@/lib/api";
 import { useApi } from "@/lib/use-api";
@@ -11,6 +11,8 @@ import { fromHistory, fromWire, type CitationView } from "@/lib/citations";
 import { timeAgo } from "@/lib/format";
 import type { AskResponse, ChatMessage, ChatSession, Page, Source } from "@/lib/types";
 import { AnswerMarkdown } from "@/components/answer-markdown";
+import { NotebookUsageReportView } from "@/components/usage";
+import { Dialog } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -94,6 +96,7 @@ export function ChatPanel({
     if (url.href !== window.location.href) window.history.replaceState(null, "", url);
   }, [activeId, resolving]);
 
+  const [usageOpen, setUsageOpen] = useState(false);
   const [threadId, setThreadId] = useState<string | null>(null);
   const [pending, setPending] = useState<{ text: string; afterCount: number } | null>(null);
   const [asking, setAsking] = useState(false);
@@ -224,6 +227,7 @@ export function ChatPanel({
           onSelect={selectSession}
           onRename={renameSession}
           onDelete={deleteSession}
+          onShowUsage={() => setUsageOpen(true)}
         />
       </aside>
       <section className={`${visible ? "flex" : "hidden"} min-h-0 flex-col lg:flex`}>
@@ -241,9 +245,15 @@ export function ChatPanel({
           <div className="hidden min-w-0 lg:flex">
             <ChatTitle session={activeSession} label={label} onRename={renameSession} />
           </div>
-          <Button variant="ghost" size="sm" className="ml-auto lg:hidden" onClick={() => selectSession(null)} disabled={resolving || activeId === null}>
-            <Plus className="size-3.5" /> New chat
-          </Button>
+          <div className="ml-auto flex shrink-0 items-center gap-1 lg:hidden">
+            {/* The sidebar's Usage button, for the screens that have no sidebar. */}
+            <Button variant="ghost" size="icon" onClick={() => setUsageOpen(true)} aria-label="Notebook usage" title="Usage">
+              <ChartColumn className="size-4" />
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => selectSession(null)} disabled={resolving || activeId === null}>
+              <Plus className="size-3.5" /> New chat
+            </Button>
+          </div>
         </div>
 
         <div
@@ -358,6 +368,20 @@ export function ChatPanel({
           </div>
         </div>
       </section>
+      <Dialog open={usageOpen} onClose={() => setUsageOpen(false)} title="Notebook usage" size="lg">
+        {/* Mounted only while open: fetched when asked for, and fresh each time. */}
+        {usageOpen && (
+          <NotebookUsageReportView
+            notebookId={notebookId}
+            chatRow={(sessionId) => ({
+              onSelect: () => {
+                selectSession(sessionId);
+                setUsageOpen(false);
+              },
+            })}
+          />
+        )}
+      </Dialog>
     </>
   );
 }
@@ -682,6 +706,7 @@ function SessionSidebar({
   onSelect,
   onRename,
   onDelete,
+  onShowUsage,
 }: {
   sessions: ChatSession[] | undefined;
   loadError: string | undefined;
@@ -691,6 +716,7 @@ function SessionSidebar({
   onSelect: (id: string) => void;
   onRename: (s: ChatSession, title: string) => void;
   onDelete: (s: ChatSession) => void;
+  onShowUsage: () => void;
 }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -716,6 +742,15 @@ function SessionSidebar({
         {sessions && sessions.length > 0 && (
           <SessionList sessions={sessions} activeId={activeId} onSelect={onSelect} onRename={onRename} onDelete={onDelete} />
         )}
+      </div>
+      <div className="shrink-0 border-t border-line p-2">
+        <button
+          type="button"
+          onClick={onShowUsage}
+          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-sm font-medium text-muted transition hover:bg-surface-2 hover:text-text"
+        >
+          <ChartColumn className="size-4" /> Usage
+        </button>
       </div>
     </div>
   );
