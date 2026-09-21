@@ -26,7 +26,13 @@ export function ChatPanel({ notebookId }: { notebookId: string }) {
       setSessions(res.items);
       if (!sessionId && res.items.length > 0) setSessionId(res.items[0].id);
     } catch (e) {
-      setError(e instanceof ApiError ? `${e.code}: ${e.message}` : "Unknown error");
+      if (e instanceof ApiError && e.code === "AUTH_TOKEN_EXPIRED") {
+        setError(`${e.code}: ${e.message} — refresh your token in the token bar and retry.`);
+      } else if (e instanceof ApiError && e.code === "AUTH_INVALID_TOKEN") {
+        setError(`${e.code}: ${e.message} — paste a fresh token in the token bar.`);
+      } else {
+        setError(e instanceof Error ? (e as ApiError).code ? `${(e as ApiError).code}: ${e.message}` : e.message : "Unknown error");
+      }
     }
   }, [notebookId, token, sessionId]);
 
@@ -35,7 +41,13 @@ export function ChatPanel({ notebookId }: { notebookId: string }) {
       const res = await apiFetch<Page<ChatMessage>>(`/chat/sessions/${sid}/messages`, { token });
       setHistory(res.items);
     } catch (e) {
-      setError(e instanceof ApiError ? `${e.code}: ${e.message}` : "Unknown error");
+      if (e instanceof ApiError && e.code === "AUTH_TOKEN_EXPIRED") {
+        setError(`${e.code}: ${e.message} — refresh your token in the token bar and retry.`);
+      } else if (e instanceof ApiError && e.code === "AUTH_INVALID_TOKEN") {
+        setError(`${e.code}: ${e.message} — paste a fresh token in the token bar.`);
+      } else {
+        setError(e instanceof Error ? (e as ApiError).code ? `${(e as ApiError).code}: ${e.message}` : e.message : "Unknown error");
+      }
     }
   }, [token]);
 
@@ -63,7 +75,13 @@ export function ChatPanel({ notebookId }: { notebookId: string }) {
       setHistory([]);
       setThreadId(null);
     } catch (e) {
-      setError(e instanceof ApiError ? `${e.code}: ${e.message}` : "Unknown error");
+      if (e instanceof ApiError && e.code === "AUTH_TOKEN_EXPIRED") {
+        setError(`${e.code}: ${e.message} — refresh your token in the token bar and retry.`);
+      } else if (e instanceof ApiError && e.code === "AUTH_INVALID_TOKEN") {
+        setError(`${e.code}: ${e.message} — paste a fresh token in the token bar.`);
+      } else {
+        setError(e instanceof Error ? (e as ApiError).code ? `${(e as ApiError).code}: ${e.message}` : e.message : "Unknown error");
+      }
     }
   }
 
@@ -80,7 +98,13 @@ export function ChatPanel({ notebookId }: { notebookId: string }) {
       setQuestion("");
       loadHistory(res.session_id); // show the question immediately (backend commits it first)
     } catch (e) {
-      setError(e instanceof ApiError ? `${e.code}: ${e.message}` : "Unknown error");
+      if (e instanceof ApiError && e.code === "AUTH_TOKEN_EXPIRED") {
+        setError(`${e.code}: ${e.message} — refresh your token in the token bar and retry.`);
+      } else if (e instanceof ApiError && e.code === "AUTH_INVALID_TOKEN") {
+        setError(`${e.code}: ${e.message} — paste a fresh token in the token bar.`);
+      } else {
+        setError(e instanceof Error ? (e as ApiError).code ? `${(e as ApiError).code}: ${e.message}` : e.message : "Unknown error");
+      }
     }
   }
 
@@ -89,7 +113,13 @@ export function ChatPanel({ notebookId }: { notebookId: string }) {
     try {
       await apiFetch<void>(`/chat/threads/${threadId}`, { token, method: "DELETE" });
     } catch (e) {
-      setError(e instanceof ApiError ? `${e.code}: ${e.message}` : "Unknown error");
+      if (e instanceof ApiError && e.code === "AUTH_TOKEN_EXPIRED") {
+        setError(`${e.code}: ${e.message} — refresh your token in the token bar and retry.`);
+      } else if (e instanceof ApiError && e.code === "AUTH_INVALID_TOKEN") {
+        setError(`${e.code}: ${e.message} — paste a fresh token in the token bar.`);
+      } else {
+        setError(e instanceof Error ? (e as ApiError).code ? `${(e as ApiError).code}: ${e.message}` : e.message : "Unknown error");
+      }
     }
   }
 

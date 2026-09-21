@@ -30,7 +30,13 @@ export function SourceTable({ notebookId, refreshKey }: { notebookId: string; re
       setInProgress(status.in_progress);
       setError(null);
     } catch (e) {
-      setError(e instanceof ApiError ? `${e.code}: ${e.message}` : "Unknown error");
+      if (e instanceof ApiError && e.code === "AUTH_TOKEN_EXPIRED") {
+        setError(`${e.code}: ${e.message} — refresh your token in the token bar and retry.`);
+      } else if (e instanceof ApiError && e.code === "AUTH_INVALID_TOKEN") {
+        setError(`${e.code}: ${e.message} — paste a fresh token in the token bar.`);
+      } else {
+        setError(e instanceof Error ? (e as ApiError).code ? `${(e as ApiError).code}: ${e.message}` : e.message : "Unknown error");
+      }
     }
   }, [notebookId, token]);
 
@@ -49,7 +55,13 @@ export function SourceTable({ notebookId, refreshKey }: { notebookId: string; re
       await apiFetch(`/sources/${id}/reingest`, { token, method: "POST" });
       load();
     } catch (e) {
-      setError(e instanceof ApiError ? `${e.code}: ${e.message}` : "Unknown error");
+      if (e instanceof ApiError && e.code === "AUTH_TOKEN_EXPIRED") {
+        setError(`${e.code}: ${e.message} — refresh your token in the token bar and retry.`);
+      } else if (e instanceof ApiError && e.code === "AUTH_INVALID_TOKEN") {
+        setError(`${e.code}: ${e.message} — paste a fresh token in the token bar.`);
+      } else {
+        setError(e instanceof Error ? (e as ApiError).code ? `${(e as ApiError).code}: ${e.message}` : e.message : "Unknown error");
+      }
     }
   }
 
@@ -59,7 +71,13 @@ export function SourceTable({ notebookId, refreshKey }: { notebookId: string; re
       await apiFetch<void>(`/sources/${id}`, { token, method: "DELETE" });
       load();
     } catch (e) {
-      setError(e instanceof ApiError ? `${e.code}: ${e.message}` : "Unknown error");
+      if (e instanceof ApiError && e.code === "AUTH_TOKEN_EXPIRED") {
+        setError(`${e.code}: ${e.message} — refresh your token in the token bar and retry.`);
+      } else if (e instanceof ApiError && e.code === "AUTH_INVALID_TOKEN") {
+        setError(`${e.code}: ${e.message} — paste a fresh token in the token bar.`);
+      } else {
+        setError(e instanceof Error ? (e as ApiError).code ? `${(e as ApiError).code}: ${e.message}` : e.message : "Unknown error");
+      }
     }
   }
 

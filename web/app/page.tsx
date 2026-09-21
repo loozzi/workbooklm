@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { useToken } from "@/lib/token-store";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, ApiError } from "@/lib/api";
 import type { Notebook, Page } from "@/lib/types";
 import { NotebookCreateDialog } from "@/components/notebook-create-dialog";
 import { NotebookList } from "@/components/notebook-list";
@@ -23,7 +23,13 @@ export default function Home() {
       const res = await apiFetch<Page<Notebook>>(`/notebooks?page=${page}&page_size=${PAGE_SIZE}`, { token });
       setData(res);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Unknown error");
+      if (e instanceof ApiError && e.code === "AUTH_TOKEN_EXPIRED") {
+        setError(`${e.code}: ${e.message} — refresh your token in the token bar and retry.`);
+      } else if (e instanceof ApiError && e.code === "AUTH_INVALID_TOKEN") {
+        setError(`${e.code}: ${e.message} — paste a fresh token in the token bar.`);
+      } else {
+        setError(e instanceof Error ? (e as ApiError).code ? `${(e as ApiError).code}: ${e.message}` : e.message : "Unknown error");
+      }
     }
   }, [token, page]);
 
