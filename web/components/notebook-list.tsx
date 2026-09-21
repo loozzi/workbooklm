@@ -6,6 +6,7 @@ import { useToken } from "@/lib/token-store";
 import { apiFetch, describeError } from "@/lib/api";
 import { timeAgo } from "@/lib/format";
 import type { Notebook } from "@/lib/types";
+import { ConfirmPopover } from "@/components/ui/confirm-popover";
 
 export function NotebookList({
   items,
@@ -23,7 +24,6 @@ export function NotebookList({
   const { token } = useToken();
 
   async function remove(nb: Notebook) {
-    if (!confirm(`Delete “${nb.name}” and all of its sources and chats?`)) return;
     try {
       await apiFetch<void>(`/notebooks/${nb.id}`, { token, method: "DELETE" });
       onDeleted(nb.id);
@@ -81,15 +81,19 @@ export function NotebookList({
             >
               <Pencil className="size-4" />
             </button>
-            <button
-              type="button"
-              onClick={() => remove(nb)}
-              className="rounded-md p-1.5 text-muted hover:bg-bad-soft hover:text-bad"
-              aria-label={`Delete ${nb.name}`}
-              title="Delete"
-            >
-              <Trash className="size-4" />
-            </button>
+            <ConfirmPopover message={`Delete "${nb.name}" and all of its sources and chats?`} onConfirm={() => remove(nb)}>
+              {(open) => (
+                <button
+                  type="button"
+                  onClick={open}
+                  className="rounded-md p-1.5 text-muted hover:bg-bad-soft hover:text-bad"
+                  aria-label={`Delete ${nb.name}`}
+                  title="Delete"
+                >
+                  <Trash className="size-4" />
+                </button>
+              )}
+            </ConfirmPopover>
           </div>
         </div>
       ))}

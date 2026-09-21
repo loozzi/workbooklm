@@ -16,6 +16,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
+import { ConfirmPopover } from "@/components/ui/confirm-popover";
 
 const STAGE_LABEL: Record<string, string> = {
   retrieving: "Searching your sources…",
@@ -194,7 +195,6 @@ export function ChatPanel({
   }
 
   async function deleteSession(s: ChatSession) {
-    if (!confirm(`Delete the chat “${s.title ?? "Untitled"}”?`)) return;
     try {
       await apiFetch<void>(`/chat/sessions/${s.id}`, { token, method: "DELETE" });
       if (s.id === activeId) selectSession(undefined);
@@ -689,15 +689,19 @@ function SessionList({
             >
               <Pencil className="size-3.5" />
             </button>
-            <button
-              type="button"
-              onClick={() => onDelete(s)}
-              className="mr-1 rounded-md p-1.5 text-muted opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 hover:bg-bad-soft hover:text-bad"
-              aria-label={`Delete ${s.title ?? "chat"}`}
-              title="Delete"
-            >
-              <Trash className="size-3.5" />
-            </button>
+            <ConfirmPopover message={`Delete the chat "${s.title ?? "Untitled"}"?`} onConfirm={() => onDelete(s)}>
+              {(open) => (
+                <button
+                  type="button"
+                  onClick={open}
+                  className="mr-1 rounded-md p-1.5 text-muted opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 hover:bg-bad-soft hover:text-bad"
+                  aria-label={`Delete ${s.title ?? "chat"}`}
+                  title="Delete"
+                >
+                  <Trash className="size-3.5" />
+                </button>
+              )}
+            </ConfirmPopover>
           </li>
         ),
       )}

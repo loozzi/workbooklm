@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
 import { Badge, type Tone } from "@/components/ui/badge";
+import { ConfirmPopover } from "@/components/ui/confirm-popover";
 
 // Mirrors EXTENSION_TO_SOURCE_TYPE in src/models/source.py. Only a hint for the
 // file picker: the backend is what actually refuses an unsupported type.
@@ -170,11 +171,7 @@ export function SourcesPanel({
               focusNonce={focus?.id === s.id ? focus.nonce : null}
               onReingest={() => act(() => apiFetch(`/sources/${s.id}/reingest`, { token, method: "POST" }))}
               onDownload={() => downloadSource(s.id, token).catch((e) => setError(describeError(e)))}
-              onDelete={() => {
-                if (confirm(`Delete “${displayName(s)}”, its chunks and its file?`)) {
-                  act(() => apiFetch(`/sources/${s.id}`, { token, method: "DELETE" }));
-                }
-              }}
+              onDelete={() => act(() => apiFetch(`/sources/${s.id}`, { token, method: "DELETE" }))}
             />
           ))}
         </ul>
@@ -252,9 +249,13 @@ function SourceItem({
           <button type="button" onClick={onReingest} disabled={busy} className="rounded-md p-1.5 text-muted hover:bg-surface hover:text-text disabled:opacity-40" title="Re-ingest">
             <RotateCw className="size-3.5" />
           </button>
-          <button type="button" onClick={onDelete} className="rounded-md p-1.5 text-muted hover:bg-bad-soft hover:text-bad" title="Delete">
-            <Trash className="size-3.5" />
-          </button>
+          <ConfirmPopover message={`Delete "${displayName(s)}", its chunks and its file?`} onConfirm={onDelete}>
+            {(open) => (
+              <button type="button" onClick={open} className="rounded-md p-1.5 text-muted hover:bg-bad-soft hover:text-bad" title="Delete">
+                <Trash className="size-3.5" />
+              </button>
+            )}
+          </ConfirmPopover>
         </div>
       </div>
     </li>
