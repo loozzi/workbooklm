@@ -88,12 +88,17 @@ export function useChatThread(
   token: string,
   onDone?: (done: DonePayload) => void,
   onTitle?: (title: TitlePayload) => void,
+  // The thread will never produce an answer: the run reported `error`, or the
+  // thread is gone (404 — expired from Redis, or never existed). Not called for a
+  // dropped connection: that thread is still running and worth reopening.
+  onFailed?: () => void,
 ) {
   const [attempt, setAttempt] = useState(0);
   const runKey = threadId ? `${threadId}:${attempt}` : null;
   const [state, setState] = useState<ThreadView & { runKey: string | null }>({ ...IDLE, runKey: null });
   const fireDone = useEffectEvent((d: DonePayload) => onDone?.(d));
   const fireTitle = useEffectEvent((t: TitlePayload) => onTitle?.(t));
+  const fireFailed = useEffectEvent(() => onFailed?.());
 
   useEffect(() => {
     if (!threadId || !runKey) return;
@@ -110,6 +115,11 @@ export function useChatThread(
         const headers: Record<string, string> = { Accept: "text/event-stream" };
         if (token) headers["Authorization"] = `Bearer ${token}`;
         const res = await fetch(`/api/chat/threads/${threadId}/events`, { headers, signal: abort.signal });
+        if (res.status === 404) {
+          patch(() => ({ error: "This answer is no longer available.", phase: "error" }));
+          fireFailed();
+          return;
+        }
         if (!res.ok || !res.body) throw new Error(`stream failed with status ${res.status}`);
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
@@ -141,6 +151,7 @@ export function useChatThread(
               return;
             } else if (f.event === "error") {
               patch(() => ({ error: String(data.message ?? "unknown error"), phase: "error" }));
+              fireFailed();
               return;
             }
           }

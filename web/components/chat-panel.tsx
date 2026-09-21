@@ -6,6 +6,7 @@ import { useToken } from "@/lib/token-store";
 import { apiFetch, describeError } from "@/lib/api";
 import { useApi } from "@/lib/use-api";
 import { useChatThread } from "@/lib/use-chat-thread";
+import { forgetThread, rememberThread, useStoredThread } from "@/lib/thread-store";
 import { useDismiss } from "@/lib/use-dismiss";
 import { fromHistory, fromWire, type CitationView } from "@/lib/citations";
 import { displayName, timeAgo } from "@/lib/format";
@@ -98,7 +99,12 @@ export function ChatPanel({
   }, [activeId, resolving]);
 
   const [usageOpen, setUsageOpen] = useState(false);
-  const [threadId, setThreadId] = useState<string | null>(null);
+  // The thread this tab asked for, else the one the session was left waiting on:
+  // a reload, or a switch back to a chat mid-answer, reopens the running answer
+  // (the thread replays from its start) instead of reading the question as failed.
+  const [askedThread, setThreadId] = useState<string | null>(null);
+  const storedThread = useStoredThread(activeId);
+  const threadId = askedThread ?? storedThread;
   const [pending, setPending] = useState<{ text: string; afterCount: number } | null>(null);
   const [asking, setAsking] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -114,6 +120,11 @@ export function ChatPanel({
     // session-list refetch that follows `done`.
     ({ session_id, title }) =>
       sessions.mutate((d) => ({ ...d, items: d.items.map((s) => (s.id === session_id ? { ...s, title } : s)) })),
+    // A failed or expired thread is not reopened after a reload: the question
+    // then reads as "No answer" with Ask again, which is the truth.
+    () => {
+      if (activeId && threadId) forgetThread(activeId, threadId);
+    },
   );
 
   const sourceMap = useMemo(() => new Map((sources ?? []).map((s) => [s.id, s])), [sources]);
@@ -128,6 +139,12 @@ export function ChatPanel({
   // hiding it on `done` left a blank beat before the reload landed.
   const persisted = !!stream.messageId && !!messages?.some((m) => m.id === stream.messageId);
   const showLive = stream.phase !== "idle" && !persisted;
+
+  // Finished and in history: nothing left to reopen. Not at `answered` — the
+  // citation scores still arrive on the thread, and `done` is what reloads them.
+  useEffect(() => {
+    if (persisted && stream.phase === "done" && activeId && threadId) forgetThread(activeId, threadId);
+  }, [persisted, stream.phase, activeId, threadId]);
   const showPending = !!pending && (asking || (messages?.length ?? 0) <= pending.afterCount);
 
   const liveCitations = useMemo(() => stream.citations.map(fromWire), [stream.citations]);
@@ -152,6 +169,7 @@ export function ChatPanel({
         method: "POST",
         json: { message: q, session_id: activeId },
       });
+      rememberThread(res.session_id, res.thread_id);
       setPicked(res.session_id);
       setThreadId(res.thread_id);
       history.reload();
@@ -197,6 +215,7 @@ export function ChatPanel({
   async function deleteSession(s: ChatSession) {
     try {
       await apiFetch<void>(`/chat/sessions/${s.id}`, { token, method: "DELETE" });
+      forgetThread(s.id);
       if (s.id === activeId) selectSession(undefined);
       sessions.mutate((d) => ({ ...d, items: d.items.filter((x) => x.id !== s.id) }));
       sessions.reload();
