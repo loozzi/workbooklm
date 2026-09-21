@@ -18,7 +18,7 @@ API_PORT ?= 8000
 
 # `eval` is also the name of a directory here, so without .PHONY make would call the
 # target up to date and run nothing. The same is true of any target named after a path.
-.PHONY: help up down restart ps logs migrate revision test lint eval compare api clean nuke env sync
+.PHONY: help up down restart ps logs migrate revision test lint eval compare api worker web clean nuke env sync
 
 help: ## Show this help
 	@echo "WorkbookLM — make targets"
@@ -94,6 +94,9 @@ api: ## Run the API with reload: make api port=8080 host=0.0.0.0
 
 worker: ## Run the ingestion worker: make worker port=8080 host=
 	cd src && uv run arq workers.settings.WorkerSettings
+
+web: ## Run the web mocktest UI (Next.js on http://localhost:3000)
+	cd web && npm run dev -- -p 3000
 
 clean: ## Delete caches (__pycache__, .pytest_cache, .ruff_cache)
 	@find . -path ./src/.venv -prune -o -name __pycache__ -type d -print0 \
