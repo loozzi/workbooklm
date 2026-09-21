@@ -52,7 +52,7 @@ from rag.schemas import (
 from services.chat_answers import AnswerRun
 from services.chat_stream import EVENT_CITATION, EVENT_STATUS, EVENT_TOKEN
 from services.llm.client import LLMClient
-from services.llm.usage import ListUsageSink
+from services.llm.usage import ListUsageSink, UsageSink
 
 log = structlog.get_logger(__name__)
 
@@ -154,13 +154,7 @@ class RagAnswerEngine:
         if notebook_id is None:
             raise ValueError("RagAnswerEngine.answer requires a notebook_id")
 
-        llm = LLMClient(
-            model=self._chat_model,
-            provider=self._settings.llm.provider,
-            model_name=self._settings.llm.model,
-            sink=ListUsageSink(),
-            notebook_id=notebook_id,
-        )
+        llm = self._client(notebook_id, run.usage if run is not None else None)
         turns = list(history)
 
         yield EVENT_STATUS, {"stage": "retrieving"}
@@ -172,22 +166,35 @@ class RagAnswerEngine:
         async for event in generation.astream_answer(question, result.chunks, turns):
             yield _to_wire(event)
 
-    async def title(self, question: str, *, notebook_id: uuid.UUID | None = None) -> str:
+    async def title(
+        self,
+        question: str,
+        *,
+        notebook_id: uuid.UUID | None = None,
+        usage: UsageSink | None = None,
+    ) -> str:
         """A session title from its first question — `SessionTitlerProtocol`.
 
         On the engine because the engine already owns the one chat model and the
         per-call `LLMClient` recipe; a separate titler class would hold the same two
-        things. Its own client rather than the answer's, since it runs concurrently
-        with the answer and a sink shared across two tasks interleaves their rows.
+        things. Its own client, since it runs as its own task beside the answer, but
+        the caller's sink: the title call is part of the same answer's bill.
         """
-        llm = LLMClient(
+        return await LLMSessionTitler(self._client(notebook_id, usage)).atitle(question)
+
+    def _client(self, notebook_id: uuid.UUID | None, usage: UsageSink | None) -> LLMClient:
+        """One wrapper per call site, recording into the caller's sink when it gave one.
+
+        A throwaway sink otherwise (eval and tests call the engine without a run),
+        so the usage is still priced and logged — just not persisted.
+        """
+        return LLMClient(
             model=self._chat_model,
             provider=self._settings.llm.provider,
             model_name=self._settings.llm.model,
-            sink=ListUsageSink(),
+            sink=usage if usage is not None else ListUsageSink(),
             notebook_id=notebook_id,
         )
-        return await LLMSessionTitler(llm).atitle(question)
 
     async def _retrieve(
         self,

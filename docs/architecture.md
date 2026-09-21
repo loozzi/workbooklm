@@ -1,10 +1,12 @@
 # WorkbookLM — Architecture Detail Document
 
-> **Version:** 1.9
+> **Version:** 1.10
 > **Author:** Nguyen Quang Thao
 > **Date:** September 2026
 > **Parent Document:** WorkbookLM Project Proposal v1.1
 > **Status:** Living Document
+
+> **Changelog v1.10** — The `llm_calls` ledger exists (§4.1): model `LlmCall`, migration `add_llm_calls`, and `LlmCallRepository.add_many`. The chat path persists every LLM call of an answer — including the session `title` call — linked to `notebook_id`, `user_id` and `message_id`, in its own transaction after the answer commits; a failed run still writes the calls it made (§8.3). `GET /notebooks/{id}/usage` and the `cost_tracking_enabled` setting remain unimplemented.
 
 > **Changelog v1.9** — `POST /notebooks/{id}/add-url` is implemented as specified (§6.2, D22–D24): `SourceIntakeService.accept_url` validates, normalizes and dedupes the URL and writes a `pending` web row for the worker to fetch. Validation now also refuses credentials in the URL and applies the 500-character cap after normalization; the trailing-slash and query-sort rules are spelled out for a bare `/` and repeated keys. `GET /sources/{id}/download` returns `409 SOURCE_UNAVAILABLE` for a web source not fetched yet.
 
@@ -1989,12 +1991,12 @@ Prices in `.env` would drift silently between environments and could not be unit
 
 | Caller | When it persists | Ledger linkage |
 |---|---|---|
-| `POST /notebooks/{id}/chat` | After the SSE stream closes — usage metadata only arrives on the provider's final chunk | `notebook_id` + `message_id` |
+| `POST /notebooks/{id}/chat` | Once the answer is committed and before `done` is sent, in a transaction of its own — usage metadata only arrives on the provider's final chunk. Every call of the run lands in one `ListUsageSink` on `AnswerRun.usage`: condense, rewrite/HyDE, generate and the session `title` (D37). A run that fails writes the calls it made with no message, since they were billed | `notebook_id` + `user_id` + `message_id` (null when the run failed) |
 | `POST /notebooks/{id}/summary` | On stream close | `notebook_id` |
 | Ingestion / graph worker | On job completion or failure, alongside the job status update | `notebook_id` + `job_id` |
 | `eval/`, `scripts/` | Never — neither may touch the database (§3.1). The eval harness aggregates usage into its run result file instead (`evaluation.md` §8.2) | — |
 
-Rows are batch-inserted once per request or job rather than one at a time, so a five-call query costs one round trip. Streaming is the subtle case: a client that disconnects mid-stream still produced a call the provider will bill, so the wrapper records it with whatever token counts were reported before the disconnect.
+Rows are batch-inserted once per request or job rather than one at a time, so a five-call query costs one round trip (`LlmCallRepository.add_many` in `repo/llm_calls.py`). The write is deliberately *not* in the answer's transaction: a ledger insert that fails is logged as `llm_calls.write_failed` and costs one batch of rows, never an answer the user has already read. Streaming is the subtle case: a client that disconnects mid-stream still produced a call the provider will bill, so the wrapper records it with whatever token counts were reported before the disconnect.
 
 **Deliberately out of scope for now.** Embeddings and reranking are not tracked. Both run locally by default (Ollama, bge) and cost nothing, so a ledger row per embedded chunk would be a large amount of writing to record zeros. When either moves to a hosted provider, each becomes one more `operation` value and a second wrapper of the same shape — the table does not change. Prompt and completion text are never written to the ledger or to the log line.
 

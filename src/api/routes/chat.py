@@ -348,6 +348,7 @@ async def ask(
             notebook_id=notebook.id,
             model_name=settings.llm.model,
             titler=titler if needs_title else None,
+            user_id=current_user.id,
         ),
     )
     return AskResponse(thread_id=thread_id, session_id=chat_session.id)

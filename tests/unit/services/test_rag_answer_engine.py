@@ -269,3 +269,17 @@ def test_retrieved_chunks_are_reported_under_the_openinference_document_conventi
     # The gap between candidates and chunks is what rerank and final_top_k discarded.
     assert attributes["workbooklm.retrieval.candidate_count"] == 7
     assert attributes["workbooklm.retrieval.chunk_count"] == 2
+
+
+async def test_every_model_call_is_recorded_into_the_run_s_usage():
+    """The sink `build_producer` writes to `llm_calls` (§8.3). No history, so no
+    condense call; rewrite is off by default — generation is the one call."""
+    run = AnswerRun()
+    await collect(
+        engine(FakeChatModel("Grounded [1]."), FakeVectorStore([scored(0)])), "why?", run=run
+    )
+
+    recorded = [
+        (u.operation, u.notebook_id, u.input_tokens, u.output_tokens) for u in run.usage.records
+    ]
+    assert recorded == [("generate", NOTEBOOK, 10, 5)]

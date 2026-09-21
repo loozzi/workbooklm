@@ -17,7 +17,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Protocol
 
 import structlog
@@ -29,6 +29,7 @@ from models.source import Source
 from rag.generation.titler import fallback_title
 from rag.schemas import ChatTurn
 from repo.chat import ChatRepository, CitationDraft
+from repo.llm_calls import LlmCallRepository
 from services.chat_runner import AnswerProducer, StopSignal
 from services.chat_stream import (
     EVENT_CITATION,
@@ -37,6 +38,8 @@ from services.chat_stream import (
     EVENT_TITLE,
     EVENT_TOKEN,
 )
+from services.llm.schemas import LLMUsage
+from services.llm.usage import ListUsageSink, UsageSink
 
 log = structlog.get_logger(__name__)
 
@@ -60,9 +63,15 @@ class AnswerRun:
     row, never sent to the client, and inventing a private event name to carry it
     would put it on the wire for every reader to ignore. The engine fills this in;
     `build_producer` reads it once, after the last event.
+
+    `usage` is where every LLM call this answer makes is recorded — the engine hands
+    it to the `LLMClient`s it builds, the titler records into it too — so that
+    `build_producer` can write the whole answer's bill to `llm_calls` in one batch,
+    linked to the message it produced (§8.3).
     """
 
     retrieved_chunks: list[dict] | None = None
+    usage: ListUsageSink = field(default_factory=ListUsageSink)
 
 
 class AnswerEngineProtocol(Protocol):
@@ -86,7 +95,13 @@ class SessionTitlerProtocol(Protocol):
     """Names a session from its first question. Must not raise for a model failure —
     degrade to a worse title instead; `build_producer` still guards against it."""
 
-    async def title(self, question: str, *, notebook_id: uuid.UUID | None = None) -> str: ...
+    async def title(
+        self,
+        question: str,
+        *,
+        notebook_id: uuid.UUID | None = None,
+        usage: UsageSink | None = None,
+    ) -> str: ...
 
 
 class TruncatingTitler:
@@ -125,6 +140,7 @@ def build_producer(
     notebook_id: uuid.UUID | None = None,
     model_name: str | None = None,
     titler: SessionTitlerProtocol | None = None,
+    user_id: uuid.UUID | None = None,
 ) -> AnswerProducer:
     """Wrap an engine so the finished answer is persisted and `done` carries its id.
 
@@ -140,6 +156,10 @@ def build_producer(
     With a `titler` (the route passes one only for a session's first question), the
     title is generated concurrently with the answer, written in the same commit as
     the answer, and sent as a `title` event just before `done` (D37).
+
+    Every LLM call the run makes is written to the `llm_calls` ledger once the
+    answer is committed, linked to its message and to `user_id` (§8.3). A run that
+    fails still writes the calls it made — they were billed — without a message.
     """
 
     async def produce(stop: StopSignal) -> AsyncIterator[tuple[str, dict]]:
@@ -150,7 +170,9 @@ def build_producer(
         # Started now, beside the answer, so it costs the user no waiting: by the
         # time the last token is out, a six-word title has long been written.
         title_task = (
-            asyncio.create_task(titler.title(question, notebook_id=notebook_id))
+            asyncio.create_task(
+                titler.title(question, notebook_id=notebook_id, usage=run.usage)
+            )
             if titler is not None
             else None
         )
@@ -196,10 +218,24 @@ def build_producer(
                     title = None
                 await session.commit()
                 message_id = message.id
+        except Exception:
+            # The title call is part of this answer's bill; let it land in the sink
+            # (a cancelled call is recorded too) before the partial bill is written.
+            if title_task is not None and not title_task.done():
+                title_task.cancel()
+                await asyncio.gather(title_task, return_exceptions=True)
+            await _record_usage(session_factory, run.usage.records, user_id=user_id)
+            raise
         finally:
             # A run cancelled mid-answer must not leave the title call running on.
             if title_task is not None and not title_task.done():
                 title_task.cancel()
+
+        # After the answer's own commit, in a transaction of its own: accounting that
+        # fails must cost one ledger batch, never the answer the user already read.
+        await _record_usage(
+            session_factory, run.usage.records, user_id=user_id, message_id=message_id
+        )
 
         if title is not None:
             yield EVENT_TITLE, {"session_id": str(session_id), "title": title}
@@ -219,6 +255,31 @@ def build_producer(
         }
 
     return produce
+
+
+async def _record_usage(
+    session_factory: SessionFactory,
+    records: list[LLMUsage],
+    *,
+    user_id: uuid.UUID | None,
+    message_id: uuid.UUID | None = None,
+) -> None:
+    """Batch-insert one answer's usage into `llm_calls`. Never raises (§8.3)."""
+    if not records:
+        return
+    try:
+        async with session_factory() as session:
+            await LlmCallRepository(session).add_many(
+                list(records), user_id=user_id, message_id=message_id
+            )
+            await session.commit()
+    except Exception as exc:  # noqa: BLE001 - a lost ledger batch must not fail the run
+        log.warning(
+            "llm_calls.write_failed",
+            error_type=type(exc).__name__,
+            calls=len(records),
+            message_id=str(message_id) if message_id else None,
+        )
 
 
 async def _settle_title(task: "asyncio.Task[str]", question: str) -> str:

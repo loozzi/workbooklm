@@ -16,6 +16,7 @@ from models.chat import (
     ChatSession,
 )
 from models.ingestion_job import IngestionJob
+from models.llm_call import LlmCall, LlmCallStatus
 from models.notebook import Notebook
 from models.source import Source
 from models.user import User, UserRole
@@ -31,6 +32,8 @@ __all__ = [
     "ChatRole",
     "ChatSession",
     "IngestionJob",
+    "LlmCall",
+    "LlmCallStatus",
     "Notebook",
     "TimestampMixin",
     "Source",
