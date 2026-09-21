@@ -9,7 +9,7 @@ price change never rewrites what past rows cost. Bump the version with any edit.
 from dataclasses import dataclass
 from decimal import Decimal
 
-PRICING_VERSION = "2026-08-01"
+PRICING_VERSION = "2026-09-21"
 
 _PER_TOKENS = Decimal(1_000_000)
 # The ledger column is NUMERIC(12,6); rounding here keeps the value in memory, in the
@@ -29,6 +29,15 @@ PRICING: dict[str, ModelPrice] = {
     "gpt-4o": ModelPrice(Decimal("2.50"), Decimal("1.25"), Decimal("10.00")),
     "gpt-4o-mini": ModelPrice(Decimal("0.15"), Decimal("0.075"), Decimal("0.60")),
     "claude-sonnet-4-5": ModelPrice(Decimal("3.00"), Decimal("0.30"), Decimal("15.00")),
+    # Provisional, supplied by the operator rather than read off a price sheet: the
+    # model is reached through an OpenAI-compatible gateway, so the rate here is the
+    # gateway's, not the upstream provider's. Cached input is priced as fresh input
+    # because no cached rate was given — the conservative direction, since a made-up
+    # discount under-reports spend and reads as if it had been verified. Replace both
+    # this rate and the row's provisional status once the gateway publishes its terms.
+    "gemini-3.1-flash-live-preview": ModelPrice(
+        Decimal("2.00"), Decimal("2.00"), Decimal("0.50")
+    ),
     # Local: zero is a fact about the model, and a different fact from "unknown".
     "llama3.1:8b": ModelPrice(Decimal("0"), Decimal("0"), Decimal("0")),
 }

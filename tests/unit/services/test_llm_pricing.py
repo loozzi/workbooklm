@@ -28,3 +28,17 @@ def test_a_local_model_is_priced_at_zero_explicitly() -> None:
     cost = price("llama3.1:8b", 1_000, 1_000, 0)
     assert cost is not None
     assert cost == Decimal("0")
+
+
+def test_the_gateway_model_is_priced_at_its_provisional_rates() -> None:
+    # gemini-3.1-flash-live-preview: 2.00 in, 0.50 out per 1M -> 1M in + 1M out = 2.50
+    assert price("gemini-3.1-flash-live-preview", 1_000_000, 1_000_000, 0) == Decimal("2.50")
+
+
+def test_a_cache_hit_on_the_gateway_model_costs_the_same_as_fresh_input() -> None:
+    """No cached rate was supplied, so none is invented: 1M input costs 2.00 either way.
+
+    A guessed discount would under-report spend while looking as verified as every
+    other row in the table.
+    """
+    assert price("gemini-3.1-flash-live-preview", 1_000_000, 0, 400_000) == Decimal("2.00")
