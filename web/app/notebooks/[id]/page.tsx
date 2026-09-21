@@ -15,7 +15,7 @@ export default function NotebookDetail({ params }: { params: Promise<{ id: strin
   const notebook = useApi<Notebook>(`/notebooks/${id}`);
   const sources = useApi<Page<Source>>(`/notebooks/${id}/sources?page=1&page_size=100`);
   const status = useApi<IngestStatusPayload>(`/notebooks/${id}/sources/status`);
-  // Below lg the two panes share the screen as tabs; at lg both are visible.
+  // Below lg the chat and the sources share the screen as tabs; at lg all three columns show.
   const [pane, setPane] = useState<Pane>("chat");
   const [focus, setFocus] = useState<{ id: string; nonce: number } | null>(null);
 
@@ -72,8 +72,12 @@ export default function NotebookDetail({ params }: { params: Promise<{ id: strin
         </div>
       </div>
 
-      <div className="grid min-h-0 flex-1 lg:grid-cols-[minmax(280px,340px)_minmax(0,1fr)]">
-        <aside className={`${pane === "sources" ? "flex" : "hidden"} min-h-0 flex-col border-line bg-surface lg:flex lg:border-r`}>
+      {/* Chats · conversation · sources from lg up; below that, the chat and the
+          sources are tabs and the chat list is the dropdown in the chat header.
+          ChatPanel renders the first two cells (see there for why). */}
+      <div className="grid min-h-0 flex-1 lg:grid-cols-[220px_minmax(0,1fr)_280px] xl:grid-cols-[260px_minmax(0,1fr)_340px]">
+        <ChatPanel notebookId={id} sources={sources.data?.items} visible={pane === "chat"} onShowSource={showSource} />
+        <aside className={`${pane === "sources" ? "flex" : "hidden"} min-h-0 flex-col border-line bg-surface lg:flex lg:border-l`}>
           <SourcesPanel
             notebookId={id}
             sources={sources.data?.items}
@@ -86,9 +90,6 @@ export default function NotebookDetail({ params }: { params: Promise<{ id: strin
             }}
           />
         </aside>
-        <section className={`${pane === "chat" ? "flex" : "hidden"} min-h-0 flex-col lg:flex`}>
-          <ChatPanel notebookId={id} sources={sources.data?.items} onShowSource={showSource} />
-        </section>
       </div>
     </main>
   );
