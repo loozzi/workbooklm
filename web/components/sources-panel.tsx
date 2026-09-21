@@ -6,6 +6,7 @@ import { useToken } from "@/lib/token-store";
 import { apiFetch, describeError, downloadSource } from "@/lib/api";
 import { displayName, formatBytes } from "@/lib/format";
 import type { Source, SourceStatus } from "@/lib/types";
+import type { SourceSelection } from "@/lib/source-selection";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
@@ -26,6 +27,7 @@ const STATUS: Record<SourceStatus, { tone: Tone; label: string }> = {
 export function SourcesPanel({
   notebookId,
   sources,
+  selection,
   loadError,
   inProgress,
   focus,
@@ -33,6 +35,7 @@ export function SourcesPanel({
 }: {
   notebookId: string;
   sources: Source[] | undefined;
+  selection: SourceSelection;
   loadError: string | undefined;
   inProgress: boolean;
   focus: { id: string; nonce: number } | null;
@@ -163,11 +166,30 @@ export function SourcesPanel({
           </button>
         )}
 
+        {!!sources?.length && (
+          <label className="flex cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-muted hover:bg-surface-2">
+            <span className="flex-1">
+              Use for answers
+              <span className="ml-1.5 tabular-nums">
+                {selection.selectedCount}/{selection.total}
+              </span>
+            </span>
+            <Checkbox
+              checked={selection.selectedCount === selection.total}
+              indeterminate={selection.selectedCount > 0 && selection.selectedCount < selection.total}
+              onChange={(on) => selection.setAll(on)}
+              label="Select all sources"
+            />
+          </label>
+        )}
+
         <ul className="flex flex-col gap-0.5">
           {sources?.map((s) => (
             <SourceItem
               key={s.id}
               source={s}
+              selected={selection.isSelected(s.id)}
+              onToggle={() => selection.toggle(s.id)}
               focusNonce={focus?.id === s.id ? focus.nonce : null}
               onReingest={() => act(() => apiFetch(`/sources/${s.id}/reingest`, { token, method: "POST" }))}
               onDownload={() => downloadSource(s.id, token).catch((e) => setError(describeError(e)))}
@@ -194,12 +216,16 @@ export function SourcesPanel({
 
 function SourceItem({
   source: s,
+  selected,
+  onToggle,
   focusNonce,
   onReingest,
   onDownload,
   onDelete,
 }: {
   source: Source;
+  selected: boolean;
+  onToggle: () => void;
   focusNonce: number | null;
   onReingest: () => void;
   onDownload: () => void;
@@ -226,7 +252,7 @@ function SourceItem({
       <div className="flex items-start gap-2.5">
         <Icon className={`mt-0.5 size-4 shrink-0 ${focused ? "text-accent" : "text-muted"}`} />
         <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-medium" title={s.filename}>
+          <p className={`truncate text-sm font-medium ${selected ? "" : "text-muted"}`} title={s.filename}>
             {displayName(s)}
           </p>
           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted">
@@ -257,6 +283,9 @@ function SourceItem({
             )}
           </ConfirmPopover>
         </div>
+        {/* Always visible, unlike the actions beside it: whether a source is in
+            the answers is state to read at a glance, not an action to find. */}
+        <Checkbox checked={selected} onChange={onToggle} label={`Use "${displayName(s)}" for answers`} className="mt-1" />
       </div>
     </li>
   );
@@ -300,5 +329,38 @@ function AddUrlForm({ notebookId, onAdded }: { notebookId: string; onAdded: () =
       </div>
       {msg && <p className={`text-xs break-words ${msg.ok ? "text-ok" : "text-bad"}`}>{msg.text}</p>}
     </form>
+  );
+}
+
+// A native checkbox, so keyboard and screen-reader behaviour come for free;
+// `accent-accent` tints it with the theme. `indeterminate` has no attribute and
+// can only be set on the element, hence the ref.
+function Checkbox({
+  checked,
+  indeterminate = false,
+  onChange,
+  label,
+  className = "",
+}: {
+  checked: boolean;
+  indeterminate?: boolean;
+  onChange: (checked: boolean) => void;
+  label: string;
+  className?: string;
+}) {
+  const ref = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (ref.current) ref.current.indeterminate = indeterminate;
+  }, [indeterminate]);
+  return (
+    <input
+      ref={ref}
+      type="checkbox"
+      checked={checked}
+      onChange={(e) => onChange(e.target.checked)}
+      aria-label={label}
+      title={label}
+      className={`size-4 shrink-0 cursor-pointer accent-accent ${className}`}
+    />
   );
 }

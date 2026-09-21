@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowUp, ChartColumn, ChevronDown, CircleAlert, LoaderCircle, MessageSquare, Pencil, Plus, RotateCw, Sparkles, Square, Trash } from "lucide-react";
+import { ArrowUp, ChartColumn, ChevronDown, CircleAlert, Library, LoaderCircle, MessageSquare, Pencil, Plus, RotateCw, Sparkles, Square, Trash } from "lucide-react";
 import { useToken } from "@/lib/token-store";
 import { apiFetch, describeError } from "@/lib/api";
 import { useApi } from "@/lib/use-api";
@@ -11,6 +11,7 @@ import { useDismiss } from "@/lib/use-dismiss";
 import { fromHistory, fromWire, type CitationView } from "@/lib/citations";
 import { displayName, timeAgo } from "@/lib/format";
 import type { AskResponse, ChatMessage, ChatSession, Page, Source } from "@/lib/types";
+import type { SourceSelection } from "@/lib/source-selection";
 import { AnswerMarkdown } from "@/components/answer-markdown";
 import { NotebookUsageReportView } from "@/components/usage";
 import { Dialog } from "@/components/ui/dialog";
@@ -49,12 +50,14 @@ const NO_MESSAGES: ChatMessage[] = [];
 export function ChatPanel({
   notebookId,
   sources,
+  selection,
   visible,
   initialSessionId,
   onShowSource,
 }: {
   notebookId: string;
   sources: Source[] | undefined;
+  selection: SourceSelection;
   visible: boolean; // below lg the chat shares the screen with sources as a tab
   initialSessionId?: string; // `?session=` — a link straight to one chat (the usage page)
   onShowSource: (sourceId: string) => void;
@@ -129,6 +132,7 @@ export function ChatPanel({
 
   const sourceMap = useMemo(() => new Map((sources ?? []).map((s) => [s.id, s])), [sources]);
   const readyCount = sources?.filter((s) => s.status === "processed").length ?? 0;
+  const noneSelected = selection.total > 0 && selection.selectedCount === 0;
   // Only while text is still arriving. Once `answered` lands ("finishing") the
   // answer is saved and only citation scores are outstanding, so the composer is
   // free: a follow-up asked now finds this answer in its history.
@@ -159,6 +163,11 @@ export function ChatPanel({
   async function ask(question: string) {
     const q = question.trim();
     if (!q || asking || streaming) return false;
+    // The composer is disabled too; this also covers the empty state's suggestions.
+    if (noneSelected) {
+      setError("Tick at least one source to ask about.");
+      return false;
+    }
     setError(null);
     setAsking(true);
     setPending({ text: q, afterCount: messages?.length ?? 0 });
@@ -167,7 +176,8 @@ export function ChatPanel({
       const res = await apiFetch<AskResponse>(`/notebooks/${notebookId}/chat`, {
         token,
         method: "POST",
-        json: { message: q, session_id: activeId },
+        // Omitted when every source is ticked: the API reads that as "all".
+        json: { message: q, session_id: activeId, ...(selection.sourceIds && { source_ids: selection.sourceIds }) },
       });
       rememberThread(res.session_id, res.thread_id);
       setPicked(res.session_id);
@@ -391,7 +401,20 @@ export function ChatPanel({
                 <Alert onClose={() => setError(null)}>{error}</Alert>
               </div>
             )}
-            <Composer busy={asking} streaming={streaming} onAsk={ask} onStop={stop} readyCount={readyCount} />
+            {selection.sourceIds && (
+              <p className={`mb-2 flex items-center gap-1.5 text-xs ${noneSelected ? "text-bad" : "text-muted"}`}>
+                <Library className="size-3.5" />
+                {noneSelected
+                  ? "No sources ticked — tick at least one in Sources to ask."
+                  : `Answering from ${selection.selectedCount} of ${selection.total} sources`}
+                {!noneSelected && (
+                  <button type="button" onClick={() => selection.setAll(true)} className="font-medium text-accent hover:underline">
+                    Use all
+                  </button>
+                )}
+              </p>
+            )}
+            <Composer busy={asking} streaming={streaming} disabled={noneSelected} onAsk={ask} onStop={stop} readyCount={readyCount} />
           </div>
         </div>
       </section>
@@ -552,12 +575,14 @@ function EmptyState({ readyCount, total, onAsk }: { readyCount: number; total: n
 function Composer({
   busy,
   streaming,
+  disabled,
   readyCount,
   onAsk,
   onStop,
 }: {
   busy: boolean;
   streaming: boolean;
+  disabled: boolean; // no source ticked: the question would have nothing to search
   readyCount: number;
   onAsk: (q: string) => Promise<boolean>;
   onStop: () => void;
@@ -566,6 +591,7 @@ function Composer({
   const rows = Math.min(6, Math.max(1, value.split("\n").length));
 
   async function send() {
+    if (disabled) return; // the hint above the composer already says why
     if (await onAsk(value)) setValue("");
   }
 
@@ -593,7 +619,7 @@ function Composer({
           <Square className="size-3.5 fill-current" />
         </Button>
       ) : (
-        <Button size="icon" onClick={send} disabled={!value.trim() || busy} aria-label="Send" title="Send (Enter)">
+        <Button size="icon" onClick={send} disabled={!value.trim() || busy || disabled} aria-label="Send" title="Send (Enter)">
           {busy ? <LoaderCircle className="size-4 animate-spin" /> : <ArrowUp className="size-4" />}
         </Button>
       )}

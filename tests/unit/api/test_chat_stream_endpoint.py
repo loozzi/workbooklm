@@ -100,8 +100,10 @@ class ScriptedEngine(AnswerEngineProtocol):
         self.finished = asyncio.Event()
         self.at_gate = asyncio.Event()
         self.produced = 0
+        self.options: dict[str, object] = {}
 
-    async def answer(self, question: str, **_: object) -> AsyncIterator[tuple[str, dict]]:
+    async def answer(self, question: str, **options: object) -> AsyncIterator[tuple[str, dict]]:
+        self.options = options
         yield "status", {"stage": "retrieving"}
         for index, token in enumerate(self.tokens):
             if self.gate is not None and index == 1:
@@ -529,6 +531,53 @@ async def test_a_session_from_another_notebook_is_a_404(gateway: AsyncClient) ->
         f"/chat/sessions/{session_b}/messages", headers=auth_header(OWNER)
     )
     assert "Crossing over?" not in [m["content"] for m in history.json()["items"]]
+
+
+@pytest.mark.asyncio
+async def test_asking_without_source_ids_searches_every_source(
+    gateway: AsyncClient, answer_engine: ScriptedEngine
+) -> None:
+    notebook_id = await a_notebook(gateway)
+    await ask(gateway, notebook_id)
+    await answer_engine.finished.wait()
+
+    assert answer_engine.options["source_ids"] is None
+
+
+@pytest.mark.asyncio
+async def test_source_ids_reach_the_engine(
+    gateway: AsyncClient, answer_engine: ScriptedEngine
+) -> None:
+    """The source checkboxes in the UI: retrieval is scoped to the ticked subset."""
+    notebook_id = await a_notebook(gateway)
+    picked = [uuid.uuid4(), uuid.uuid4()]
+
+    response = await gateway.post(
+        f"/notebooks/{notebook_id}/chat",
+        json={"message": "Only these?", "source_ids": [str(s) for s in picked]},
+        headers=auth_header(OWNER),
+    )
+    await answer_engine.finished.wait()
+
+    assert response.status_code == 202
+    assert answer_engine.options["source_ids"] == picked
+
+
+@pytest.mark.asyncio
+async def test_an_empty_source_selection_is_refused(
+    gateway: AsyncClient, answer_engine: ScriptedEngine
+) -> None:
+    """`[]` would retrieve nothing and still pay for an answer that says so."""
+    notebook_id = await a_notebook(gateway)
+
+    response = await gateway.post(
+        f"/notebooks/{notebook_id}/chat",
+        json={"message": "From nothing?", "source_ids": []},
+        headers=auth_header(OWNER),
+    )
+
+    assert response.status_code == 422
+    assert not answer_engine.finished.is_set()
 
 
 # ── session titles (D37) ──────────────────────────────────────────────────────

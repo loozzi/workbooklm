@@ -1,10 +1,12 @@
 # WorkbookLM — Architecture Detail Document
 
-> **Version:** 1.14
+> **Version:** 1.15
 > **Author:** Nguyen Quang Thao
 > **Date:** September 2026
 > **Parent Document:** WorkbookLM Project Proposal v1.1
 > **Status:** Living Document
+
+> **Changelog v1.15** — `POST /notebooks/{id}/chat` accepts an optional `source_ids` subset, passed through `build_producer` to `RetrievalPipeline.aretrieve` (§6.2, D29); an empty list is `422`. The web UI ticks sources in the sources panel and sends the selection with each question.
 
 > **Changelog v1.14** — Usage is readable: `GET /notebooks/{id}/usage` (totals, `by_operation`, `by_session`) and the new `GET /me/usage` (totals, `by_notebook`, `by_operation`), both read by `LlmUsageReader` in `repo/llm_calls.py` (§6.1–6.2). The report nests its totals under `totals` and adds token sums. `llm_calls` gains `session_id` (§4.1), written by the chat path on success and failure alike and backfilled from `message_id`. Spend in a deleted notebook or chat is reported under a `null` key rather than dropped. `/admin/usage` and `cost_tracking_enabled` remain unimplemented.
 
@@ -1367,9 +1369,17 @@ that asked for it (D35), so this returns the thread to read and nothing else.
 ```json
 {
   "message": "What are the key architectural decisions?",
-  "session_id": "uuid | null"
+  "session_id": "uuid | null",
+  "source_ids": ["uuid", "..."]
 }
 ```
+
+`source_ids` is optional: omitted or `null` answers from every source of the notebook;
+a list scopes retrieval to those sources, applied inside Qdrant on every leg (D29). An
+empty list is `422` — it would retrieve nothing. Ids are not checked against the
+notebook: the Qdrant filter carries `notebook_id` too, so a foreign id matches nothing.
+The selection is per question, not stored on the session; the web UI keeps it per
+notebook in the browser and sends it with each question.
 
 **Response (202):**
 

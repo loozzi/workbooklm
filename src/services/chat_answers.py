@@ -15,7 +15,7 @@ route, which is finished long before the run is.
 import asyncio
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field, replace
 from typing import Protocol
@@ -140,6 +140,7 @@ def build_producer(
     session_id: uuid.UUID,
     question: str,
     notebook_id: uuid.UUID | None = None,
+    source_ids: Sequence[uuid.UUID] | None = None,
     model_name: str | None = None,
     titler: SessionTitlerProtocol | None = None,
     user_id: uuid.UUID | None = None,
@@ -235,7 +236,11 @@ def build_producer(
                 history = await _history(session, session_id)
 
             async for event, data in engine.answer(
-                question, notebook_id=notebook_id, history=history, run=run
+                question,
+                notebook_id=notebook_id,
+                history=history,
+                source_ids=source_ids,
+                run=run,
             ):
                 if event == EVENT_TOKEN:
                     text_parts.append(str(data.get("text", "")))

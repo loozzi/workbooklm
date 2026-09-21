@@ -4,6 +4,7 @@ import Link from "next/link";
 import { use, useEffect, useState, type ReactNode } from "react";
 import { ArrowLeft, Library, MessageSquare, Pencil } from "lucide-react";
 import { useApi } from "@/lib/use-api";
+import { useSourceSelection } from "@/lib/source-selection";
 import type { IngestStatusPayload, Notebook, Page, Source } from "@/lib/types";
 import { SourcesPanel } from "@/components/sources-panel";
 import { ChatPanel } from "@/components/chat-panel";
@@ -23,6 +24,8 @@ export default function NotebookDetail({
   const notebook = useApi<Notebook>(`/notebooks/${id}`);
   const sources = useApi<Page<Source>>(`/notebooks/${id}/sources?page=1&page_size=100`);
   const status = useApi<IngestStatusPayload>(`/notebooks/${id}/sources/status`);
+  // Ticked in the sources panel, sent with each question from the chat.
+  const selection = useSourceSelection(id, sources.data?.items);
   // Below lg the chat and the sources share the screen as tabs; at lg all three columns show.
   const [pane, setPane] = useState<Pane>("chat");
   const [focus, setFocus] = useState<{ id: string; nonce: number } | null>(null);
@@ -103,6 +106,7 @@ export default function NotebookDetail({
         <ChatPanel
           notebookId={id}
           sources={sources.data?.items}
+          selection={selection}
           visible={pane === "chat"}
           initialSessionId={typeof session === "string" ? session : undefined}
           onShowSource={showSource}
@@ -111,6 +115,7 @@ export default function NotebookDetail({
           <SourcesPanel
             notebookId={id}
             sources={sources.data?.items}
+            selection={selection}
             loadError={sources.error}
             inProgress={inProgress}
             focus={focus}

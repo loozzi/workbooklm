@@ -108,6 +108,15 @@ class AskRequest(BaseModel):
 
     message: str = Field(..., min_length=1, description="The question to answer.")
     session_id: uuid.UUID | None = None
+    # Not checked against the notebook's sources here: retrieval filters on
+    # `notebook_id` inside Qdrant as well (D29), so another notebook's id matches
+    # nothing rather than leaking. `[]` is refused rather than answered — it would
+    # retrieve nothing and still pay for an answer saying so.
+    source_ids: list[uuid.UUID] | None = Field(
+        default=None,
+        min_length=1,
+        description="Answer from these sources only. Omitted or null searches all of them.",
+    )
 
 
 class AskResponse(BaseModel):
@@ -354,6 +363,7 @@ async def ask(
             session_id=chat_session.id,
             question=body.message,
             notebook_id=notebook.id,
+            source_ids=body.source_ids,
             model_name=settings.llm.model,
             titler=titler if needs_title else None,
             user_id=current_user.id,
