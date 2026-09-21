@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowUp, ChevronDown, LoaderCircle, MessageSquare, Plus, RotateCw, Sparkles, Square, Trash } from "lucide-react";
+import { ArrowUp, ChevronDown, LoaderCircle, MessageSquare, Pencil, Plus, RotateCw, Sparkles, Square, Trash } from "lucide-react";
 import { useToken } from "@/lib/token-store";
 import { apiFetch, describeError } from "@/lib/api";
 import { useApi } from "@/lib/use-api";
@@ -129,6 +129,23 @@ export function ChatPanel({
     }
   }
 
+  // Optimistic: the new name shows at once and is rolled back if the PATCH fails.
+  // An empty name clears the title (PATCH null), which the list shows as
+  // "Untitled chat" — and which a later question will not overwrite (D37).
+  async function renameSession(s: ChatSession, next: string) {
+    const title = next.trim() || null;
+    if (title === s.title) return;
+    const setTitle = (value: string | null) =>
+      sessions.mutate((d) => ({ ...d, items: d.items.map((x) => (x.id === s.id ? { ...x, title: value } : x)) }));
+    setTitle(title);
+    try {
+      await apiFetch<ChatSession>(`/chat/sessions/${s.id}`, { token, method: "PATCH", json: { title } });
+    } catch (e) {
+      setTitle(s.title);
+      setError(describeError(e));
+    }
+  }
+
   async function deleteSession(s: ChatSession) {
     if (!confirm(`Delete the chat “${s.title ?? "Untitled"}”?`)) return;
     try {
@@ -161,6 +178,7 @@ export function ChatPanel({
           activeId={activeId}
           label={resolving ? "Loading chats…" : activeId ? (activeSession?.title ?? "Untitled chat") : "New chat"}
           onSelect={selectSession}
+          onRename={renameSession}
           onDelete={deleteSession}
         />
         <Button variant="ghost" size="sm" className="ml-auto" onClick={() => selectSession(null)} disabled={resolving || activeId === null}>
@@ -443,63 +461,170 @@ function Composer({
   );
 }
 
+// Replaces the text it edits in place. Enter or blur saves, Escape cancels;
+// the parent decides what an empty value means.
+function TitleEditor({
+  initial,
+  onSave,
+  onCancel,
+  className = "",
+}: {
+  initial: string;
+  onSave: (value: string) => void;
+  onCancel: () => void;
+  className?: string;
+}) {
+  const [value, setValue] = useState(initial);
+  // Escape both cancels and blurs; without this flag the blur would then save.
+  const done = useRef(false);
+  const finish = (save: boolean) => {
+    if (done.current) return;
+    done.current = true;
+    if (save) onSave(value);
+    else onCancel();
+  };
+  return (
+    <input
+      autoFocus
+      value={value}
+      maxLength={255}
+      placeholder="Untitled chat"
+      aria-label="Chat name"
+      onChange={(e) => setValue(e.target.value)}
+      onFocus={(e) => e.currentTarget.select()}
+      onBlur={() => finish(true)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+          e.preventDefault();
+          finish(true);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation(); // keep the menu open: Escape here means "stop editing"
+          finish(false);
+        }
+      }}
+      onClick={(e) => e.stopPropagation()}
+      className={`h-8 min-w-0 rounded-md border border-accent bg-surface px-2 text-sm text-text outline-none ring-2 ring-accent/20 ${className}`}
+    />
+  );
+}
+
 function SessionMenu({
   sessions,
   activeId,
   label,
   onSelect,
+  onRename,
   onDelete,
 }: {
   sessions: ChatSession[] | undefined;
   activeId: string | null;
   label: string;
   onSelect: (id: string) => void;
+  onRename: (s: ChatSession, title: string) => void;
   onDelete: (s: ChatSession) => void;
 }) {
   const [open, setOpen] = useState(false);
+  // Which session is being renamed, and where: the header (the open chat) or a
+  // row of the menu. One at a time.
+  const [editing, setEditing] = useState<{ id: string; where: "header" | "menu" } | null>(null);
   const ref = useRef<HTMLDivElement>(null);
-  useDismiss(open, [ref], () => setOpen(false));
+  // Not while a row is being renamed: the outside click would unmount the menu —
+  // and the input with it — before the input's blur could save what was typed.
+  // That click blurs the input instead, which saves; the next one closes the menu.
+  useDismiss(open && editing?.where !== "menu", [ref], () => setOpen(false));
+  const active = sessions?.find((s) => s.id === activeId);
 
   return (
-    <div ref={ref} className="relative min-w-0">
-      <button
-        type="button"
-        onClick={() => setOpen((o) => !o)}
-        aria-expanded={open}
-        className="flex max-w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-sm font-medium hover:bg-surface-2"
-      >
-        <MessageSquare className="size-4 shrink-0 text-muted" />
-        <span className="truncate">{label}</span>
-        <ChevronDown className="size-3.5 shrink-0 text-muted" />
-      </button>
+    <div ref={ref} className="relative flex min-w-0 items-center gap-0.5">
+      {editing?.where === "header" && active ? (
+        <TitleEditor
+          initial={active.title ?? ""}
+          className="w-[min(22rem,60vw)]"
+          onSave={(value) => {
+            setEditing(null);
+            onRename(active, value);
+          }}
+          onCancel={() => setEditing(null)}
+        />
+      ) : (
+        <>
+          <button
+            type="button"
+            onClick={() => setOpen((o) => !o)}
+            aria-expanded={open}
+            className="flex min-w-0 max-w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-sm font-medium hover:bg-surface-2"
+          >
+            <MessageSquare className="size-4 shrink-0 text-muted" />
+            <span className="truncate">{label}</span>
+            <ChevronDown className="size-3.5 shrink-0 text-muted" />
+          </button>
+          {active && (
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                setEditing({ id: active.id, where: "header" });
+              }}
+              className="shrink-0 rounded-md p-1.5 text-muted hover:bg-surface-2 hover:text-text"
+              aria-label="Rename this chat"
+              title="Rename"
+            >
+              <Pencil className="size-3.5" />
+            </button>
+          )}
+        </>
+      )}
       {open && (
-        <div className="absolute left-0 z-20 mt-1 w-[min(20rem,calc(100vw-2rem))] rounded-xl border border-line bg-surface p-1 shadow-xl">
+        <div className="absolute top-full left-0 z-20 mt-1 w-[min(20rem,calc(100vw-2rem))] rounded-xl border border-line bg-surface p-1 shadow-xl">
           <p className="px-2.5 pt-1.5 pb-1 text-xs font-medium text-muted">Chats</p>
           {!sessions?.length && <p className="px-2.5 py-2 text-sm text-muted">No chats yet.</p>}
           <ul className="max-h-80 overflow-y-auto">
-            {sessions?.map((s) => (
-              <li key={s.id} className={`group flex items-center rounded-lg ${s.id === activeId ? "bg-accent-soft" : "hover:bg-surface-2"}`}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSelect(s.id);
-                    setOpen(false);
-                  }}
-                  className="min-w-0 flex-1 px-2.5 py-2 text-left"
-                >
-                  <span className={`block truncate text-sm ${s.id === activeId ? "font-medium text-accent" : ""}`}>{s.title ?? "Untitled chat"}</span>
-                  <span className="block text-xs text-muted">{timeAgo(s.updated_at)}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onDelete(s)}
-                  className="mr-1 rounded-md p-1.5 text-muted opacity-0 group-hover:opacity-100 hover:bg-bad-soft hover:text-bad focus-visible:opacity-100"
-                  aria-label={`Delete ${s.title ?? "chat"}`}
-                >
-                  <Trash className="size-3.5" />
-                </button>
-              </li>
-            ))}
+            {sessions?.map((s) =>
+              editing?.where === "menu" && editing.id === s.id ? (
+                <li key={s.id} className="flex items-center rounded-lg bg-surface-2 px-1.5 py-1.5">
+                  <TitleEditor
+                    initial={s.title ?? ""}
+                    className="flex-1"
+                    onSave={(value) => {
+                      setEditing(null);
+                      onRename(s, value);
+                    }}
+                    onCancel={() => setEditing(null)}
+                  />
+                </li>
+              ) : (
+                <li key={s.id} className={`group flex items-center rounded-lg ${s.id === activeId ? "bg-accent-soft" : "hover:bg-surface-2"}`}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelect(s.id);
+                      setOpen(false);
+                    }}
+                    className="min-w-0 flex-1 px-2.5 py-2 text-left"
+                  >
+                    <span className={`block truncate text-sm ${s.id === activeId ? "font-medium text-accent" : ""}`}>{s.title ?? "Untitled chat"}</span>
+                    <span className="block text-xs text-muted">{timeAgo(s.updated_at)}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditing({ id: s.id, where: "menu" })}
+                    className="rounded-md p-1.5 text-muted opacity-0 group-hover:opacity-100 hover:bg-surface hover:text-text focus-visible:opacity-100"
+                    aria-label={`Rename ${s.title ?? "chat"}`}
+                  >
+                    <Pencil className="size-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDelete(s)}
+                    className="mr-1 rounded-md p-1.5 text-muted opacity-0 group-hover:opacity-100 hover:bg-bad-soft hover:text-bad focus-visible:opacity-100"
+                    aria-label={`Delete ${s.title ?? "chat"}`}
+                  >
+                    <Trash className="size-3.5" />
+                  </button>
+                </li>
+              ),
+            )}
           </ul>
         </div>
       )}
