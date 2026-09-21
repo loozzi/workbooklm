@@ -373,6 +373,7 @@ async def test_every_call_of_an_answer_is_written_to_the_ledger_with_its_message
 ):
     owner, notebook_id = notebook.user_id, notebook.id  # read before any expire_all()
     chat_session = await a_conversation(session, notebook, "and the second one?")
+    chat_session_id = chat_session.id
 
     events = await run(
         build_producer(
@@ -390,6 +391,7 @@ async def test_every_call_of_an_answer_is_written_to_the_ledger_with_its_message
     rows = await ledger(session)
     assert [row.operation for row in rows] == ["condense_query", "generate", "title"]
     assert {row.message_id for row in rows} == {message_id}
+    assert {row.session_id for row in rows} == {chat_session_id}
     assert {row.user_id for row in rows} == {owner}
     assert {row.notebook_id for row in rows} == {notebook_id}
     assert rows[0].cost_usd == Decimal("0.000027")
@@ -399,9 +401,11 @@ async def test_every_call_of_an_answer_is_written_to_the_ledger_with_its_message
 async def test_a_failed_run_still_writes_the_calls_it_made(
     session: AsyncSession, notebook: Notebook, session_factory
 ):
-    """They were billed. No message exists to link them to, so message_id is null."""
+    """They were billed. No message exists to link them to, so message_id is null —
+    but they were spent in this chat, and per-chat usage must count them."""
     owner = notebook.user_id  # read before any expire_all()
     chat_session = await a_conversation(session, notebook, "and the second one?")
+    chat_session_id = chat_session.id
     producer = build_producer(
         engine=BillingEngine(notebook.id, fail=True),
         session_factory=session_factory,
@@ -420,6 +424,7 @@ async def test_a_failed_run_still_writes_the_calls_it_made(
         ("generate", LlmCallStatus.ERROR),
     ]
     assert {row.message_id for row in rows} == {None}
+    assert {row.session_id for row in rows} == {chat_session_id}
     assert rows[1].error_type == "RateLimitError"
 
 

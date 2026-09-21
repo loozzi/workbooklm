@@ -40,6 +40,7 @@ SOURCE_INVALID_URL = "SOURCE_INVALID_URL"
 # in flight rather than about the source "not being failed" — a client branches on
 # this code to disable its button, and the old name described the wrong rule.
 SOURCE_IN_PROGRESS = "SOURCE_IN_PROGRESS"
+USAGE_INVALID_WINDOW = "USAGE_INVALID_WINDOW"
 
 
 class ErrorDetail(BaseModel):

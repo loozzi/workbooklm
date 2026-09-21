@@ -23,6 +23,7 @@ from api.errors import (
 from config import Settings
 from models.admin_action import AdminAction, AdminActionTarget, AdminActionType
 from models.chat import ChatSession
+from models.llm_call import LlmCall
 from models.notebook import Notebook
 from models.source import Source
 from models.user import User, UserRole
@@ -230,6 +231,16 @@ def visible_chat_sessions(user: User) -> Select[tuple[ChatSession]]:
     return select(ChatSession).join(Notebook, Notebook.id == ChatSession.notebook_id).where(
         Notebook.user_id == user.id
     )
+
+
+def visible_llm_calls(user: User) -> Select[tuple[LlmCall]]:
+    """The ledger rows `user` may read as their own spend: the calls they made.
+
+    By the row's `user_id`, not through its notebook: spend outlives the notebook
+    (every ledger key is ON DELETE SET NULL), and an account's bill must still
+    count what was spent in a notebook it has since deleted.
+    """
+    return select(LlmCall).where(LlmCall.user_id == user.id)
 
 
 # ── internals ─────────────────────────────────────────────────────────────────

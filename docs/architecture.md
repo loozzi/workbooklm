@@ -1,10 +1,12 @@
 # WorkbookLM — Architecture Detail Document
 
-> **Version:** 1.13
+> **Version:** 1.14
 > **Author:** Nguyen Quang Thao
 > **Date:** September 2026
 > **Parent Document:** WorkbookLM Project Proposal v1.1
 > **Status:** Living Document
+
+> **Changelog v1.14** — Usage is readable: `GET /notebooks/{id}/usage` (totals, `by_operation`, `by_session`) and the new `GET /me/usage` (totals, `by_notebook`, `by_operation`), both read by `LlmUsageReader` in `repo/llm_calls.py` (§6.1–6.2). The report nests its totals under `totals` and adds token sums. `llm_calls` gains `session_id` (§4.1), written by the chat path on success and failure alike and backfilled from `message_id`. Spend in a deleted notebook or chat is reported under a `null` key rather than dropped. `/admin/usage` and `cost_tracking_enabled` remain unimplemented.
 
 > **Changelog v1.13** — `chat_sessions.updated_at` is documented (§4.1) and now means "last active": appending a message bumps it, so the session list, ordered by it, puts the chat just used on top. Migration `85a525fc86dd` backfills existing sessions from their newest message.
 
@@ -416,6 +418,7 @@ The cost ledger. One row per attempted call to a text-generating model, written 
 | user_id | UUID | FK → users.id, NULLABLE, ON DELETE SET NULL | Who the spend is attributable to. Null for CLI and eval calls. SET NULL for the same reason as `notebook_id` — spend history outlives the account |
 | notebook_id | UUID | FK → notebooks.id, NULLABLE, ON DELETE SET NULL | Null for calls made outside a notebook (CLI, eval). Set null rather than cascade — spend history outlives the notebook it was spent on |
 | message_id | UUID | FK → chat_messages.id, NULLABLE, ON DELETE SET NULL | Set on the Q&A read path |
+| session_id | UUID | FK → chat_sessions.id, NULLABLE, ON DELETE SET NULL, indexed | The chat the call was spent in. Its own column rather than reached through `message_id`: a failed run has no message, yet its calls belong to the chat, and per-chat usage (`GET /notebooks/{id}/usage`) counts them |
 | job_id | UUID | FK → ingestion_jobs.id, NULLABLE, ON DELETE SET NULL | Set for calls made inside a worker job |
 | operation | VARCHAR(32) | NOT NULL | `condense_query` \| `query_rewrite` \| `hyde` \| `generate` \| `summarize` \| `title` \| `deep_search` \| `graph_extract` *(P8)* \| `judge` *(eval)* |
 | provider | VARCHAR(32) | NOT NULL | `openai` \| `anthropic` \| `ollama` |
@@ -1283,7 +1286,8 @@ All routes are prefixed with `/api/v1`. Every route requires `Authorization: Bea
 | POST | `/notebooks/{id}/summary` | owner | Generate notebook summary (SSE stream) | 200 + SSE stream |
 | POST | `/notebooks/{id}/deep-search` | owner | Search the web for sources | 200 + SearchResult[] |
 | POST | `/notebooks/{id}/deep-search/ingest` | owner | Ingest selected search results | 202 + Source[] |
-| GET | `/notebooks/{id}/usage` | owner | LLM token and cost totals for the notebook | 200 + UsageReport |
+| GET | `/notebooks/{id}/usage` | owner | LLM token and cost totals for the notebook, by operation and by chat | 200 + NotebookUsageReport |
+| GET | `/me/usage` | user | The caller's LLM spend, by notebook (deleted notebooks in one `null` bucket) and by operation | 200 + AccountUsageReport |
 | GET | `/admin/users` | admin | List users with notebook and spend totals | 200 + AdminUser[] |
 | PATCH | `/admin/users/{id}` | admin | Set `role` and/or `is_active` | 200 + AdminUser |
 | GET | `/admin/notebooks` | admin | All notebooks, with owner | 200 + AdminNotebook[] |
@@ -1553,7 +1557,10 @@ serve retrieval and evaluation, not a reader.
 
 #### GET /notebooks/{id}/usage
 
-Aggregates the `llm_calls` ledger (§4.1) for one notebook. Query params: `since` and `until` (ISO 8601; default is notebook creation → now).
+Aggregates the `llm_calls` ledger (§4.1) for one notebook. Query params: `since`
+(inclusive) and `until` (exclusive), ISO 8601; a timestamp without an offset is read as
+UTC. Only a bound the caller sends filters rows; an omitted one is echoed in `window`
+as the notebook's creation or now. `since >= until` is `422 USAGE_INVALID_WINDOW`.
 
 **Response (200):**
 
@@ -1561,18 +1568,45 @@ Aggregates the `llm_calls` ledger (§4.1) for one notebook. Query params: `since
 {
   "notebook_id": "uuid",
   "window": {"since": "2026-08-01T00:00:00Z", "until": "2026-08-17T00:00:00Z"},
-  "total_calls": 128,
-  "total_cost_usd": "0.412300",
-  "unpriced_calls": 0,
+  "totals": {"calls": 128, "input_tokens": 491800, "output_tokens": 50500, "cost_usd": "0.412300", "unpriced_calls": 0},
   "by_operation": [
-    {"operation": "generate",      "calls": 62, "input_tokens": 388400, "output_tokens": 41200, "cost_usd": "0.331900"},
-    {"operation": "query_rewrite", "calls": 62, "input_tokens":  12400, "output_tokens":  3100, "cost_usd": "0.004700"},
-    {"operation": "summarize",     "calls":  4, "input_tokens":  91000, "output_tokens":  6200, "cost_usd": "0.075700"}
+    {"operation": "generate",       "calls": 62, "input_tokens": 388400, "output_tokens": 41200, "cost_usd": "0.331900", "unpriced_calls": 0},
+    {"operation": "condense_query", "calls": 62, "input_tokens":  12400, "output_tokens":  3100, "cost_usd": "0.004700", "unpriced_calls": 0}
+  ],
+  "by_session": [
+    {"session_id": "uuid", "title": "Benchmarks", "calls": 40, "input_tokens": 150000, "output_tokens": 16000, "cost_usd": "0.130000", "unpriced_calls": 0},
+    {"session_id": null,   "title": null,         "calls":  6, "input_tokens":  20000, "output_tokens":  2000, "cost_usd": "0.017000", "unpriced_calls": 0}
   ]
 }
 ```
 
-`cost_usd` is serialized as a string, not a number — JSON floats cannot represent decimal currency exactly, and the column is `NUMERIC` for the same reason. `unpriced_calls` counts rows whose model was missing from the price table; when it is non-zero, `total_cost_usd` is a lower bound and the response is honest about that rather than quietly under-reporting.
+Every list is sorted most expensive first. `by_session` groups on `llm_calls.session_id`;
+the `null` entry gathers chats since deleted (the key is ON DELETE SET NULL) and calls
+made outside a chat.
+
+`cost_usd` is serialized as a string, not a number — JSON floats cannot represent decimal currency exactly, and the column is `NUMERIC` for the same reason. `unpriced_calls` counts rows whose model was missing from the price table; when it is non-zero, `cost_usd` is a lower bound and the response is honest about that rather than quietly under-reporting.
+
+#### GET /me/usage
+
+The caller's own spend: every ledger row whose `user_id` is theirs, scoped by
+`api.auth.visible_llm_calls` — by the row's owner, not through its notebook, because
+spend outlives the notebook. Same query params, `window` (the default `since` is the
+account's creation) and serialization as above.
+
+```json
+{
+  "window": {"since": "...", "until": "..."},
+  "totals": {"calls": 300, "input_tokens": 1200000, "output_tokens": 110000, "cost_usd": "1.020000", "unpriced_calls": 0},
+  "by_notebook": [
+    {"notebook_id": "uuid", "name": "Vector databases", "calls": 128, "cost_usd": "0.412300", "input_tokens": 491800, "output_tokens": 50500, "unpriced_calls": 0},
+    {"notebook_id": null,   "name": null,               "calls":  20, "cost_usd": "0.050000", "input_tokens":  60000, "output_tokens":  5000, "unpriced_calls": 0}
+  ],
+  "by_operation": [{"operation": "generate", "calls": 150, "input_tokens": 900000, "output_tokens": 90000, "cost_usd": "0.800000", "unpriced_calls": 0}]
+}
+```
+
+The `null` notebook gathers every notebook since deleted, in one bucket: once the key
+is nulled there is nothing left to tell them apart.
 
 #### GET /me
 

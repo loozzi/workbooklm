@@ -224,7 +224,9 @@ def build_producer(
             if title_task is not None and not title_task.done():
                 title_task.cancel()
                 await asyncio.gather(title_task, return_exceptions=True)
-            await _record_usage(session_factory, run.usage.records, user_id=user_id)
+            await _record_usage(
+                session_factory, run.usage.records, user_id=user_id, session_id=session_id
+            )
             raise
         finally:
             # A run cancelled mid-answer must not leave the title call running on.
@@ -234,7 +236,11 @@ def build_producer(
         # After the answer's own commit, in a transaction of its own: accounting that
         # fails must cost one ledger batch, never the answer the user already read.
         await _record_usage(
-            session_factory, run.usage.records, user_id=user_id, message_id=message_id
+            session_factory,
+            run.usage.records,
+            user_id=user_id,
+            session_id=session_id,
+            message_id=message_id,
         )
 
         if title is not None:
@@ -262,15 +268,20 @@ async def _record_usage(
     records: list[LLMUsage],
     *,
     user_id: uuid.UUID | None,
+    session_id: uuid.UUID,
     message_id: uuid.UUID | None = None,
 ) -> None:
-    """Batch-insert one answer's usage into `llm_calls`. Never raises (§8.3)."""
+    """Batch-insert one answer's usage into `llm_calls`. Never raises (§8.3).
+
+    `session_id` is always known, even when `message_id` is not (a failed run), so
+    per-chat usage covers every call the chat made.
+    """
     if not records:
         return
     try:
         async with session_factory() as session:
             await LlmCallRepository(session).add_many(
-                list(records), user_id=user_id, message_id=message_id
+                list(records), user_id=user_id, session_id=session_id, message_id=message_id
             )
             await session.commit()
     except Exception as exc:  # noqa: BLE001 - a lost ledger batch must not fail the run

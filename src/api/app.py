@@ -12,7 +12,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from api.dependencies import managed_clients
 from api.errors import register_error_handlers
-from api.routes import chat, chunks, health, me, notebooks, sources
+from api.routes import chat, chunks, health, me, notebooks, sources, usage
 from common.logging import configure_logging
 from common.tracing import configure_tracing
 from config import Settings, get_settings
@@ -261,4 +261,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(me.router)
     app.include_router(notebooks.router)
     app.include_router(sources.router)
+    app.include_router(usage.router)
     return app

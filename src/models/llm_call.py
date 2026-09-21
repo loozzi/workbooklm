@@ -51,6 +51,12 @@ class LlmCall(Base):
     message_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("chat_messages.id", ondelete="SET NULL"), nullable=True
     )
+    # Its own column rather than reached through `message_id`: a run that fails has
+    # no message, yet its calls were spent in that chat, and per-chat usage is asked
+    # of the ledger directly.
+    session_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("chat_sessions.id", ondelete="SET NULL"), nullable=True
+    )
     job_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("ingestion_jobs.id", ondelete="SET NULL"), nullable=True
     )
@@ -89,6 +95,7 @@ class LlmCall(Base):
         Index("ix_llm_calls_operation_created_at", operation, desc("created_at")),
         Index("ix_llm_calls_model_created_at", model, desc("created_at")),
         Index("ix_llm_calls_user_id_created_at", user_id, desc("created_at")),
+        Index("ix_llm_calls_session_id", session_id),
         CheckConstraint(enum_check_clause("status", LlmCallStatus), name="llm_call_status"),
         CheckConstraint(
             "input_tokens >= 0 AND output_tokens >= 0 AND cached_input_tokens >= 0",
