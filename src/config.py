@@ -283,6 +283,35 @@ class InferenceSettings(BaseModel):
     tokenizer: str = "cl100k_base"
 
 
+class TracingSettings(BaseModel):
+    """Arize Phoenix: what each LLM call actually sent, and how long each step took.
+
+    Complements the two things already recorded rather than replacing either. The
+    `llm_calls` ledger (§8.3) answers "what did this cost?" and deliberately holds no
+    prompt or completion text; structlog answers "what happened?". Neither can show
+    the prompt a bad answer was generated from, or where the 9 seconds went across
+    condense → rewrite → search → generate. That is what a trace is for.
+
+    Off by default, and that is the honest default: the exporter would otherwise
+    retry against a collector that is not running on every machine that has never
+    heard of Phoenix. `make up` starts one, so turning it on locally is one flag.
+
+    `endpoint` is the Phoenix collector, not the UI — they happen to share a port in
+    the self-hosted image (6006), which is why the two are easy to confuse. Leave
+    `api_key` blank for a local instance; it is for a hosted Phoenix.
+    """
+
+    enabled: bool = False
+    endpoint: str = "http://localhost:6006"
+    # The Phoenix project. The process's role is appended by `configure_tracing`
+    # ("-api", "-worker", "-eval"), so two processes tracing the same notebook do not
+    # interleave into one unreadable stream.
+    project_name: str = "workbooklm"
+    api_key: str | None = None
+
+    _api_key_blank = field_validator("api_key", mode="before")(_blank_to_none)
+
+
 class LoggingSettings(BaseModel):
     """How every process in the system writes its logs.
 
@@ -358,6 +387,7 @@ class Settings(BaseSettings):
     auth: AuthSettings = Field(default_factory=AuthSettings)
     ingestion: IngestionSettings = Field(default_factory=IngestionSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
+    tracing: TracingSettings = Field(default_factory=TracingSettings)
 
     @model_validator(mode="after")
     def _reject_dev_auth_in_production(self) -> "Settings":

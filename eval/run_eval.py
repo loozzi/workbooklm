@@ -48,6 +48,7 @@ if str(SRC) not in sys.path:
 from pydantic import BaseModel, ConfigDict, Field, model_validator  # noqa: E402
 from qdrant_client import models  # noqa: E402
 
+from common.tracing import configure_tracing  # noqa: E402
 from config import Settings  # noqa: E402
 from eval.compare import percentile  # noqa: E402
 from eval.corpus import CORPUS_DIR, Manifest, load_manifest, verify  # noqa: E402
@@ -513,6 +514,11 @@ async def run(args: argparse.Namespace) -> int:
     settings = settings.model_copy(
         update={"llm": settings.llm.model_copy(update={"temperature": 0.0})}
     )
+    # Its own Phoenix project: a run here is dozens of questions against one config,
+    # and the reason to look at its traces is to compare two configs — which is a
+    # different question from "why was this one answer slow?" and deserves not to be
+    # mixed into the API's stream. Off unless tracing.enabled, like everywhere else.
+    configure_tracing(settings, service="eval")
 
     embedding_service = EmbeddingService(
         provider=settings.embedding.provider,

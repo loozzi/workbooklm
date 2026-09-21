@@ -77,6 +77,39 @@ services:
       retries: 10
       start_period: 10s
 
+  phoenix:
+    # Traces of every LLM call: the prompt that produced an answer and where the
+    # seconds went across condense -> rewrite -> search -> generate. The app exports
+    # nothing until WORKBOOKLM_TRACING__ENABLED=true, so this container is idle —
+    # and cheap — on a stack that has not turned it on.
+    image: arizephoenix/phoenix:version-12.6.0
+    container_name: workbooklm-phoenix
+    restart: unless-stopped
+    environment:
+      # SQLite under a named volume. A Phoenix pointed at the app's own Postgres
+      # would put observability data in the database whose outages it exists to
+      # explain, and would make `make nuke` a decision about two things at once.
+      PHOENIX_WORKING_DIR: /mnt/data
+    ports:
+      # The UI and the OTLP/HTTP collector share this port — the endpoint in
+      # WORKBOOKLM_TRACING__ENDPOINT is the same URL you open in a browser.
+      - "${WORKBOOKLM_TRACING__PORT:-6006}:6006"
+      # OTLP/gRPC. Unused by default: `phoenix.otel.register` infers http/protobuf
+      # from the 6006 endpoint above. Published so a gRPC exporter can be pointed
+      # here without editing this file.
+      - "${WORKBOOKLM_TRACING__GRPC_PORT:-4317}:4317"
+    volumes:
+      - phoenixdata:/mnt/data
+    healthcheck:
+      # Exec form, not CMD-SHELL: the phoenix image is distroless and has no
+      # /bin/sh, so a shell-form probe fails to start and the container is reported
+      # unhealthy forever. Its own python is the only interpreter in there.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:6006/healthz')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
   worker:
     build:
       context: ../src
@@ -92,6 +125,7 @@ services:
       WORKBOOKLM_QUEUE__HOST: redis
       WORKBOOKLM_QDRANT__HOST: qdrant
       WORKBOOKLM_STORAGE__ENDPOINT: http://minio:9000
+      WORKBOOKLM_TRACING__ENDPOINT: http://phoenix:6006
     depends_on:
       postgres:
         condition: service_healthy
@@ -107,3 +141,4 @@ volumes:
   redisdata:
   qdrantdata:
   miniodata:
+  phoenixdata:

@@ -25,7 +25,7 @@ Everything Python lives in `src/` (that is where `pyproject.toml` and the uv ven
 `eval/`, `scripts/` and `ruff.toml` sit at the repo root. `make help` lists all targets.
 
 ```bash
-make up            # create src/.env, uv sync, start Postgres/Redis/Qdrant/MinIO, wait for healthchecks
+make up            # create src/.env, uv sync, start Postgres/Redis/Qdrant/MinIO/Phoenix, wait for healthchecks
 make migrate       # alembic upgrade head
 make test          # full suite
 make lint          # ruff over src/, tests/, eval/, scripts/
@@ -131,6 +131,14 @@ These are rules, not preferences (`docs/software-architecture.md` §10):
   `workers/`, `models/` or another `services/` module, and no `get_settings()` call (taking a
   `Settings` argument is fine). Whatever it imports, `rag/` and therefore `eval/` import too. Inside
   `rag/`, take the client as a constructor argument rather than building it, so tests pass a fake.
+- `src/common/tracing.py` — the only module that turns tracing on, and the twin of
+  `common/logging.py`: the entry point calls `configure_tracing`, `rag/` never imports it.
+  OpenInference instruments `langchain_core` globally, so every LLM and embedding call is
+  traced with **no change inside `rag/`** (D36) — never add a tracer argument or a decorator
+  there. `operation_span` is the one span per unit of work that groups those calls into a
+  single trace (`chat.answer` in `ChatRunner._run`, `ingest.source` in the worker); it is a
+  no-op when tracing is off and works in both `with` and `async with`. Phoenix's endpoint and
+  key are passed from `Settings`, never read by `phoenix.otel` from its own env vars.
 - `src/services/identity.py` — the word "Firebase" stays in this file. `DevIdentityVerifier` accepts
   `dev:<email>` (and `dev-expired:<email>` to test the refresh path), which is what keeps the suite
   and CLIs free of a network and a Firebase project.

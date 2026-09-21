@@ -14,6 +14,7 @@ from api.dependencies import managed_clients
 from api.errors import register_error_handlers
 from api.routes import chat, health, me, notebooks, sources
 from common.logging import configure_logging
+from common.tracing import configure_tracing
 from config import Settings, get_settings
 from rag.retrieval.embeddings import EmbeddingService
 from rag.retrieval.sparse_encoder import SparseEncoder
@@ -228,6 +229,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     """Build the app. `settings` is injectable so tests can point a client at a dead
     port without touching the cached global."""
     resolved = settings or get_settings()
+    # Tracing before logging, because `configure_logging` asks whether tracing is on
+    # when it builds its processor chain — a line stamped with a span id needs the
+    # provider to already exist. Both here rather than in lifespan: they configure
+    # process-wide output, which is the entry point's decision, and neither opens a
+    # connection that a restarted app would have to reopen.
+    configure_tracing(resolved, service="api")
     configure_logging(resolved)
     app = FastAPI(
         title="WorkbookLM",

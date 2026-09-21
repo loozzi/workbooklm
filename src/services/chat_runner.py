@@ -22,6 +22,7 @@ from collections.abc import AsyncIterator, Callable
 
 import structlog
 
+from common.tracing import operation_span
 from services.chat_stream import EVENT_ERROR, ChatStream
 
 log = structlog.get_logger(__name__)
@@ -172,9 +173,15 @@ class ChatRunner:
     ) -> None:
         saw_terminal = False
         try:
-            async for event, data in produce(stop):
-                await self._stream.publish(thread_id, event, data)
-                saw_terminal = ChatStream.is_terminal(event)
+            # The one span per answer. It belongs here rather than in the producer
+            # because this is what owns the run from end to end — retrieval,
+            # generation, persistence and the terminal event are all inside it, so
+            # a trace shows the whole answer including the parts that are not LLM
+            # calls. A no-op when tracing is off.
+            with operation_span("chat.answer", **{"workbooklm.thread_id": str(thread_id)}):
+                async for event, data in produce(stop):
+                    await self._stream.publish(thread_id, event, data)
+                    saw_terminal = ChatStream.is_terminal(event)
             if not saw_terminal:
                 # The producer returned without saying how it ended. That is its bug,
                 # but the reader is the one who would hang for it.

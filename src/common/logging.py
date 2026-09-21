@@ -28,6 +28,7 @@ import sys
 import structlog
 from structlog.typing import Processor
 
+from common.tracing import add_trace_context
 from config import Settings
 
 # Module-level rather than a parameter: "has this process configured logging yet"
@@ -41,7 +42,7 @@ _configured = False
 _TIMESTAMPER = structlog.processors.TimeStamper(fmt="iso", utc=True)
 
 
-def _shared_processors() -> list[Processor]:
+def _shared_processors(settings: Settings) -> list[Processor]:
     """Everything that happens to a log line before a renderer sees it.
 
     Used twice — as structlog's own chain and as `ProcessorFormatter`'s
@@ -63,6 +64,11 @@ def _shared_processors() -> list[Processor]:
         # object is worse than no line at all.
         structlog.processors.format_exc_info,
         structlog.processors.UnicodeDecoder(),
+        # Last of the shared chain and only when tracing is on: a line stamped with
+        # the span it happened inside is what joins "this answer was wrong" to "this
+        # is the prompt it was generated from". A process with no tracer provider
+        # would only gain a key that is never set, so it does not get the processor.
+        *([add_trace_context] if settings.tracing.enabled else []),
     ]
 
 
@@ -105,7 +111,7 @@ def configure_logging(settings: Settings, *, force: bool = False) -> None:
     if _configured and not force:
         return
 
-    shared = _shared_processors()
+    shared = _shared_processors(settings)
 
     structlog.configure(
         processors=[

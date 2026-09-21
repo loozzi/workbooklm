@@ -27,6 +27,7 @@ help: ## Show this help
 		| awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-10s\033[0m %s\n", $$1, $$2}'
 	@echo
 	@echo "Cold start from a fresh clone: make up && make migrate && make test"
+	@echo "Traces: set WORKBOOKLM_TRACING__ENABLED=true in src/.env, then http://localhost:6006"
 
 # A file target with no prerequisites is built only when the file is missing, which
 # is exactly the guarantee wanted here: a developer's .env is never overwritten.
@@ -42,7 +43,7 @@ sync: ## Install Python dependencies into src/.venv
 		exit 1; }
 	cd src && uv sync --all-groups
 
-up: $(ENV_FILE) sync ## Start Postgres, Redis, Qdrant, MinIO — waits until all are healthy
+up: $(ENV_FILE) sync ## Start Postgres, Redis, Qdrant, MinIO, Phoenix — waits until all are healthy
 	@command -v docker >/dev/null || { echo "docker is not installed"; exit 1; }
 	$(COMPOSE) up -d --wait
 

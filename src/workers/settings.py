@@ -4,6 +4,7 @@ import structlog
 from arq import func
 
 from common.logging import configure_logging
+from common.tracing import configure_tracing
 from config import Settings
 from rag.ingestion.service import IngestionService
 from rag.retrieval.embeddings import EmbeddingService
@@ -25,6 +26,11 @@ async def startup(ctx):
     """
     # First thing the process does: arq logs its own startup through stdlib logging,
     # and this is what routes those lines into the same format as the job lines.
+    # Tracing first, for the reason `api/app.py` gives — the log chain is built from
+    # whether a tracer provider exists. "worker" is its own Phoenix project: an
+    # ingest and an answer are different shapes of work and reading them interleaved
+    # helps nobody.
+    configure_tracing(settings, service="worker")
     configure_logging(settings)
     log.info("worker.starting", environment=settings.environment)
 
