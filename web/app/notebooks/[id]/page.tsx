@@ -11,8 +11,15 @@ import { NotebookDialog } from "@/components/notebook-dialog";
 
 type Pane = "sources" | "chat";
 
-export default function NotebookDetail({ params }: { params: Promise<{ id: string }> }) {
+export default function NotebookDetail({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{ session?: string | string[] }>;
+}) {
   const { id } = use(params);
+  const { session } = use(searchParams);
   const notebook = useApi<Notebook>(`/notebooks/${id}`);
   const sources = useApi<Page<Source>>(`/notebooks/${id}/sources?page=1&page_size=100`);
   const status = useApi<IngestStatusPayload>(`/notebooks/${id}/sources/status`);
@@ -101,7 +108,13 @@ export default function NotebookDetail({ params }: { params: Promise<{ id: strin
           sources are tabs and the chat list is the dropdown in the chat header.
           ChatPanel renders the first two cells (see there for why). */}
       <div className="grid min-h-0 flex-1 lg:grid-cols-[220px_minmax(0,1fr)_280px] xl:grid-cols-[260px_minmax(0,1fr)_340px]">
-        <ChatPanel notebookId={id} sources={sources.data?.items} visible={pane === "chat"} onShowSource={showSource} />
+        <ChatPanel
+          notebookId={id}
+          sources={sources.data?.items}
+          visible={pane === "chat"}
+          initialSessionId={typeof session === "string" ? session : undefined}
+          onShowSource={showSource}
+        />
         <aside className={`${pane === "sources" ? "flex" : "hidden"} min-h-0 flex-col border-line bg-surface lg:flex lg:border-l`}>
           <SourcesPanel
             notebookId={id}

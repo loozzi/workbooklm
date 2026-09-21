@@ -23,7 +23,7 @@ export default function NotebookUsagePage({ params }: { params: Promise<{ id: st
 
   const sessions = data?.by_session.map((s) =>
     s.session_id
-      ? { key: s.session_id, label: s.title ?? "Untitled chat", figures: s }
+      ? { key: s.session_id, label: s.title ?? "Untitled chat", href: `/notebooks/${id}?session=${s.session_id}`, figures: s }
       : { key: "other", label: "Other — deleted chats, unlinked calls", other: true, figures: s },
   );
 

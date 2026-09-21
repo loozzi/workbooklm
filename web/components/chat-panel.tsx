@@ -46,24 +46,53 @@ export function ChatPanel({
   notebookId,
   sources,
   visible,
+  initialSessionId,
   onShowSource,
 }: {
   notebookId: string;
   sources: Source[] | undefined;
   visible: boolean; // below lg the chat shares the screen with sources as a tab
+  initialSessionId?: string; // `?session=` — a link straight to one chat (the usage page)
   onShowSource: (sourceId: string) => void;
 }) {
   const { token } = useToken();
   const sessions = useApi<Page<ChatSession>>(`/notebooks/${notebookId}/chat/sessions?page=1&page_size=50`);
   // undefined = nothing picked yet (follow the newest session); null = a new, unsaved chat.
-  const [picked, setPicked] = useState<string | null | undefined>(undefined);
+  const [picked, setPicked] = useState<string | null | undefined>(initialSessionId);
   // Until the session list arrives there is no answer to "which chat?" yet —
   // not "a new chat", which is what treating it as null used to render.
   const listLoaded = sessions.data !== undefined;
-  const activeId = picked === undefined ? (sessions.data?.items[0]?.id ?? null) : picked;
+  // A `?session=` that is not one of this notebook's chats (deleted since, or
+  // another notebook's) falls back to the newest instead of opening a chat that
+  // could be read but not asked in. Only the id the page opened with is checked:
+  // a chat just created by asking is legitimately missing until the list reloads.
+  const staleLink =
+    picked !== undefined &&
+    picked === initialSessionId &&
+    listLoaded &&
+    !sessions.data!.has_next &&
+    !sessions.data!.items.some((s) => s.id === picked);
+  const activeId = picked === undefined || staleLink ? (sessions.data?.items[0]?.id ?? null) : picked;
   const resolving = picked === undefined && !listLoaded;
-  const history = useApi<ChatMessage[]>(activeId ? `/chat/sessions/${activeId}/messages` : null, fetchAllMessages);
+  // A linked chat waits for the list that vouches for it: fetched at once, a stale
+  // link's history 404s and flashes an error before the fallback above kicks in.
+  const unverified = picked !== undefined && picked === initialSessionId && !listLoaded;
+  const history = useApi<ChatMessage[]>(
+    activeId && !unverified ? `/chat/sessions/${activeId}/messages` : null,
+    fetchAllMessages,
+  );
   const messages = activeId ? history.data : NO_MESSAGES;
+
+  // The open chat mirrors into `?session=`, so a reload or a shared link lands on
+  // it. replaceState rather than a router push: switching chats is not a
+  // navigation worth a Back step, and Next's router picks the change up anyway.
+  useEffect(() => {
+    if (resolving) return;
+    const url = new URL(window.location.href);
+    if (activeId) url.searchParams.set("session", activeId);
+    else url.searchParams.delete("session");
+    if (url.href !== window.location.href) window.history.replaceState(null, "", url);
+  }, [activeId, resolving]);
 
   const [threadId, setThreadId] = useState<string | null>(null);
   const [pending, setPending] = useState<{ text: string; afterCount: number } | null>(null);
