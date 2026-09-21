@@ -18,15 +18,21 @@ async function proxy(req: NextRequest, ctx: { params: Promise<{ path: string[] }
   }
   let upstream: Response;
   try {
-    upstream = await fetch(url, {
-      method: req.method,
-      headers,
-      // req.body is the raw stream: multipart uploads pass through untouched.
-      body: req.method === "GET" || req.method === "HEAD" ? undefined : req.body,
-      // SSE threads stay open past short timeouts; no redirect following here —
-      // the browser follows the /download 302 itself from the returned Location.
-      redirect: "manual",
-    });
+    upstream = await fetch(
+      url,
+      {
+        method: req.method,
+        headers,
+        // req.body is the raw stream: multipart uploads pass through untouched.
+        body: req.method === "GET" || req.method === "HEAD" ? undefined : req.body,
+        // SSE threads stay open past short timeouts; no redirect following here —
+        // the browser follows the /download 302 itself from the returned Location.
+        redirect: "manual",
+        // Required by undici when body is a ReadableStream (all non-GET proxy traffic).
+        duplex: "half",
+        // DOM RequestInit has no `duplex`; undici requires it for stream bodies.
+      } as RequestInit & { duplex: "half" },
+    );
   } catch {
     return Response.json(
       { error: { code: "UPSTREAM_UNREACHABLE", message: `Backend unreachable at ${UPSTREAM}. Is 'make api' running?` } },
