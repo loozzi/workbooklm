@@ -503,3 +503,25 @@ async def test_stopping_twice_is_harmless(
     second = await gateway.delete(f"/chat/threads/{thread_id}", headers=auth_header(OWNER))
 
     assert (first.status_code, second.status_code) == (204, 204)
+
+
+@pytest.mark.asyncio
+async def test_a_session_from_another_notebook_is_a_404(gateway: AsyncClient) -> None:
+    """A session belongs to one notebook: continuing it from another notebook's URL
+    would retrieve from one corpus and write the turn into the other's history."""
+    notebook_a = await a_notebook(gateway)
+    notebook_b = await a_notebook(gateway)
+    session_b = (await ask(gateway, notebook_b)).json()["session_id"]
+
+    response = await gateway.post(
+        f"/notebooks/{notebook_a}/chat",
+        json={"message": "Crossing over?", "session_id": session_b},
+        headers=auth_header(OWNER),
+    )
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "CHAT_SESSION_NOT_FOUND"
+    history = await gateway.get(
+        f"/chat/sessions/{session_b}/messages", headers=auth_header(OWNER)
+    )
+    assert "Crossing over?" not in [m["content"] for m in history.json()["items"]]

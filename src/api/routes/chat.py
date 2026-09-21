@@ -407,10 +407,23 @@ async def _events(
 async def _resolve_session(
     chat_repo: ChatDep, user: CurrentUser, notebook, session_id: uuid.UUID | None
 ) -> ChatSession:
-    """The session to append to: the one asked for, or a new one in this notebook."""
+    """The session to append to: the one asked for, or a new one in this notebook.
+
+    A session the user owns but that belongs to *another* notebook is the same 404 as
+    one that does not exist. Accepting it would retrieve from this notebook's sources
+    while writing the turn into the other notebook's history — two corpora in one
+    transcript, and a condenser rewriting questions against the wrong conversation.
+    """
     if session_id is None:
         return await chat_repo.create_session(notebook.id)
-    return await _owned_session(chat_repo, user, session_id)
+    chat_session = await _owned_session(chat_repo, user, session_id)
+    if chat_session.notebook_id != notebook.id:
+        raise ApiError(
+            status.HTTP_404_NOT_FOUND,
+            CHAT_SESSION_NOT_FOUND,
+            "The requested chat session could not be found.",
+        )
+    return chat_session
 
 
 async def _authorize_thread(
