@@ -28,6 +28,7 @@ from types import TracebackType
 import structlog
 from openinference.semconv.trace import OpenInferenceSpanKindValues, SpanAttributes
 from opentelemetry import trace
+from opentelemetry.util.types import AttributeValue
 
 from config import Settings
 
@@ -181,23 +182,45 @@ class operation_span:
     a value a backend would happily let you filter on.
     """
 
-    def __init__(self, name: str, **attributes: str | None) -> None:
+    def __init__(
+        self,
+        name: str,
+        kind: OpenInferenceSpanKindValues = OpenInferenceSpanKindValues.CHAIN,
+        **attributes: AttributeValue | None,
+    ) -> None:
         self._name = name
-        self._attributes = {
+        self._attributes: dict[str, AttributeValue] = {
             key: value for key, value in attributes.items() if value is not None
         }
-        # CHAIN rather than the default: without a kind, Phoenix lists the span as
-        # "unknown" and will not treat it as the root of a trace worth summarising.
-        self._attributes[SpanAttributes.OPENINFERENCE_SPAN_KIND] = (
-            OpenInferenceSpanKindValues.CHAIN.value
-        )
+        # A kind is not optional in practice: without one Phoenix lists the span as
+        # "unknown" and renders none of the views that make a trace readable. CHAIN
+        # is the default because most units of work are a sequence of steps;
+        # RETRIEVER is what turns a search into the panel of scored documents that
+        # answers "what did it actually find?".
+        self._attributes[SpanAttributes.OPENINFERENCE_SPAN_KIND] = kind.value
         self._span = None
+        self._active = None
 
-    def __enter__(self) -> None:
+    def set(self, **attributes: AttributeValue | None) -> None:
+        """Record attributes that are only known once the work is done.
+
+        A retrieval span's whole point is the count it comes back with, and that
+        cannot be passed to the constructor. `None` is dropped here for the same
+        reason it is dropped there.
+        """
+        for key, value in attributes.items():
+            if value is not None and self._active is not None:
+                self._active.set_attribute(key, value)
+
+    def __enter__(self) -> "operation_span":
         self._span = trace.get_tracer(_TRACER).start_as_current_span(
             self._name, attributes=self._attributes
         )
-        self._span.__enter__()
+        # Returned so the caller can `set()` on the way out. The context manager
+        # yields the span itself, which is a no-op span when tracing is off — so
+        # `set()` stays safe without the call site checking anything.
+        self._active = self._span.__enter__()
+        return self
 
     def __exit__(
         self,
@@ -208,9 +231,10 @@ class operation_span:
         if self._span is not None:
             self._span.__exit__(exc_type, exc, traceback)
             self._span = None
+            self._active = None
 
-    async def __aenter__(self) -> None:
-        self.__enter__()
+    async def __aenter__(self) -> "operation_span":
+        return self.__enter__()
 
     async def __aexit__(
         self,

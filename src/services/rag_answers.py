@@ -22,7 +22,13 @@ from collections.abc import AsyncIterator, Sequence
 
 import structlog
 from langchain_core.language_models.chat_models import BaseChatModel
+from openinference.semconv.trace import (
+    DocumentAttributes,
+    OpenInferenceSpanKindValues,
+    SpanAttributes,
+)
 
+from common.tracing import operation_span
 from config import Settings
 from rag.generation.service import GenerationService
 from rag.generation.verifier import CitationVerifier
@@ -185,13 +191,32 @@ class RagAnswerEngine:
             # `_check_wiring` rather than silently skipping the stage.
             reranker=None,
         )
-        return await pipeline.aretrieve(
-            notebook_id,
-            question,
-            config=self._retrieval_config,
-            history=history,
-            source_ids=source_ids,
-        )
+        # The span belongs here and not in `RetrievalPipeline`, because `rag/` imports
+        # nothing from this project and `common/tracing.py` reads `Settings`. That is
+        # not a workaround: `aretrieve` already returns a `RetrievalResult` describing
+        # everything it did — the queries, the counts, the per-stage timings — for
+        # exactly this kind of caller-side reporting, so the engine stays unaware it
+        # is observed and the trace still shows the whole stage.
+        #
+        # Without it, retrieval is the one step of an answer that is invisible in
+        # Phoenix: embeddings do not go through LangChain's callback manager and the
+        # Qdrant client is not instrumented at all, so "search returned nothing" —
+        # the single most common reason for a wrong answer — looked identical to
+        # "the model chose not to answer".
+        with operation_span(
+            "retrieve",
+            kind=OpenInferenceSpanKindValues.RETRIEVER,
+            **{SpanAttributes.INPUT_VALUE: question},
+        ) as span:
+            result = await pipeline.aretrieve(
+                notebook_id,
+                question,
+                config=self._retrieval_config,
+                history=history,
+                source_ids=source_ids,
+            )
+            span.set(**_retrieval_attributes(result))
+        return result
 
 
 def _to_wire(event: AnswerStreamEvent) -> tuple[str, dict]:
@@ -241,3 +266,37 @@ def _snapshot(result: RetrievalResult) -> list[dict]:
         }
         for scored in result.chunks
     ]
+
+
+def _retrieval_attributes(result: RetrievalResult) -> dict:
+    """What a retrieval span reports: the documents, and the numbers around them.
+
+    The documents go in under OpenInference's convention rather than as a blob,
+    which is what makes Phoenix render them as a ranked, scored list instead of one
+    unreadable attribute — the view that answers "did it find the right passages?"
+    at a glance.
+
+    `chunk_count` is the number this whole span exists for. Zero means the answer
+    that follows is an abstention, and it separates the two failures that otherwise
+    look identical from the outside: nothing was found, versus something was found
+    and the model still would not use it.
+    """
+    attributes: dict = {
+        "workbooklm.retrieval.chunk_count": len(result.chunks),
+        # The gap between this and chunk_count is what reranking and final_top_k
+        # discarded; equal numbers with a zero count means the search itself found
+        # nothing, which is a different problem from cutting too aggressively.
+        "workbooklm.retrieval.candidate_count": result.candidate_count,
+        "workbooklm.retrieval.standalone_query": result.standalone_query,
+        "workbooklm.retrieval.rewrite_count": len(result.rewritten_query),
+        "workbooklm.retrieval.condense_ms": result.timings.condense_ms,
+        "workbooklm.retrieval.rewrite_ms": result.timings.rewrite_ms,
+        "workbooklm.retrieval.search_ms": result.timings.search_ms,
+        "workbooklm.retrieval.rerank_ms": result.timings.rerank_ms,
+    }
+    for position, scored in enumerate(result.chunks):
+        prefix = f"{SpanAttributes.RETRIEVAL_DOCUMENTS}.{position}."
+        attributes[f"{prefix}{DocumentAttributes.DOCUMENT_ID}"] = str(scored.chunk.point_id)
+        attributes[f"{prefix}{DocumentAttributes.DOCUMENT_CONTENT}"] = scored.chunk.text
+        attributes[f"{prefix}{DocumentAttributes.DOCUMENT_SCORE}"] = scored.score
+    return attributes

@@ -215,3 +215,57 @@ async def test_a_missing_notebook_id_is_refused_rather_than_searched_for():
     answers = engine(FakeChatModel("x"), FakeVectorStore([])).answer("why?")
     with pytest.raises(ValueError, match="notebook_id"):
         await anext(answers)
+
+
+# ── the retrieval span ───────────────────────────────────────────────────────
+
+
+def test_the_retrieval_span_reports_the_count_that_explains_an_abstention():
+    """Zero chunks is the single most common reason for a wrong-looking answer, and
+    without this number it is indistinguishable from a model that declined."""
+    from rag.schemas import RetrievalConfig, RetrievalResult, StageTimings
+    from services.rag_answers import _retrieval_attributes
+
+    empty = RetrievalResult(
+        chunks=[],
+        original_query="why?",
+        standalone_query="why is it slow?",
+        rewritten_query=["a", "b"],
+        config=RetrievalConfig(),
+        timings=StageTimings(search_ms=12.5),
+        candidate_count=0,
+    )
+    attributes = _retrieval_attributes(empty)
+
+    assert attributes["workbooklm.retrieval.chunk_count"] == 0
+    assert attributes["workbooklm.retrieval.candidate_count"] == 0
+    assert attributes["workbooklm.retrieval.standalone_query"] == "why is it slow?"
+    assert attributes["workbooklm.retrieval.rewrite_count"] == 2
+    assert attributes["workbooklm.retrieval.search_ms"] == 12.5
+    # Nothing found means no documents to render, not a documents key full of None.
+    assert not [key for key in attributes if key.startswith("retrieval.documents")]
+
+
+def test_retrieved_chunks_are_reported_under_the_openinference_document_convention():
+    """Flattened per-document keys are what make Phoenix render a ranked, scored
+    list rather than one unreadable blob attribute."""
+    from rag.schemas import RetrievalConfig, RetrievalResult, StageTimings
+    from services.rag_answers import _retrieval_attributes
+
+    found = RetrievalResult(
+        chunks=[scored(0), scored(1)],
+        original_query="why?",
+        standalone_query="why?",
+        rewritten_query=["why?"],
+        config=RetrievalConfig(),
+        timings=StageTimings(),
+        candidate_count=7,
+    )
+    attributes = _retrieval_attributes(found)
+
+    assert attributes["retrieval.documents.0.document.id"] == str(scored(0).chunk.point_id)
+    assert attributes["retrieval.documents.0.document.content"] == "passage 0"
+    assert attributes["retrieval.documents.1.document.score"] == scored(1).score
+    # The gap between candidates and chunks is what rerank and final_top_k discarded.
+    assert attributes["workbooklm.retrieval.candidate_count"] == 7
+    assert attributes["workbooklm.retrieval.chunk_count"] == 2
