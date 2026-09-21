@@ -12,8 +12,16 @@ Embedding similarity rather than an NLI cross-encoder or LLM-as-judge (D6): ~50m
 no extra provider call, and it catches a citation pointing at an unrelated passage.
 What it does not catch is a claim that *contradicts* a topically identical chunk —
 that needs entailment, which is the eval pipeline's judge, not the request path.
+
+Two entry points. `averify` scores a finished answer in one batch — what a caller
+holding a whole `CitedAnswer` wants. `session()` is the streaming path: the
+embeddings are started while the answer is still being written, one sentence at a
+time, so by the last token most of them are already back. On a local embedding
+model the batch `averify` makes is seconds of dead air after the text is complete;
+spread across the stream it hides behind generation, which is slower anyway.
 """
 
+import asyncio
 import math
 from collections.abc import Sequence
 
@@ -57,6 +65,12 @@ class CitationVerifier:
         self._embedding_service = embedding_service
         self._embedding_dimension = embedding_dimension
         self._threshold = similarity_threshold
+
+    def session(self) -> "VerificationSession":
+        """A fresh embedding cache for one streamed answer. Close it with `aclose`."""
+        return VerificationSession(
+            self._embedding_service, self._embedding_dimension, self._threshold
+        )
 
     async def averify(self, answer: CitedAnswer) -> CitedAnswer:
         """A copy of `answer` with `confidence` and `verified` filled in.
@@ -142,3 +156,92 @@ class CitationVerifier:
             )
         return scores
 
+
+class VerificationSession:
+    """Embeddings started early, scores read late — one answer's worth.
+
+    `prefetch` is fire-and-forget: it starts one batch embedding call for whatever
+    texts have not been asked for yet and returns at once, so the generator that
+    calls it between tokens never waits. `ascore` then awaits only the vectors it
+    needs, starting any still missing (the last sentence of an answer has no
+    boundary after it, so it is always one of those).
+
+    Keyed by text, not by position: the claim a sentence produced mid-stream and the
+    claim the final parse produces are the same string in practice, and when they
+    are not — a sentence boundary the stream split differently — the cost is one
+    more embedding call at the end, never a wrong score.
+    """
+
+    def __init__(
+        self,
+        embedding_service: EmbeddingService,
+        embedding_dimension: int,
+        similarity_threshold: float,
+    ) -> None:
+        self._embedding_service = embedding_service
+        self._embedding_dimension = embedding_dimension
+        self._threshold = similarity_threshold
+        # text -> (the batch call embedding it, its position in that batch)
+        self._slots: dict[str, tuple[asyncio.Task[list[list[float]]], int]] = {}
+        self._tasks: list[asyncio.Task[list[list[float]]]] = []
+
+    def prefetch(self, texts: Sequence[str]) -> None:
+        """Start embedding every text not already started, in one call."""
+        fresh = list(dict.fromkeys(text for text in texts if text and text not in self._slots))
+        if not fresh:
+            return
+        task = asyncio.create_task(
+            self._embedding_service.abatch_embed(fresh, dimension=self._embedding_dimension)
+        )
+        self._tasks.append(task)
+        for position, text in enumerate(fresh):
+            self._slots[text] = (task, position)
+
+    async def ascore(
+        self, citation: Citation, claims: Sequence[str], chunk_texts: Sequence[str]
+    ) -> Citation:
+        """`citation` with `confidence` and `verified` filled in. Never raises.
+
+        `claims` is every sentence that used the marker, scored one by one and
+        averaged, rather than their concatenation embedded once: each sentence is
+        what was prefetched while it streamed, and embedding the join would undo the
+        head start for every marker cited twice. Each sentence takes the best of the
+        chunks it names, for the reason `_score` gives.
+        """
+        if not claims or not chunk_texts:
+            # Nothing cited that the context holds: the model invented the marker.
+            return citation.model_copy(update={"confidence": 0.0, "verified": False})
+        self.prefetch([*claims, *chunk_texts])
+        try:
+            chunk_vectors = [await self._vector(text) for text in chunk_texts]
+            claim_vectors = [await self._vector(claim) for claim in claims]
+            per_claim = [
+                max(cosine_similarity(claim_vector, v) for v in chunk_vectors)
+                for claim_vector in claim_vectors
+            ]
+        except Exception as exc:
+            # Same rule as `averify`: losing the score costs a checkmark, not the answer.
+            log.warning("citation_verify.failed", error_type=type(exc).__name__)
+            return citation
+        # Clamped: a cosine can dip below zero, and `chat_citations.confidence` is a
+        # ratio the database refuses outside [0, 1].
+        score = min(1.0, max(0.0, sum(per_claim) / len(per_claim)))
+        return citation.model_copy(
+            update={"confidence": round(score, 4), "verified": score >= self._threshold}
+        )
+
+    async def aclose(self) -> None:
+        """Cancel whatever is still in flight and collect every outcome.
+
+        Collected so an embedding call that failed with no scorer left to await it
+        does not surface later as "Task exception was never retrieved".
+        """
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+
+    async def _vector(self, text: str) -> list[float]:
+        task, position = self._slots[text]
+        # Shielded: several scorers share one batch, and cancelling the one awaiting
+        # it must not cancel the call the others are waiting on too.
+        return (await asyncio.shield(task))[position]

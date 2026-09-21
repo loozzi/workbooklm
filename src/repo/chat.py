@@ -150,6 +150,28 @@ class ChatRepository:
         await self.db_session.flush()
         return message
 
+    async def record_verdicts(
+        self, message_id: uuid.UUID, verdicts: Mapping[int, tuple[float, bool]]
+    ) -> None:
+        """Fill in `confidence`/`verified` on citations already written, by ordinal.
+
+        The one write that lands *after* the answer: the message is saved with its
+        citations unscored so the user can move on while the verifier finishes
+        (services/chat_answers.py), and the scores follow here. An ordinal with no
+        row — impossible unless the engine invented one — is skipped, not an error.
+        """
+        if not verdicts:
+            return
+        rows = await self.db_session.execute(
+            select(ChatCitation).where(
+                ChatCitation.message_id == message_id,
+                ChatCitation.ordinal.in_(list(verdicts)),
+            )
+        )
+        for citation in rows.scalars():
+            citation.confidence, citation.verified = verdicts[citation.ordinal]
+        await self.db_session.flush()
+
     async def _append(
         self,
         chat_session: ChatSession,

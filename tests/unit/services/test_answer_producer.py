@@ -16,7 +16,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from models.chat import ChatRole
+from models.chat import ChatCitation, ChatRole
 from models.llm_call import LlmCall, LlmCallStatus
 from models.notebook import Notebook
 from models.source import Source, SourceStatus, SourceType
@@ -28,6 +28,34 @@ from services.chat_runner import StopSignal
 from services.llm.schemas import LLMUsage
 
 NOTEBOOK_ID = uuid.UUID("11111111-1111-1111-1111-111111111111")
+
+
+class VerifyingEngine:
+    """The real engine's shape with verification on: a pending citation, the
+    `verifying` promise, then the score — and a hook to look at the database at the
+    moment the producer has told the client the answer is final."""
+
+    def __init__(self, sources: list, *, fail_after_verifying: bool = False):
+        self._source = str(sources[0].id)
+        self._fail = fail_after_verifying
+
+    def _citation(self, **extra) -> dict:
+        return {
+            "index": 1,
+            "claim": "It says so.",
+            "source_chunk_ids": [str(uuid.UUID(int=1))],
+            "source_ids": [self._source],
+            "source_id": self._source,
+            **extra,
+        }
+
+    async def answer(self, question: str, **_) -> AsyncIterator[tuple[str, dict]]:
+        yield "token", {"text": "An answer [1]."}
+        yield "citation", self._citation(confidence=0.0, verified=False, pending=True)
+        yield "status", {"stage": "verifying"}
+        if self._fail:
+            raise RuntimeError("scoring blew up")
+        yield "citation_verified", self._citation(confidence=0.93, verified=True, pending=False)
 
 
 class RecordingEngine:
@@ -474,3 +502,64 @@ async def test_ledger_rows_outlive_the_notebook_they_were_spent_on(
     assert len(rows) == 2
     assert {(row.notebook_id, row.message_id) for row in rows} == {(None, None)}
     assert {row.user_id for row in rows} == {owner}
+
+
+# ── answered before verified ─────────────────────────────────────────────────
+
+
+async def test_the_answer_is_saved_and_announced_before_its_citations_are_scored(
+    session: AsyncSession, notebook: Notebook, sources: list[Source], session_factory
+):
+    chat_session = await a_conversation(session, notebook, "why?")
+    producer = build_producer(
+        engine=VerifyingEngine(sources),
+        session_factory=session_factory,
+        session_id=chat_session.id,
+        question="why?",
+        notebook_id=notebook.id,
+    )
+
+    names: list[str] = []
+    saved_when_answered = None
+    async for name, data in producer(StopSignal()):
+        names.append(name)
+        if name == "answered":
+            async with session_factory() as probe:
+                saved_when_answered = (
+                    await probe.execute(select(ChatCitation.verified))
+                ).scalars().all()
+            answered_id = data["message_id"]
+        if name == "done":
+            done = data
+
+    # Saved (unscored) by the time the client may unlock; scored by `done`.
+    assert names == ["token", "citation", "answered", "status", "citation_verified", "done"]
+    assert saved_when_answered == [False]
+    assert answered_id == done["message_id"]
+
+    messages = await ChatRepository(session).load_history(chat_session.id)
+    stored = messages[-1].citations[0]
+    await session.refresh(stored)
+    assert stored.verified is True
+    assert stored.confidence == pytest.approx(0.93)
+
+
+async def test_a_failure_after_answered_still_ends_the_thread_with_done(
+    session: AsyncSession, notebook: Notebook, sources: list[Source], session_factory
+):
+    """The client already acted on `answered`; an `error` now would contradict it."""
+    chat_session = await a_conversation(session, notebook, "why?")
+    events = await run(
+        build_producer(
+            engine=VerifyingEngine(sources, fail_after_verifying=True),
+            session_factory=session_factory,
+            session_id=chat_session.id,
+            question="why?",
+            notebook_id=notebook.id,
+        )
+    )
+
+    assert [name for name, _ in events][-1] == "done"
+    messages = await ChatRepository(session).load_history(chat_session.id)
+    assert messages[-1].content == "An answer [1]."
+    assert messages[-1].citations[0].verified is False

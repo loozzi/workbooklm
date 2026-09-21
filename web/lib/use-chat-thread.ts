@@ -10,6 +10,14 @@ export interface WireCitation {
   source_id: string | null;
   confidence: number;
   verified: boolean;
+  // True until this citation's `citation_verified` arrives: `verified: false` then
+  // means "not scored yet", not "below the threshold". Absent from older servers.
+  pending?: boolean;
+}
+
+export interface AnsweredPayload {
+  session_id: string;
+  message_id: string;
 }
 
 export interface DonePayload {
@@ -26,18 +34,23 @@ export interface TitlePayload {
   title: string;
 }
 
-type Phase = "idle" | "streaming" | "done" | "error";
+// "finishing": the text is final and saved (`answered`), only citation scores are
+// still coming. The answer reads as finished and the composer is free; the thread
+// is still open so the scores can land on the chips.
+type Phase = "idle" | "streaming" | "finishing" | "done" | "error";
 
 interface ThreadView {
   phase: Phase;
   stage: string;
   text: string;
   citations: WireCitation[];
+  // The saved message, known from `answered` — before `done`.
+  messageId: string | null;
   done: DonePayload | null;
   error: string | null;
 }
 
-const IDLE: ThreadView = { phase: "idle", stage: "", text: "", citations: [], done: null, error: null };
+const IDLE: ThreadView = { phase: "idle", stage: "", text: "", citations: [], messageId: null, done: null, error: null };
 const STARTING: ThreadView = { ...IDLE, phase: "streaming" };
 
 function parseFrames(buffer: string): { frames: { id: string; event: string; data: string }[]; rest: string } {
@@ -112,15 +125,18 @@ export function useChatThread(
             const data = f.data ? JSON.parse(f.data) : {};
             if (f.event === "status") patch(() => ({ stage: String(data.stage ?? "") }));
             else if (f.event === "token") patch((s) => ({ text: s.text + String(data.text ?? "") }));
-            else if (f.event === "citation") {
+            else if (f.event === "citation" || f.event === "citation_verified") {
+              // One per marker: the scored copy replaces the pending one, and a
+              // replay after Retry re-sends both.
               const c = data as WireCitation;
-              // A replay after Retry re-sends citations; keep one per marker.
               patch((s) => ({ citations: [...s.citations.filter((x) => x.index !== c.index), c] }));
+            } else if (f.event === "answered") {
+              patch(() => ({ phase: "finishing", messageId: (data as AnsweredPayload).message_id }));
             } else if (f.event === "title") {
               // Once per session, just before `done` on its first question (D37).
               fireTitle(data as TitlePayload);
             } else if (f.event === "done") {
-              patch(() => ({ done: data as DonePayload, phase: "done" }));
+              patch(() => ({ done: data as DonePayload, messageId: (data as DonePayload).message_id, phase: "done" }));
               fireDone(data as DonePayload);
               return;
             } else if (f.event === "error") {

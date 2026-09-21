@@ -100,14 +100,14 @@ const CHIP: Record<"verified" | "unverified" | "pending", string> = {
   verified: "bg-accent-soft text-accent hover:bg-accent hover:text-accent-fg",
   // Dimmed, not hidden: a claim below the verification threshold is still shown (D6).
   unverified: "bg-surface-2 text-muted ring-1 ring-inset ring-line hover:text-text",
-  // The marker streamed in before its `citation` event.
+  // The marker streamed in before its `citation` event, or its score has not landed.
   pending: "bg-surface-2 text-muted opacity-70",
 };
 
 function CitationChip({ n }: { n: number }): ReactNode {
   const { byN, openN, toggle } = useContext(Ctx);
   const c = byN.get(n);
-  const state = !c ? "pending" : c.verified ? "verified" : "unverified";
+  const state = !c || c.pending ? "pending" : c.verified ? "verified" : "unverified";
   const active = openN === n;
   return (
     <button

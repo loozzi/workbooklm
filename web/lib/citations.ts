@@ -9,6 +9,8 @@ export interface CitationView {
   claim: string;
   confidence: number;
   verified: boolean;
+  // Scored later: the chip shows "checking", not "unverified", until it is.
+  pending: boolean;
   // source_id is null when the source has been deleted since the answer —
   // the citation outlives the document.
   chunks: { chunkId: string; sourceId: string | null }[];
@@ -20,6 +22,7 @@ export function fromWire(c: WireCitation): CitationView {
     claim: c.claim,
     confidence: c.confidence,
     verified: c.verified,
+    pending: !!c.pending,
     chunks: c.source_chunk_ids.map((chunkId, i) => ({ chunkId, sourceId: c.source_ids[i] ?? null })),
   };
 }
@@ -30,6 +33,7 @@ export function fromHistory(c: HistoryCitation): CitationView {
     claim: c.claim,
     confidence: c.confidence,
     verified: c.verified,
+    pending: false,
     chunks: c.chunks.map((k) => ({ chunkId: k.chunk_id, sourceId: k.source_id })),
   };
 }

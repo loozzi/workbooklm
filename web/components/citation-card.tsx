@@ -116,7 +116,7 @@ export function CitationCard({
       <div className="flex shrink-0 items-center gap-2 border-b border-line px-4 py-2.5">
         <span className="flex size-6 items-center justify-center rounded-full bg-accent text-xs font-semibold text-accent-fg">{n}</span>
         <span className="text-sm font-medium">Citation</span>
-        {citation && <VerifiedBadge verified={citation.verified} />}
+        {citation && <VerifiedBadge verified={citation.verified} pending={citation.pending} />}
         <button type="button" onClick={onClose} className="ml-auto rounded-md p-1 text-muted hover:bg-surface-2" aria-label="Close citation">
           <X className="size-4" />
         </button>
@@ -156,7 +156,13 @@ export function CitationCard({
             {passages.error && <p className="mt-1.5 text-xs text-muted">Passages unavailable: {passages.error}</p>}
           </div>
 
-          <Confidence value={citation.confidence} verified={citation.verified} />
+          {citation.pending ? (
+            <p className="flex items-center gap-1.5 text-xs text-muted">
+              <LoaderCircle className="size-3.5 animate-spin" /> Checking this claim against the passage…
+            </p>
+          ) : (
+            <Confidence value={citation.confidence} verified={citation.verified} />
+          )}
         </div>
       )}
     </div>,
@@ -164,7 +170,13 @@ export function CitationCard({
   );
 }
 
-function VerifiedBadge({ verified }: { verified: boolean }) {
+function VerifiedBadge({ verified, pending }: { verified: boolean; pending: boolean }) {
+  if (pending)
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-surface-2 px-2 py-0.5 text-xs font-medium text-muted">
+        <LoaderCircle className="size-3.5 animate-spin" /> Checking
+      </span>
+    );
   return verified ? (
     <span className="inline-flex items-center gap-1 rounded-full bg-ok-soft px-2 py-0.5 text-xs font-medium text-ok">
       <ShieldCheck className="size-3.5" /> Verified

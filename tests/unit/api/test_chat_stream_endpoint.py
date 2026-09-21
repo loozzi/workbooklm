@@ -235,13 +235,15 @@ async def test_the_stream_replays_the_documented_events(
 
     events = parse_sse(body)
     assert [name for name, _ in events] == [
-        "status", "token", "token", "citation", "title", "done",
+        "status", "token", "token", "citation", "answered", "title", "done",
     ]
     assert events[1][1] == {"text": "Hello"}
     citation = dict(events[3][1])
     assert set(citation) == {
         "index", "claim", "source_chunk_ids", "source_id", "confidence", "verified",
     }
+    # `answered` names the row before `done` does: the client may unlock on it.
+    assert events[4][1]["message_id"] == events[-1][1]["message_id"]
     assert set(events[-1][1]) >= {"session_id", "message_id"}
 
 
@@ -347,7 +349,7 @@ async def test_reconnecting_resumes_after_the_last_event_seen(
     )
 
     assert [name for name, _ in parse_sse(resumed.text)] == [
-        "token", "token", "citation", "title", "done",
+        "token", "token", "citation", "answered", "title", "done",
     ]
 
 

@@ -125,7 +125,11 @@ async def test_an_answer_is_retrieving_then_generating_then_citations():
     assert names[0] == "status"
     assert events[0][1] == {"stage": "retrieving"}
     assert "token" in names
-    assert names[-1] == "citation"
+    # Citations go out pending the moment the text is done; `status: verifying` is the
+    # producer's cue to persist, and each score follows as `citation_verified`.
+    assert names[-3:] == ["citation", "status", "citation_verified"]
+    assert events[-2][1] == {"stage": "verifying"}
+    assert events[-3][1]["pending"] is True
     # The engine never ends a thread: done belongs to the producer, error to the runner.
     assert "done" not in names and "error" not in names
 
@@ -144,6 +148,10 @@ async def test_a_citation_payload_carries_the_documented_fields():
     assert payload["source_id"] == str(SOURCE)
     assert payload["source_ids"] == [str(SOURCE)]
     assert payload["verified"] is True
+    assert payload["pending"] is False
+    # The pending copy and the scored one share one shape, so a client replaces by index.
+    pending = next(data for name, data in events if name == "citation")
+    assert set(pending) == set(payload)
 
 
 async def test_a_notebook_with_nothing_indexed_abstains_without_calling_the_model():

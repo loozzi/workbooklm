@@ -117,11 +117,15 @@ export function ChatPanel({
 
   const sourceMap = useMemo(() => new Map((sources ?? []).map((s) => [s.id, s])), [sources]);
   const readyCount = sources?.filter((s) => s.status === "processed").length ?? 0;
+  // Only while text is still arriving. Once `answered` lands ("finishing") the
+  // answer is saved and only citation scores are outstanding, so the composer is
+  // free: a follow-up asked now finds this answer in its history.
   const streaming = stream.phase === "streaming";
+  const finishing = stream.phase === "finishing";
 
   // Keep the live answer on screen until history has the persisted copy —
   // hiding it on `done` left a blank beat before the reload landed.
-  const persisted = !!stream.done && !!messages?.some((m) => m.id === stream.done?.message_id);
+  const persisted = !!stream.messageId && !!messages?.some((m) => m.id === stream.messageId);
   const showLive = stream.phase !== "idle" && !persisted;
   const showPending = !!pending && (asking || (messages?.length ?? 0) <= pending.afterCount);
 
@@ -337,6 +341,10 @@ export function ChatPanel({
                   ) : streaming && stream.text ? (
                     <span className="flex items-center gap-1">
                       <LoaderCircle className="size-3 animate-spin" /> {STAGE_LABEL[stream.stage] ?? "Streaming…"}
+                    </span>
+                  ) : finishing ? (
+                    <span className="flex items-center gap-1">
+                      <LoaderCircle className="size-3 animate-spin" /> {STAGE_LABEL.verifying}
                     </span>
                   ) : null
                 }

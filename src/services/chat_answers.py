@@ -27,12 +27,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from models.chat import ChatRole, ChatSession
 from models.source import Source
 from rag.generation.titler import fallback_title
-from rag.schemas import ChatTurn
+from rag.schemas import ChatTurn, StatusStage
 from repo.chat import ChatRepository, CitationDraft
 from repo.llm_calls import LlmCallRepository
 from services.chat_runner import AnswerProducer, StopSignal
 from services.chat_stream import (
+    EVENT_ANSWERED,
     EVENT_CITATION,
+    EVENT_CITATION_VERIFIED,
     EVENT_DONE,
     EVENT_STATUS,
     EVENT_TITLE,
@@ -148,6 +150,16 @@ def build_producer(
     `done` always names a row a client can immediately fetch. A client that reloads
     mid-answer sees the question and no answer yet, which is the truth.
 
+    "After the last token" is the moment the engine says the text is final — its
+    `status: verifying`, or the end of its stream — not the end of the run. The
+    citations are saved then, unscored, and `answered` is sent: the answer is on
+    screen, in the database, and in the next question's history, so the user can ask
+    it while the verifier is still scoring. Each `citation_verified` that follows is
+    forwarded as it lands and the scores are written in one update before `done`.
+    Saving before verification rather than after is the point: a client that
+    unlocked on `answered` and asked again at once must find this answer in the
+    history its next run reads.
+
     The conversation is read here too, in the run's own session, rather than handed
     over by the route: the route's session is closed by the time the first token is
     generated, and reading the history inside the run is also what makes it *current*
@@ -155,7 +167,7 @@ def build_producer(
 
     With a `titler` (the route passes one only until a session has an answer), the
     title is generated concurrently with the answer, written in the same commit as
-    the answer, and sent as a `title` event just before `done` (D37).
+    the answer, and sent as a `title` event right after `answered` (D37).
 
     Every LLM call the run makes is written to the `llm_calls` ledger once the
     answer is committed, linked to its message and to `user_id` (§8.3). A run that
@@ -166,6 +178,7 @@ def build_producer(
         started = time.perf_counter()
         text_parts: list[str] = []
         citations: list[CitationDraft] = []
+        verdicts: dict[int, tuple[float, bool]] = {}
         run = AnswerRun()
         # Started now, beside the answer, so it costs the user no waiting: by the
         # time the last token is out, a six-word title has long been written.
@@ -176,6 +189,46 @@ def build_producer(
             if titler is not None
             else None
         )
+        message_id: uuid.UUID | None = None
+        title: str | None = None
+        stopped = False
+
+        async def persist() -> list[tuple[str, dict]]:
+            """Save the answer as it stands; return the events that announce it."""
+            nonlocal message_id, title, stopped
+            settled = await _settle_title(title_task, question) if title_task else None
+            # Read once, here: Stop pressed while citations are being scored ends
+            # the run early but did not cut the text short, and `done` must agree
+            # with the row about which of the two happened.
+            stopped = stop.requested
+            async with session_factory() as session:
+                repo = ChatRepository(session)
+                drafts = await _drop_unknown_sources(session, citations)
+                chat_session = await session.get(ChatSession, session_id)
+                message = await repo.append_assistant_message(
+                    chat_session,
+                    "".join(text_parts).strip(),
+                    model_name=model_name,
+                    citations=drafts,
+                    retrieved_chunks=run.retrieved_chunks,
+                    stopped=stopped,
+                )
+                # Only into an empty slot: a rename that landed while the answer was
+                # streaming is the user's choice and outranks the generated one.
+                if settled is not None and chat_session.title is None:
+                    chat_session.title = settled
+                    title = settled
+                await session.commit()
+                message_id = message.id
+
+            announced = [
+                (EVENT_ANSWERED, {"session_id": str(session_id), "message_id": str(message_id)})
+            ]
+            if title is not None:
+                announced.append(
+                    (EVENT_TITLE, {"session_id": str(session_id), "title": title})
+                )
+            return announced
 
         try:
             async with session_factory() as session:
@@ -188,6 +241,17 @@ def build_producer(
                     text_parts.append(str(data.get("text", "")))
                 elif event == EVENT_CITATION:
                     citations.append(_to_draft(data))
+                elif event == EVENT_CITATION_VERIFIED:
+                    draft = _to_draft(data)
+                    verdicts[draft.ordinal] = (draft.confidence, draft.verified)
+                elif (
+                    event == EVENT_STATUS
+                    and data.get("stage") == StatusStage.VERIFYING
+                    and message_id is None
+                ):
+                    # The engine's promise that text and citations are final.
+                    for announcement in await persist():
+                        yield announcement
                 yield event, data
                 # Checked after yielding, not before: whatever the engine produced is
                 # already the user's, so it is published first and kept below. Stopping
@@ -196,43 +260,31 @@ def build_producer(
                 if stop.requested:
                     break
 
-            title = await _settle_title(title_task, question) if title_task else None
-
-            async with session_factory() as session:
-                repo = ChatRepository(session)
-                citations = await _drop_unknown_sources(session, citations)
-                chat_session = await session.get(ChatSession, session_id)
-                message = await repo.append_assistant_message(
-                    chat_session,
-                    "".join(text_parts).strip(),
-                    model_name=model_name,
-                    citations=citations,
-                    retrieved_chunks=run.retrieved_chunks,
-                    stopped=stop.requested,
-                )
-                # Only into an empty slot: a rename that landed while the answer was
-                # streaming is the user's choice and outranks the generated one.
-                if title is not None and chat_session.title is None:
-                    chat_session.title = title
-                else:
-                    title = None
-                await session.commit()
-                message_id = message.id
+            if message_id is None:
+                for announcement in await persist():
+                    yield announcement
         except Exception:
-            # The title call is part of this answer's bill; let it land in the sink
-            # (a cancelled call is recorded too) before the partial bill is written.
-            if title_task is not None and not title_task.done():
-                title_task.cancel()
-                await asyncio.gather(title_task, return_exceptions=True)
-            await _record_usage(
-                session_factory, run.usage.records, user_id=user_id, session_id=session_id
-            )
-            raise
+            if message_id is None:
+                # The title call is part of this answer's bill; let it land in the
+                # sink (a cancelled call is recorded too) before the partial bill is
+                # written.
+                if title_task is not None and not title_task.done():
+                    title_task.cancel()
+                    await asyncio.gather(title_task, return_exceptions=True)
+                await _record_usage(
+                    session_factory, run.usage.records, user_id=user_id, session_id=session_id
+                )
+                raise
+            # The answer is saved and the client was told so. Whatever failed after
+            # that could only cost citation scores, and turning it into `error` would
+            # contradict the `answered` the client already acted on.
+            log.warning("chat.after_answered_failed", exc_info=True)
         finally:
             # A run cancelled mid-answer must not leave the title call running on.
             if title_task is not None and not title_task.done():
                 title_task.cancel()
 
+        await _record_verdicts(session_factory, message_id, verdicts)
         # After the answer's own commit, in a transaction of its own: accounting that
         # fails must cost one ledger batch, never the answer the user already read.
         await _record_usage(
@@ -242,9 +294,6 @@ def build_producer(
             session_id=session_id,
             message_id=message_id,
         )
-
-        if title is not None:
-            yield EVENT_TITLE, {"session_id": str(session_id), "title": title}
 
         yield EVENT_DONE, {
             "session_id": str(session_id),
@@ -257,10 +306,36 @@ def build_producer(
             "chunks_used_count": len(run.retrieved_chunks or []),
             # `done`, not `error`: the answer ended the way the user asked it to, and
             # the message id below names a row they can read back.
-            "stopped": stop.requested,
+            "stopped": stopped,
         }
 
     return produce
+
+
+async def _record_verdicts(
+    session_factory: SessionFactory,
+    message_id: uuid.UUID,
+    verdicts: dict[int, tuple[float, bool]],
+) -> None:
+    """Write the citation scores that arrived after the answer was saved. Never raises.
+
+    Its own transaction for the reason `_record_usage` has one: the answer is
+    committed and the client has it, so a failure here costs checkmarks, which the
+    rows already read as "unverified" — not the answer.
+    """
+    if not verdicts:
+        return
+    try:
+        async with session_factory() as session:
+            await ChatRepository(session).record_verdicts(message_id, verdicts)
+            await session.commit()
+    except Exception as exc:  # noqa: BLE001 - see above
+        log.warning(
+            "chat.citation.verdicts_write_failed",
+            error_type=type(exc).__name__,
+            citations=len(verdicts),
+            message_id=str(message_id),
+        )
 
 
 async def _record_usage(

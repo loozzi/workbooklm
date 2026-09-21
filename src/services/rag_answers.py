@@ -42,7 +42,9 @@ from rag.retrieval.vector_store import VectorStore
 from rag.schemas import (
     AnswerStreamEvent,
     ChatTurn,
+    Citation,
     CitationEvent,
+    CitationVerifiedEvent,
     GenerationConfig,
     RetrievalConfig,
     RetrievalResult,
@@ -50,7 +52,12 @@ from rag.schemas import (
     TokenEvent,
 )
 from services.chat_answers import AnswerRun
-from services.chat_stream import EVENT_CITATION, EVENT_STATUS, EVENT_TOKEN
+from services.chat_stream import (
+    EVENT_CITATION,
+    EVENT_CITATION_VERIFIED,
+    EVENT_STATUS,
+    EVENT_TOKEN,
+)
 from services.llm.client import LLMClient
 from services.llm.usage import ListUsageSink, UsageSink
 
@@ -257,20 +264,29 @@ def _to_wire(event: AnswerStreamEvent) -> tuple[str, dict]:
         case TokenEvent():
             return EVENT_TOKEN, {"text": event.text}
         case CitationEvent():
-            citation = event.citation
-            return EVENT_CITATION, {
-                "index": citation.index,
-                "claim": citation.claim,
-                "source_chunk_ids": [str(chunk_id) for chunk_id in citation.source_chunk_ids],
-                # Parallel to source_chunk_ids — chunk i came from source i. The
-                # singular `source_id` stays for the documented contract and for a
-                # client that only wants somewhere to link to.
-                "source_ids": [str(source_id) for source_id in citation.source_ids],
-                "source_id": str(citation.source_ids[0]) if citation.source_ids else None,
-                "confidence": citation.confidence,
-                "verified": citation.verified,
-            }
+            return EVENT_CITATION, _citation_payload(event.citation, pending=event.pending)
+        case CitationVerifiedEvent():
+            return EVENT_CITATION_VERIFIED, _citation_payload(event.citation, pending=False)
     raise TypeError(f"unhandled answer event: {type(event).__name__}")
+
+
+def _citation_payload(citation: Citation, *, pending: bool) -> dict:
+    """One shape for `citation` and `citation_verified`: a client replaces by `index`."""
+    return {
+        "index": citation.index,
+        "claim": citation.claim,
+        "source_chunk_ids": [str(chunk_id) for chunk_id in citation.source_chunk_ids],
+        # Parallel to source_chunk_ids — chunk i came from source i. The singular
+        # `source_id` stays for the documented contract and for a client that only
+        # wants somewhere to link to.
+        "source_ids": [str(source_id) for source_id in citation.source_ids],
+        "source_id": str(citation.source_ids[0]) if citation.source_ids else None,
+        "confidence": citation.confidence,
+        "verified": citation.verified,
+        # True until this citation's `citation_verified` arrives: `verified: false`
+        # then means "not scored yet", not "below the threshold".
+        "pending": pending,
+    }
 
 
 def _snapshot(result: RetrievalResult) -> list[dict]:
