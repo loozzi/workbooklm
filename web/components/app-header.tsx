@@ -2,7 +2,8 @@
 
 import Link from "next/link";
 import { useRef, useState } from "react";
-import { BookOpen, KeyRound } from "lucide-react";
+import { usePathname } from "next/navigation";
+import { BookOpen, ChartColumn, KeyRound } from "lucide-react";
 import { useToken } from "@/lib/token-store";
 import { useDismiss } from "@/lib/use-dismiss";
 import { apiFetch, describeError } from "@/lib/api";
@@ -19,8 +20,25 @@ export function AppHeader() {
         </span>
         WorkbookLM
       </Link>
-      <AuthMenu />
+      <div className="flex items-center gap-2">
+        <UsageLink />
+        <AuthMenu />
+      </div>
     </header>
+  );
+}
+
+function UsageLink() {
+  const active = usePathname().startsWith("/usage");
+  return (
+    <Link
+      href="/usage"
+      aria-current={active ? "page" : undefined}
+      className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-sm font-medium transition ${active ? "bg-accent-soft text-accent" : "text-muted hover:bg-surface-2 hover:text-text"}`}
+    >
+      <ChartColumn className="size-4" />
+      <span className="hidden sm:inline">Usage</span>
+    </Link>
   );
 }
 

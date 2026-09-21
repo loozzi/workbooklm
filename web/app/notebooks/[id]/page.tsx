@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { use, useEffect, useState, type ReactNode } from "react";
-import { ArrowLeft, Library, MessageSquare, Pencil } from "lucide-react";
+import { ArrowLeft, ChartColumn, Library, MessageSquare, Pencil } from "lucide-react";
 import { useApi } from "@/lib/use-api";
 import type { IngestStatusPayload, Notebook, Page, Source } from "@/lib/types";
 import { SourcesPanel } from "@/components/sources-panel";
@@ -71,6 +71,16 @@ export default function NotebookDetail({ params }: { params: Promise<{ id: strin
               >
                 <Pencil className="size-3.5" />
               </button>
+            )}
+            {notebook.data && (
+              <Link
+                href={`/usage/${id}`}
+                className="-my-1 shrink-0 rounded-md p-1.5 text-muted hover:bg-surface-2 hover:text-text"
+                aria-label="Notebook usage"
+                title="Usage"
+              >
+                <ChartColumn className="size-3.5" />
+              </Link>
             )}
           </div>
           {(notebook.data?.description || notebook.error) && (

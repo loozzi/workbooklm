@@ -26,3 +26,18 @@ export function displayName(filename: string, sourceType: string): string {
     return filename;
   }
 }
+
+// Spend is usually cents or less per notebook, so a fixed two decimals would show
+// most of it as $0.00. Keep four significant digits below a dollar instead.
+export function formatCost(usd: string | number): string {
+  const n = typeof usd === "string" ? Number(usd) : usd;
+  if (!Number.isFinite(n) || n === 0) return "$0";
+  if (n >= 1) return `$${n.toFixed(2)}`;
+  return `$${n.toPrecision(4).replace(/0+$/, "").replace(/\.$/, "")}`;
+}
+
+const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+
+export function formatCount(n: number): string {
+  return n < 10_000 ? n.toLocaleString("en") : compact.format(n);
+}

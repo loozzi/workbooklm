@@ -86,3 +86,39 @@ export interface ChunkView {
   page_number: number | null;
   url: string | null;
 }
+
+// GET /notebooks/{id}/usage and GET /me/usage. `cost_usd` is a string on the
+// wire (NUMERIC in the ledger); parse it only to display or to compare.
+export interface UsageFigures {
+  calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: string;
+  unpriced_calls: number;
+}
+
+export interface UsageWindow {
+  since: string;
+  until: string;
+}
+
+export interface OperationUsage extends UsageFigures {
+  operation: string;
+}
+
+export interface NotebookUsageReport {
+  notebook_id: string;
+  window: UsageWindow;
+  totals: UsageFigures;
+  by_operation: OperationUsage[];
+  // session_id null = chats since deleted, or calls made outside a chat
+  by_session: (UsageFigures & { session_id: string | null; title: string | null })[];
+}
+
+export interface AccountUsageReport {
+  window: UsageWindow;
+  totals: UsageFigures;
+  // notebook_id null = every notebook since deleted, in one bucket
+  by_notebook: (UsageFigures & { notebook_id: string | null; name: string | null })[];
+  by_operation: OperationUsage[];
+}
