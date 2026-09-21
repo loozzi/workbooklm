@@ -7,6 +7,7 @@ import type { Notebook } from "@/lib/types";
 import { SourceUploadForm } from "@/components/source-upload-form";
 import { SourceAddUrlForm } from "@/components/source-add-url-form";
 import { SourceTable } from "@/components/source-table";
+import { ChatPanel } from "@/components/chat-panel";
 import { Button } from "@/components/ui/button";
 
 export default function NotebookDetail({ params }: { params: Promise<{ id: string }> }) {
@@ -34,7 +35,7 @@ export default function NotebookDetail({ params }: { params: Promise<{ id: strin
           <SourceTable notebookId={id} refreshKey={refreshKey} />
         </div>
       )}
-      {tab === "chat" && <div className="text-sm text-zinc-500">Chat lands in Task 5.</div>}
+      {tab === "chat" && <ChatPanel notebookId={id} />}
     </div>
   );
 }
