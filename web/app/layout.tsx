@@ -15,7 +15,10 @@ export const metadata: Metadata = { title: "WorkbookLM" };
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
-    <html lang="en" className={`${inter.variable} ${mono.variable}`}>
+    // suppressHydrationWarning: browser extensions (dark-mode, grammar checkers)
+    // add classes to <html> before React hydrates. It covers this element's own
+    // attributes only — a real mismatch anywhere below still reports.
+    <html lang="en" className={`${inter.variable} ${mono.variable}`} suppressHydrationWarning>
       <body className="min-h-dvh font-sans antialiased">
         <TokenProvider>
           <AppHeader />
