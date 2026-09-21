@@ -1,10 +1,12 @@
 # WorkbookLM — Architecture Detail Document
 
-> **Version:** 1.12
+> **Version:** 1.13
 > **Author:** Nguyen Quang Thao
 > **Date:** September 2026
 > **Parent Document:** WorkbookLM Project Proposal v1.1
 > **Status:** Living Document
+
+> **Changelog v1.13** — `chat_sessions.updated_at` is documented (§4.1) and now means "last active": appending a message bumps it, so the session list, ordered by it, puts the chat just used on top. Migration `85a525fc86dd` backfills existing sessions from their newest message.
 
 > **Changelog v1.12** — A question whose run failed keeps its row but no longer reaches the model: the history handed to `RetrievalPipeline` and generation is answered turns only, so a failed question — or one whose answer was stopped before its first token — is left out with it (§6.2). A session is now titled by its first *answered* question rather than the one at `position == 1`, so a session whose first run failed is still named (D37).
 
@@ -361,6 +363,7 @@ A dedicated `url` column would be NULL for two of the three source types and wou
 | notebook_id | UUID | FK → notebooks.id, NOT NULL | |
 | title | VARCHAR(255) | NULLABLE | Auto-generated from first message or user-set |
 | created_at | TIMESTAMP(tz) | NOT NULL, default now() | |
+| updated_at | TIMESTAMP(tz) | NOT NULL, auto-update | "Last active": bumped by every message appended to the session (`ChatRepository._append`) as well as by a rename, because the column's `onupdate` alone fires only when the session row itself is written. The session list is ordered by it, newest first |
 
 #### chat_messages
 

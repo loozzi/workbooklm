@@ -170,6 +170,11 @@ class ChatRepository:
             stopped=stopped,
         )
         self.db_session.add(message)
+        # A turn is activity on the session, and `updated_at` is what the session
+        # list is ordered by and shows as "last active". Its `onupdate` only fires
+        # when the session row itself is written — a rename — so a message, which
+        # is an insert into another table, left a busy chat sorted under idle ones.
+        chat_session.updated_at = func.now()
         await self.db_session.flush()
         return message
 

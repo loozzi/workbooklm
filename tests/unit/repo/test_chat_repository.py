@@ -8,6 +8,7 @@ had been persisted at all.
 """
 
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -140,6 +141,32 @@ async def test_sessions_are_listed_newest_first_within_their_notebook(
 
     assert {chat.id for chat in listed} == {chat.id for chat in mine}
     assert await repo.count(scope) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_new_turn_moves_its_session_to_the_top_of_the_list(
+    engine: AsyncEngine, repo: ChatRepository, notebook: Notebook, session: AsyncSession
+) -> None:
+    """`updated_at` is "last active": a message bumps it even though the insert is
+    into `chat_messages`, not into the session's own row."""
+    older = await repo.create_session(notebook.id, title="older")
+    newer = await repo.create_session(notebook.id, title="newer")
+    # Pinned in the past rather than slept apart: SQLite's CURRENT_TIMESTAMP has
+    # one-second resolution, so two sessions created in one test tie.
+    older.updated_at = datetime(2020, 1, 1, tzinfo=UTC)
+    newer.updated_at = datetime(2021, 1, 1, tzinfo=UTC)
+    await session.commit()
+
+    await repo.append_user_message(older, "back to this one")
+    await session.commit()
+
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as fresh:
+        fresh_repo = ChatRepository(fresh)
+        listed = await fresh_repo.list_page(fresh_repo.in_notebook(notebook.id), limit=10, offset=0)
+
+    assert [chat.title for chat in listed] == ["older", "newer"]
+    assert listed[0].updated_at.year > 2021
 
 
 @pytest.mark.asyncio

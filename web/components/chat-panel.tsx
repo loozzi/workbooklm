@@ -118,7 +118,9 @@ export function ChatPanel({
       setPicked(res.session_id);
       setThreadId(res.thread_id);
       history.reload();
-      if (!activeId) sessions.reload();
+      // Every question, not only a new chat's first: the question bumps the
+      // session's "last active", which moves it to the top of the list.
+      sessions.reload();
       return true;
     } catch (e) {
       setError(describeError(e));
