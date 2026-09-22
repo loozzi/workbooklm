@@ -7,7 +7,7 @@ from common.logging import configure_logging
 from common.tracing import configure_tracing
 from config import Settings
 from rag.ingestion.service import IngestionService
-from rag.retrieval.embeddings import EmbeddingService
+from rag.retrieval.embeddings import EmbeddingService, embedding_fingerprint
 from rag.retrieval.sparse_encoder import SparseEncoder
 from rag.retrieval.vector_store import VectorStore
 from services.database import Database
@@ -40,6 +40,9 @@ async def startup(ctx):
         url=settings.qdrant.url,
         api_key=settings.qdrant.api_key,
         collection_prefix=settings.qdrant.collection_prefix,
+        embedding_tag=embedding_fingerprint(
+            settings.embedding.provider, settings.embedding.model, settings.embedding.dimensions
+        ),
     )
     storage = ObjectStorage(settings.storage)
     # Loose constructor parameters, not a Settings object: `rag/` never imports
@@ -50,6 +53,8 @@ async def startup(ctx):
         model=settings.embedding.model,
         base_url=settings.embedding.base_url,
         api_key=settings.embedding.api_key,
+        account_id=settings.embedding.account_id,
+        dimensions=settings.embedding.dimensions,
     )
 
     sparse_encoder = (

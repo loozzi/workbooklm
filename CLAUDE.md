@@ -133,6 +133,13 @@ These are rules, not preferences (`docs/software-architecture.md` §10):
   `workers/`, `models/` or another `services/` module, and no `get_settings()` call (taking a
   `Settings` argument is fine). Whatever it imports, `rag/` and therefore `eval/` import too. Inside
   `rag/`, take the client as a constructor argument rather than building it, so tests pass a fake.
+- `src/config.py` `EmbeddingSettings` + `rag/retrieval/embeddings.py` — the dense embedder
+  is switched by `WORKBOOKLM_EMBEDDING__PROVIDER` alone (`ollama`/`openai`/`cloudflare`):
+  each provider has its own credential block, and a blank `MODEL`/`DIMENSIONS` resolves from
+  `DEFAULT_EMBEDDING_MODELS` / `EMBEDDING_DIMENSIONS`. `VectorStore` names collections
+  `notebook_<id>__<embedding_fingerprint>`, so a new embedding starts on an empty collection
+  (re-embed with `scripts/reembed_cli.py`) instead of searching another model's vectors (D38).
+  Deletes reach every embedding's collection; reads and writes only the live one.
 - `src/common/tracing.py` — the only module that turns tracing on, and the twin of
   `common/logging.py`: the entry point calls `configure_tracing`, `rag/` never imports it.
   OpenInference instruments `langchain_core` globally, so every LLM and embedding call is

@@ -37,10 +37,20 @@ class VectorStore:
         url: str,
         api_key: str | None = None,
         collection_prefix: str = "notebook_",
+        embedding_tag: str | None = None,
     ) -> None:
+        """
+        Args:
+            embedding_tag (str | None): `embedding_fingerprint(...)` of the dense
+                embedder in use, appended to every collection name so each embedding
+                has its own collection per notebook (see `collection_name`). `None`
+                keeps the bare `notebook_<id>` name — what every collection was
+                called before the tag existed, and what tests that do not care use.
+        """
         self._url = url
         self._api_key = api_key
         self.collection_prefix = collection_prefix
+        self.embedding_tag = embedding_tag
         self._client: AsyncQdrantClient | None = None
 
     async def connect(self) -> None:
@@ -68,8 +78,38 @@ class VectorStore:
         return self._client
 
     def collection_name(self, notebook_id: object) -> str:
-        """A notebook's collection name (§4.2: one collection per notebook)."""
+        """A notebook's collection for the current embedding (§4.2, D7).
+
+        One collection per notebook *per embedding*: `notebook_<id>__<tag>`. Two
+        embedders' vectors are unrelated spaces, so the tag is what stops a model
+        switch from searching old vectors with a new query vector — which raises
+        nothing when the widths match, it just ranks garbage. After a switch the new
+        collection is empty until its sources are re-ingested
+        (`scripts/reembed_cli.py`); switching back finds the old one untouched.
+
+        Everything that *reads* or *writes* chunks goes through this name only.
+        Deletes go through `_notebook_collections`, every embedding's copy.
+        """
+        base = self._notebook_base(notebook_id)
+        return f"{base}__{self.embedding_tag}" if self.embedding_tag else base
+
+    def _notebook_base(self, notebook_id: object) -> str:
         return f"{self.collection_prefix}{str(notebook_id).replace('-', '_')}"
+
+    async def _notebook_collections(self, notebook_id: object) -> list[str]:
+        """Every collection holding this notebook's points, under any embedding.
+
+        The untagged legacy name and every `__<tag>` suffix. Matched on the `__`
+        separator rather than a bare prefix so `notebook_1` cannot claim
+        `notebook_12`'s collections.
+        """
+        base = self._notebook_base(notebook_id)
+        response = await self.client.get_collections()
+        return [
+            collection.name
+            for collection in response.collections
+            if collection.name == base or collection.name.startswith(f"{base}__")
+        ]
 
     async def ping(self) -> bool:
         """True if Qdrant answers. Swallows errors because this is a health check."""
@@ -103,7 +143,9 @@ class VectorStore:
         """
         collection_name = self.collection_name(notebook_id)
         await self.connect()
-        if not await self.client.collection_exists(collection_name=collection_name):
+        if await self.client.collection_exists(collection_name=collection_name):
+            await self._check_dense_size(collection_name, dense_size)
+        else:
             await self.client.create_collection(
                 collection_name=collection_name,
                 vectors_config={
@@ -121,6 +163,24 @@ class VectorStore:
                 collection_name=collection_name,
                 field_name=field_name,
                 field_schema=PayloadSchemaType.UUID,
+            )
+
+    async def _check_dense_size(self, collection_name: str, dense_size: int) -> None:
+        """Refuse to write into a collection built for another vector width.
+
+        The tag already separates embeddings, so this fires only when it cannot:
+        an untagged legacy collection, or `dimensions` changed by hand for the same
+        model. Qdrant would reject the upsert anyway, but as a bare 400 about a
+        vector length; this says which collection and what to do about it.
+        """
+        info = await self.client.get_collection(collection_name=collection_name)
+        vectors = info.config.params.vectors
+        existing = vectors.get("dense") if isinstance(vectors, dict) else vectors
+        if existing is not None and existing.size != dense_size:
+            raise ValueError(
+                f"collection {collection_name!r} holds {existing.size}-d vectors but the "
+                f"embedder produces {dense_size}-d; re-ingest into a fresh collection "
+                "instead of mixing widths"
             )
 
     async def upsert_chunks(
@@ -178,24 +238,34 @@ class VectorStore:
         Filtered by `_scope_filter`, the same notebook + source condition every search
         uses, so a delete cannot reach past the notebook any more than a read can.
         A missing collection is a no-op: nothing to delete is not a failure.
+
+        A whole-source delete (`from_index=0`) reaches every embedding's collection,
+        not only the live one: otherwise a deleted source would come back — chunks,
+        citations and all — the day the provider is switched back. A trim
+        (`from_index > 0`) is re-ingest housekeeping and touches only the collection
+        that re-ingest just wrote.
         """
-        collection_name = self.collection_name(notebook_id)
         await self.connect()
-        if not await self.client.collection_exists(collection_name=collection_name):
-            return
+        if from_index > 0:
+            collection_names = [self.collection_name(notebook_id)]
+        else:
+            collection_names = await self._notebook_collections(notebook_id)
 
         scope = self._scope_filter(notebook_id, [source_id])
         if from_index > 0:
             scope.must.append(  # type: ignore[union-attr]  # _scope_filter builds a list
                 models.FieldCondition(key="chunk_index", range=models.Range(gte=from_index))
             )
-        await self.client.delete(
-            collection_name=collection_name,
-            points_selector=models.FilterSelector(filter=scope),
-            # Waited on so a caller that counts or searches next sees the result, the
-            # same guarantee `upsert` gives by default.
-            wait=True,
-        )
+        for collection_name in collection_names:
+            if not await self.client.collection_exists(collection_name=collection_name):
+                continue
+            await self.client.delete(
+                collection_name=collection_name,
+                points_selector=models.FilterSelector(filter=scope),
+                # Waited on so a caller that counts or searches next sees the result,
+                # the same guarantee `upsert` gives by default.
+                wait=True,
+            )
 
     async def delete_notebook(self, notebook_id: object) -> None:
         """Drop a notebook's whole collection.
@@ -208,12 +278,14 @@ class VectorStore:
 
         A missing collection is a no-op: a notebook whose sources never finished
         ingesting has none, and refusing to delete it would leave the row behind.
+
+        Every embedding's collection goes, the untagged legacy one included — a
+        notebook ingested under two providers owns two collections, and dropping
+        only the live one would strand the other with no row left to find it by.
         """
-        collection_name = self.collection_name(notebook_id)
         await self.connect()
-        if not await self.client.collection_exists(collection_name=collection_name):
-            return
-        await self.client.delete_collection(collection_name=collection_name)
+        for collection_name in await self._notebook_collections(notebook_id):
+            await self.client.delete_collection(collection_name=collection_name)
 
     async def get_chunks(
         self,

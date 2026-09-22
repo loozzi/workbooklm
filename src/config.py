@@ -4,7 +4,7 @@ from functools import lru_cache
 from typing import Literal
 from urllib.parse import quote_plus
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -100,12 +100,168 @@ class StorageSettings(BaseModel):
     _secret_key_blank = field_validator("secret_key", mode="before")(_blank_to_none)
 
 
-class EmbeddingSettings(BaseModel):
-    provider: Literal["openai", "ollama", "gemini"] = "ollama"
-    base_url: str | None = "http://localhost:11434"
+EmbeddingProvider = Literal["ollama", "openai", "cloudflare"]
+
+# The model a provider runs when `WORKBOOKLM_EMBEDDING__MODEL` is left blank. With
+# this and `EMBEDDING_DIMENSIONS`, switching provider is one line of .env — the
+# credentials for every provider can sit configured side by side (see
+# `EmbeddingSettings`), and only `PROVIDER` decides which one is live.
+DEFAULT_EMBEDDING_MODELS: dict[str, str] = {
+    "ollama": "qwen3-embedding:0.6b",
+    "openai": "text-embedding-3-small",
+    "cloudflare": "@cf/baai/bge-m3",
+}
+
+# Native output width per (provider, model). Keyed by provider as well as model
+# because the same weights under two providers are not guaranteed to be the same
+# vectors (quantization, pooling), and the table should not pretend otherwise.
+#
+# A model missing from here must be given `WORKBOOKLM_EMBEDDING__DIMENSIONS`
+# explicitly — boot refuses to guess, because a wrong number surfaces only on the
+# first ingest, as a dimension-mismatch error from `EmbeddingService`. Bare
+# `qwen3-embedding` is left out on purpose: which size Ollama's `latest` tag points
+# at is Ollama's decision, not a fact this table can pin.
+EMBEDDING_DIMENSIONS: dict[tuple[str, str], int] = {
+    ("ollama", "qwen3-embedding:0.6b"): 1024,
+    ("ollama", "qwen3-embedding:4b"): 2560,
+    ("ollama", "qwen3-embedding:8b"): 4096,
+    ("ollama", "bge-m3"): 1024,
+    ("ollama", "nomic-embed-text"): 768,
+    ("ollama", "mxbai-embed-large"): 1024,
+    ("openai", "text-embedding-3-small"): 1536,
+    ("openai", "text-embedding-3-large"): 3072,
+    ("openai", "text-embedding-ada-002"): 1536,
+    ("cloudflare", "@cf/baai/bge-m3"): 1024,
+    ("cloudflare", "@cf/baai/bge-large-en-v1.5"): 1024,
+    ("cloudflare", "@cf/baai/bge-base-en-v1.5"): 768,
+    ("cloudflare", "@cf/baai/bge-small-en-v1.5"): 384,
+}
+
+
+class OllamaEmbeddingSettings(BaseModel):
+    base_url: str = "http://localhost:11434"
+
+
+class OpenAIEmbeddingSettings(BaseModel):
     api_key: str | None = None
-    model: str = "qwen3-embedding"
-    dimensions: int = 1536
+    # Blank means api.openai.com. Set it to aim the OpenAI client at any
+    # OpenAI-compatible embeddings endpoint.
+    base_url: str | None = None
+
+    _api_key_blank = field_validator("api_key", mode="before")(_blank_to_none)
+    _base_url_blank = field_validator("base_url", mode="before")(_blank_to_none)
+
+
+class CloudflareEmbeddingSettings(BaseModel):
+    """Workers AI. The token needs the "Workers AI: Read" permission on the account."""
+
+    account_id: str | None = None
+    api_token: str | None = None
+    base_url: str = "https://api.cloudflare.com/client/v4"
+
+    _account_id_blank = field_validator("account_id", mode="before")(_blank_to_none)
+    _api_token_blank = field_validator("api_token", mode="before")(_blank_to_none)
+
+
+class EmbeddingSettings(BaseModel):
+    """The dense embedder: which provider is live, and every provider's credentials.
+
+    One block per provider rather than one shared `base_url`/`api_key` pair, so that
+    switching is `WORKBOOKLM_EMBEDDING__PROVIDER=cloudflare` and nothing else: the
+    Ollama URL and the Cloudflare token do not have to be swapped in and out of the
+    same two variables. `model` and `dimensions` fall back to the tables above when
+    blank, so they need setting only for a model the tables do not know.
+
+    Switching model changes the vector space, so everything already ingested has to
+    be re-embedded — `VectorStore` keeps one collection per notebook *per embedding*
+    (`embedding_fingerprint`), which turns a mismatch into an empty collection rather
+    than silently wrong neighbours, and `scripts/reembed_cli.py` re-enqueues the
+    sources.
+
+    `extra="forbid"` because the flat `WORKBOOKLM_EMBEDDING__BASE_URL` / `__API_KEY`
+    this class used to have would otherwise be ignored without a word, and a key
+    that silently stops working is worse than a boot error naming it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: EmbeddingProvider = "ollama"
+    model: str = ""
+    dimensions: int = 0
+
+    ollama: OllamaEmbeddingSettings = Field(default_factory=OllamaEmbeddingSettings)
+    openai: OpenAIEmbeddingSettings = Field(default_factory=OpenAIEmbeddingSettings)
+    cloudflare: CloudflareEmbeddingSettings = Field(default_factory=CloudflareEmbeddingSettings)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fill_model_and_dimensions(cls, data: object) -> object:
+        """Resolve a blank `model` / `dimensions` from the provider tables.
+
+        `mode="before"` because the settings are frozen: an after-validator cannot
+        assign, and resolving here means every reader sees plain `str` and `int` —
+        `settings.embedding.dimensions` is used in five places that should not each
+        re-derive it.
+        """
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        provider = data.get("provider") or "ollama"
+        model = data.get("model") or DEFAULT_EMBEDDING_MODELS.get(provider, "")
+        data["model"] = model
+        if not data.get("dimensions"):
+            known = EMBEDDING_DIMENSIONS.get((provider, model))
+            if known is None:
+                raise ValueError(
+                    f"embedding model {provider}/{model!r} has no known dimension; set "
+                    "WORKBOOKLM_EMBEDDING__DIMENSIONS or add it to EMBEDDING_DIMENSIONS"
+                )
+            data["dimensions"] = known
+        return data
+
+    @model_validator(mode="after")
+    def _require_active_credentials(self) -> "EmbeddingSettings":
+        """Fail at boot, not on the first ingest, when the live provider cannot work.
+
+        Only the active provider is checked: credentials for the others are allowed
+        to be blank, which is what lets them sit in .env unused.
+        """
+        if self.provider == "cloudflare" and not (
+            self.cloudflare.account_id and self.cloudflare.api_token
+        ):
+            raise ValueError(
+                "embedding.provider=cloudflare needs WORKBOOKLM_EMBEDDING__CLOUDFLARE__ACCOUNT_ID "
+                "and WORKBOOKLM_EMBEDDING__CLOUDFLARE__API_TOKEN"
+            )
+        return self
+
+    # The active provider's connection details, flattened into the loose parameters
+    # `EmbeddingService` takes. Properties rather than fields so they cannot drift
+    # from the provider blocks, and so every entry point maps them identically.
+
+    @property
+    def base_url(self) -> str | None:
+        match self.provider:
+            case "ollama":
+                return self.ollama.base_url
+            case "openai":
+                return self.openai.base_url
+            case "cloudflare":
+                return self.cloudflare.base_url
+
+    @property
+    def api_key(self) -> str | None:
+        match self.provider:
+            case "ollama":
+                return None
+            case "openai":
+                return self.openai.api_key
+            case "cloudflare":
+                return self.cloudflare.api_token
+
+    @property
+    def account_id(self) -> str | None:
+        return self.cloudflare.account_id if self.provider == "cloudflare" else None
 
 
 class SparseEmbeddingSettings(BaseModel):

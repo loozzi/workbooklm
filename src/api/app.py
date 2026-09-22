@@ -16,7 +16,7 @@ from api.routes import chat, chunks, health, me, notebooks, sources, usage
 from common.logging import configure_logging
 from common.tracing import configure_tracing
 from config import Settings, get_settings
-from rag.retrieval.embeddings import EmbeddingService
+from rag.retrieval.embeddings import EmbeddingService, embedding_fingerprint
 from rag.retrieval.sparse_encoder import SparseEncoder
 from rag.retrieval.vector_store import VectorStore
 from services.chat_answers import AnswerEngineProtocol, PlaceholderAnswerEngine
@@ -40,6 +40,9 @@ def _build_clients(app: FastAPI, settings: Settings) -> None:
         url=settings.qdrant.url,
         api_key=settings.qdrant.api_key,
         collection_prefix=settings.qdrant.collection_prefix,
+        embedding_tag=embedding_fingerprint(
+            settings.embedding.provider, settings.embedding.model, settings.embedding.dimensions
+        ),
     )
     app.state.storage = ObjectStorage(settings.storage)
     app.state.queue = QueueClient(settings.queue)
@@ -90,6 +93,8 @@ def _build_answer_engine(
         model=settings.embedding.model,
         base_url=settings.embedding.base_url,
         api_key=settings.embedding.api_key,
+        account_id=settings.embedding.account_id,
+        dimensions=settings.embedding.dimensions,
     )
     sparse_encoder = (
         SparseEncoder(
