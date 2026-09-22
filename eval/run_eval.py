@@ -518,7 +518,7 @@ async def run(args: argparse.Namespace) -> int:
     # and the reason to look at its traces is to compare two configs — which is a
     # different question from "why was this one answer slow?" and deserves not to be
     # mixed into the API's stream. Off unless tracing.enabled, like everywhere else.
-    configure_tracing(settings, service="eval")
+    configure_tracing(settings, service="eval", separate_project=True)
 
     embedding_service = EmbeddingService(
         provider=settings.embedding.provider,

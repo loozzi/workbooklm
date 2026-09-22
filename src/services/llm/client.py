@@ -76,7 +76,7 @@ class LLMClient:
         """
         started = perf_counter()
         try:
-            response = await self._model.ainvoke(messages, **kwargs)
+            response = await self._model.ainvoke(messages, **_named(operation, kwargs))
         # BaseException, not Exception: a request cancelled mid-call (a client that
         # disconnected) raises CancelledError, and the provider bills that call anyway.
         except BaseException as exc:
@@ -122,7 +122,7 @@ class LLMClient:
         # chunks, and re-implementing that sum here would be a second, worse copy.
         accumulated: AIMessageChunk | None = None
         try:
-            async for chunk in self._model.astream(messages, **kwargs):
+            async for chunk in self._model.astream(messages, **_named(operation, kwargs)):
                 accumulated = chunk if accumulated is None else accumulated + chunk
                 yield chunk
         # A consumer that stops iterating closes this generator, which arrives here as
@@ -191,3 +191,18 @@ class LLMClient:
                 self._sink.record(usage)
         except Exception:
             log.exception("llm.usage_record_failed", operation=operation, model=self._model_name)
+
+
+def _named(operation: Operation, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """The call's kwargs with LangChain's `run_name` set to the operation.
+
+    That name is what a tracer shows for the call: without it every span reads
+    `ChatOpenAI`, and a trace of one answer is three identical rows that have to be
+    opened one by one to tell the condense from the HyDE passage from the answer.
+    Set here because this is the one door every call goes through, so the span name
+    and the ledger's `operation` column can never disagree. A caller that already
+    chose a `run_name` keeps it.
+    """
+    config = dict(kwargs.get("config") or {})
+    config.setdefault("run_name", operation)
+    return {**kwargs, "config": config}

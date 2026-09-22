@@ -22,8 +22,9 @@ from pathlib import Path
 
 import structlog
 from arq import Retry
+from openinference.semconv.trace import SpanAttributes
 
-from common.tracing import operation_span
+from common.tracing import current_span, operation_span
 from config import Settings
 from models.ingestion_job import IngestionJob, IngestionJobStatus
 from models.source import Source, SourceStatus, SourceType
@@ -101,6 +102,15 @@ async def ingest_source(ctx, source_id: str) -> None:
 
         structlog.contextvars.bind_contextvars(notebook_id=str(source.notebook_id))
         log.info("ingest.started", source_type=source.source_type.value)
+        # The file or URL is what an ingest trace is looked up by, so it goes in the
+        # span's input — the column Phoenix lists traces by.
+        root_span = current_span()
+        root_span.set(
+            **{
+                SpanAttributes.INPUT_VALUE: source.filename,
+                "workbooklm.notebook_id": str(source.notebook_id),
+            }
+        )
 
         job_try = ctx.get("job_try", 1)
         # One row per attempt (D26), created here and updated in place as this
@@ -162,6 +172,7 @@ async def ingest_source(ctx, source_id: str) -> None:
             await source_repo.set_status(source, status=SourceStatus.PROCESSED)
             await ingestion_job_repo.finish(ingestion_job, status=IngestionJobStatus.COMPLETED)
             await db_session.commit()
+            root_span.set(**{SpanAttributes.OUTPUT_VALUE: f"{len(chunks)} chunks"})
             log.info(
                 "ingest.completed",
                 chunk_count=len(chunks),

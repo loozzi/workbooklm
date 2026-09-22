@@ -12,9 +12,12 @@ from opentelemetry import trace
 
 import common.tracing as tracing_module
 from common.tracing import (
+    TracedEmbeddingService,
+    TracedVectorStore,
     _otlp_endpoint,
     add_trace_context,
     configure_tracing,
+    current_span,
     operation_span,
 )
 from config import AuthSettings, Settings, TracingSettings
@@ -24,8 +27,10 @@ from config import AuthSettings, Settings, TracingSettings
 def _unconfigured():
     """Tracing is a process-wide global; a test that flips it must put it back."""
     tracing_module._configured = False
+    tracing_module._service = None
     yield
     tracing_module._configured = False
+    tracing_module._service = None
 
 
 def settings(**tracing) -> Settings:
@@ -84,9 +89,17 @@ def test_enabling_it_registers_once_however_often_it_is_called(phoenix):
 # ── what reaches Phoenix ─────────────────────────────────────────────────────
 
 
-def test_the_process_role_becomes_the_project_so_two_processes_stay_apart(phoenix):
+def test_api_and_worker_share_one_project(phoenix):
+    """An answer and the ingest behind its chunks are read side by side."""
     configure_tracing(settings(enabled=True, project_name="wb"), service="worker")
-    assert phoenix[0]["project_name"] == "wb-worker"
+    assert phoenix[0]["project_name"] == "wb"
+
+
+def test_a_separate_project_is_opt_in(phoenix):
+    configure_tracing(
+        settings(enabled=True, project_name="wb"), service="eval", separate_project=True
+    )
+    assert phoenix[0]["project_name"] == "wb-eval"
 
 
 def test_the_endpoint_and_key_are_passed_never_read_from_the_environment(monkeypatch, phoenix):
@@ -208,3 +221,120 @@ def test_the_span_is_current_inside_the_block_and_gone_after(monkeypatch):
     with operation_span("chat.answer"):
         assert trace.get_current_span().get_span_context().is_valid
     assert not trace.get_current_span().get_span_context().is_valid
+
+
+# ── one trace per unit of work: the root's input/output and the wrapped calls ──
+
+
+@pytest.fixture
+def spans(monkeypatch):
+    """Finished spans, recorded in memory by a real SDK provider."""
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "get_tracer", lambda _name: provider.get_tracer("t"))
+    return exporter
+
+
+def by_name(exporter) -> dict:
+    return {span.name: span for span in exporter.get_finished_spans()}
+
+
+def test_a_captured_root_is_annotated_even_after_a_child_became_current(spans):
+    """The output is known at the end, when a child span may be the current one."""
+    with operation_span("chat.answer"):
+        root = current_span()
+        root.set(**{"input.value": "why?", "absent": None})
+        with operation_span("retrieve"):
+            root.set(**{"output.value": "because"})
+
+    finished = by_name(spans)
+    assert finished["chat.answer"].attributes["input.value"] == "why?"
+    assert finished["chat.answer"].attributes["output.value"] == "because"
+    assert "absent" not in finished["chat.answer"].attributes
+    assert "output.value" not in finished["retrieve"].attributes
+
+
+class FakeEmbeddings:
+    def __init__(self) -> None:
+        self.synced = False
+
+    async def aembed(self, text, dimension):
+        return [0.0] * dimension
+
+    async def abatch_embed(self, texts, dimension):
+        return [[0.0] * dimension for _ in texts]
+
+    def embed(self, text, dimension):
+        self.synced = True
+        return [0.0] * dimension
+
+
+async def test_embedding_calls_become_child_embedding_spans(spans):
+    embedder = TracedEmbeddingService(FakeEmbeddings(), model_name="bge-m3")
+
+    with operation_span("chat.answer"):
+        assert await embedder.aembed("q", dimension=2) == [0.0, 0.0]
+        assert len(await embedder.abatch_embed(["a", "b"], dimension=2)) == 2
+
+    finished = by_name(spans)
+    root = finished["chat.answer"]
+    for name in ("embed", "embed.batch"):
+        span = finished[name]
+        assert span.parent.span_id == root.context.span_id
+        assert span.attributes["openinference.span.kind"] == "EMBEDDING"
+        assert span.attributes["embedding.model_name"] == "bge-m3"
+    assert finished["embed"].attributes["embedding.embeddings.0.embedding.text"] == "q"
+    assert finished["embed.batch"].attributes["workbooklm.embedding.text_count"] == 2
+
+
+async def test_an_ingest_sized_batch_is_counted_not_exported(spans):
+    embedder = TracedEmbeddingService(FakeEmbeddings(), model_name="m")
+
+    await embedder.abatch_embed([f"chunk {i}" for i in range(50)], dimension=2)
+
+    attributes = by_name(spans)["embed.batch"].attributes
+    assert attributes["workbooklm.embedding.text_count"] == 50
+    assert not any(key.endswith("embedding.text") for key in attributes)
+
+
+def test_untraced_methods_pass_straight_through():
+    inner = FakeEmbeddings()
+    TracedEmbeddingService(inner, model_name="m").embed("x", 2)
+    assert inner.synced
+
+
+class FakeStore:
+    def collection_name(self, notebook_id):
+        return f"notebook_{notebook_id}__tag"
+
+    async def search(self, notebook_id, **kwargs):
+        return ["hit", "hit"]
+
+    async def upsert_chunks(self, notebook_id, chunks, vectors, sparse_vectors=None):
+        self.upserted = len(chunks)
+
+    async def ping(self):
+        return True
+
+
+async def test_vector_store_calls_become_spans_and_the_rest_passes_through(spans):
+    inner = FakeStore()
+    store = TracedVectorStore(inner)
+
+    results = await store.search(notebook_id="n", query_vector=[1.0], limit=5)
+    await store.upsert_chunks(notebook_id="n", chunks=[1, 2, 3], vectors=[[0.0]] * 3)
+
+    assert results == ["hit", "hit"]
+    assert inner.upserted == 3
+    assert await store.ping() is True
+    finished = by_name(spans)
+    search = finished["qdrant.search"].attributes
+    assert search["workbooklm.qdrant.legs"] == "dense"
+    assert search["workbooklm.qdrant.result_count"] == 2
+    assert search["workbooklm.qdrant.collection"] == "notebook_n__tag"
+    assert finished["qdrant.upsert"].attributes["workbooklm.qdrant.point_count"] == 3

@@ -119,7 +119,16 @@ class RagAnswerEngine:
         embedding_service: EmbeddingService,
         vector_store: VectorStore,
         sparse_encoder: SparseEncoder | None = None,
+        verification_embedding_service: EmbeddingService | None = None,
     ) -> None:
+        """
+        Args:
+            verification_embedding_service: What the citation verifier embeds with;
+                defaults to `embedding_service`. It must be the same model — it
+                exists only so the entry point can hand in a differently *named*
+                wrapper, and a trace can tell the verifier's embedding calls from
+                retrieval's (`TracedEmbeddingService`).
+        """
         self._settings = settings
         self._chat_model = chat_model
         self._embedding_service = embedding_service
@@ -130,7 +139,7 @@ class RagAnswerEngine:
         # Built once: it holds the embedding service and two numbers, and nothing
         # about it is per-answer.
         self._verifier = CitationVerifier(
-            embedding_service,
+            verification_embedding_service or embedding_service,
             embedding_dimension=settings.embedding.dimensions,
             similarity_threshold=settings.inference.verification_threshold,
         )

@@ -21,9 +21,11 @@ from dataclasses import dataclass, field, replace
 from typing import Protocol
 
 import structlog
+from openinference.semconv.trace import SpanAttributes
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from common.tracing import current_span
 from models.chat import ChatRole, ChatSession
 from models.source import Source
 from rag.generation.titler import fallback_title
@@ -177,6 +179,17 @@ def build_producer(
 
     async def produce(stop: StopSignal) -> AsyncIterator[tuple[str, dict]]:
         started = time.perf_counter()
+        # `ChatRunner`'s `chat.answer`, captured now while it is still the current
+        # span: the question and the final text are known only here, and they are
+        # what Phoenix lists a trace by (see `SpanHandle`).
+        root_span = current_span()
+        root_span.set(
+            **{
+                SpanAttributes.INPUT_VALUE: question,
+                "workbooklm.session_id": str(session_id),
+                "workbooklm.notebook_id": str(notebook_id),
+            }
+        )
         text_parts: list[str] = []
         citations: list[CitationDraft] = []
         verdicts: dict[int, tuple[float, bool]] = {}
@@ -197,6 +210,7 @@ def build_producer(
         async def persist() -> list[tuple[str, dict]]:
             """Save the answer as it stands; return the events that announce it."""
             nonlocal message_id, title, stopped
+            root_span.set(**{SpanAttributes.OUTPUT_VALUE: "".join(text_parts).strip()})
             settled = await _settle_title(title_task, question) if title_task else None
             # Read once, here: Stop pressed while citations are being scored ends
             # the run early but did not cut the text short, and `done` must agree

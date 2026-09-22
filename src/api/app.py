@@ -14,7 +14,7 @@ from api.dependencies import managed_clients
 from api.errors import register_error_handlers
 from api.routes import chat, chunks, health, me, notebooks, sources, usage
 from common.logging import configure_logging
-from common.tracing import configure_tracing
+from common.tracing import TracedEmbeddingService, TracedVectorStore, configure_tracing
 from config import Settings, get_settings
 from rag.retrieval.embeddings import EmbeddingService, embedding_fingerprint
 from rag.retrieval.sparse_encoder import SparseEncoder
@@ -106,11 +106,19 @@ def _build_answer_engine(
         if settings.sparse_embedding.enabled
         else None
     )
+    # Wrapped so the query embedding, the verifier's embeddings and each Qdrant search
+    # appear as spans inside the answer's trace — see `TracedEmbeddingService`. The
+    # wrappers change no result; with tracing off their spans are no-ops.
     return RagAnswerEngine(
         settings=settings,
         chat_model=chat_model,
-        embedding_service=embedding_service,
-        vector_store=vector_store,
+        embedding_service=TracedEmbeddingService(
+            embedding_service, model_name=settings.embedding.model
+        ),
+        vector_store=TracedVectorStore(vector_store),
+        verification_embedding_service=TracedEmbeddingService(
+            embedding_service, model_name=settings.embedding.model, span_name="verify.embed"
+        ),
         sparse_encoder=sparse_encoder,
     )
 

@@ -148,6 +148,11 @@ These are rules, not preferences (`docs/software-architecture.md` §10):
   single trace (`chat.answer` in `ChatRunner._run`, `ingest.source` in the worker); it is a
   no-op when tracing is off and works in both `with` and `async with`. Phoenix's endpoint and
   key are passed from `Settings`, never read by `phoenix.otel` from its own env vars.
+  Embeddings and Qdrant are not LangChain calls, so the entry points hand `rag/` a
+  `TracedEmbeddingService` / `TracedVectorStore` instead — same methods, one span each — and
+  `LLMClient` names every LLM span after its `operation`. `current_span()` lets the producer
+  put the question and the answer on the `chat.answer` root. API and worker export to one
+  Phoenix project (`workbooklm.service` tells them apart); eval keeps its own (D39).
 - `src/services/identity.py` — the word "Firebase" stays in this file. `DevIdentityVerifier` accepts
   `dev:<email>` (and `dev-expired:<email>` to test the refresh path), which is what keeps the suite
   and CLIs free of a network and a Firebase project.
