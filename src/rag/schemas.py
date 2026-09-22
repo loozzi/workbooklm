@@ -603,13 +603,29 @@ class TokenEvent(BaseModel):
 class CitationEvent(BaseModel):
     type: Literal["citation"] = "citation"
     citation: Citation
+    # True when a `CitationVerifiedEvent` for the same `index` will follow. The
+    # citation is sent the moment the text is finished, before its score is in, so
+    # the UI can draw the chip — and let the user move on — without waiting for the
+    # verifier; `verified=False` on a pending citation means "not yet", not "failed".
+    pending: bool = False
+
+
+class CitationVerifiedEvent(BaseModel):
+    """The same citation again, with `confidence` and `verified` filled in.
+
+    The whole citation rather than just the two numbers: a consumer replaces by
+    `index`, and a partial update is one it has to merge.
+    """
+
+    type: Literal["citation_verified"] = "citation_verified"
+    citation: Citation
 
 
 # What `GenerationService` yields while streaming. A tagged union rather than one
-# model with three optional payloads, so a handler that forgets a branch fails at
-# the match instead of reading a None. `done` is deliberately not here: only the
-# caller that persisted the message knows its id (services/chat_answers.py).
-AnswerStreamEvent = StatusEvent | TokenEvent | CitationEvent
+# model with optional payloads, so a handler that forgets a branch fails at the
+# match instead of reading a None. `done` is deliberately not here: only the caller
+# that persisted the message knows its id (services/chat_answers.py).
+AnswerStreamEvent = StatusEvent | TokenEvent | CitationEvent | CitationVerifiedEvent
 
 
 class GenerationConfig(BaseModel):

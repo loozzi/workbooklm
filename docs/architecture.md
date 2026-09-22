@@ -1,10 +1,26 @@
 # WorkbookLM — Architecture Detail Document
 
-> **Version:** 1.7
+> **Version:** 1.15
 > **Author:** Nguyen Quang Thao
 > **Date:** September 2026
 > **Parent Document:** WorkbookLM Project Proposal v1.1
 > **Status:** Living Document
+
+> **Changelog v1.15** — `POST /notebooks/{id}/chat` accepts an optional `source_ids` subset, passed through `build_producer` to `RetrievalPipeline.aretrieve` (§6.2, D29); an empty list is `422`. The web UI ticks sources in the sources panel and sends the selection with each question.
+
+> **Changelog v1.14** — Usage is readable: `GET /notebooks/{id}/usage` (totals, `by_operation`, `by_session`) and the new `GET /me/usage` (totals, `by_notebook`, `by_operation`), both read by `LlmUsageReader` in `repo/llm_calls.py` (§6.1–6.2). The report nests its totals under `totals` and adds token sums. `llm_calls` gains `session_id` (§4.1), written by the chat path on success and failure alike and backfilled from `message_id`. Spend in a deleted notebook or chat is reported under a `null` key rather than dropped. `/admin/usage` and `cost_tracking_enabled` remain unimplemented.
+
+> **Changelog v1.13** — `chat_sessions.updated_at` is documented (§4.1) and now means "last active": appending a message bumps it, so the session list, ordered by it, puts the chat just used on top. Migration `85a525fc86dd` backfills existing sessions from their newest message.
+
+> **Changelog v1.12** — A question whose run failed keeps its row but no longer reaches the model: the history handed to `RetrievalPipeline` and generation is answered turns only, so a failed question — or one whose answer was stopped before its first token — is left out with it (§6.2). A session is now titled by its first *answered* question rather than the one at `position == 1`, so a session whose first run failed is still named (D37).
+
+> **Changelog v1.11** — Added `GET /notebooks/{id}/chunks?ids=…` (§6.1–6.2): the passages behind a citation's chunk ids, read with `VectorStore.get_chunks` — a `scroll` whose filter carries the notebook scope and the IDs together, so the D29 rule covers reads by id as well as searches (§4.2).
+
+> **Changelog v1.10** — The `llm_calls` ledger exists (§4.1): model `LlmCall`, migration `add_llm_calls`, and `LlmCallRepository.add_many`. The chat path persists every LLM call of an answer — including the session `title` call — linked to `notebook_id`, `user_id` and `message_id`, in its own transaction after the answer commits; a failed run still writes the calls it made (§8.3). `GET /notebooks/{id}/usage` and the `cost_tracking_enabled` setting remain unimplemented.
+
+> **Changelog v1.9** — `POST /notebooks/{id}/add-url` is implemented as specified (§6.2, D22–D24): `SourceIntakeService.accept_url` validates, normalizes and dedupes the URL and writes a `pending` web row for the worker to fetch. Validation now also refuses credentials in the URL and applies the 500-character cap after normalization; the trailing-slash and query-sort rules are spelled out for a bare `/` and repeated keys. `GET /sources/{id}/download` returns `409 SOURCE_UNAVAILABLE` for a web source not fetched yet.
+
+> **Changelog v1.8** — Chat sessions are titled automatically: the first question's thread carries a new `title` SSE event before `done`, produced by one `title` LLM call run alongside the answer and persisted to `chat_sessions.title` (§6.2, D37). New `title` ledger operation (§4.1, §8.3). `POST /notebooks/{id}/chat` now rejects a `session_id` belonging to another notebook with `404 CHAT_SESSION_NOT_FOUND` (§6.2).
 
 > **Changelog v1.7** — Every chunk carries `char_start`/`char_end` into `LoadedDocument.canonical()`, recorded while it is cut, from both chunkers (§5.1; `evaluation.md` §3.1). `_select_chunker` now returns `StructuralChunker` for pdf and web (§5.1); `VectorStore.delete_source` trims a re-ingested source's leftover points after the upsert (§4.2, D32). A pdf/web chunk that no heading governs has `section_path == [document.title]` rather than `[]`, and `validate_chunk` rejects an empty path for those two types (D31); `PdfLoader` falls back to the filename for its title. Tables are chunked inside `StructuralChunker` rather than by a composed `TableChunker` (§5.1, D30): a TABLE block is always its own chunk, captioned by its `section_path`, and an oversized one is cut by row with the header repeated on every piece (`chunkers/table.py::split_table`). `StructuralChunker` now serves both pdf and web.
 
@@ -351,6 +367,7 @@ A dedicated `url` column would be NULL for two of the three source types and wou
 | notebook_id | UUID | FK → notebooks.id, NOT NULL | |
 | title | VARCHAR(255) | NULLABLE | Auto-generated from first message or user-set |
 | created_at | TIMESTAMP(tz) | NOT NULL, default now() | |
+| updated_at | TIMESTAMP(tz) | NOT NULL, auto-update | "Last active": bumped by every message appended to the session (`ChatRepository._append`) as well as by a rename, because the column's `onupdate` alone fires only when the session row itself is written. The session list is ordered by it, newest first |
 
 #### chat_messages
 
@@ -403,8 +420,9 @@ The cost ledger. One row per attempted call to a text-generating model, written 
 | user_id | UUID | FK → users.id, NULLABLE, ON DELETE SET NULL | Who the spend is attributable to. Null for CLI and eval calls. SET NULL for the same reason as `notebook_id` — spend history outlives the account |
 | notebook_id | UUID | FK → notebooks.id, NULLABLE, ON DELETE SET NULL | Null for calls made outside a notebook (CLI, eval). Set null rather than cascade — spend history outlives the notebook it was spent on |
 | message_id | UUID | FK → chat_messages.id, NULLABLE, ON DELETE SET NULL | Set on the Q&A read path |
+| session_id | UUID | FK → chat_sessions.id, NULLABLE, ON DELETE SET NULL, indexed | The chat the call was spent in. Its own column rather than reached through `message_id`: a failed run has no message, yet its calls belong to the chat, and per-chat usage (`GET /notebooks/{id}/usage`) counts them |
 | job_id | UUID | FK → ingestion_jobs.id, NULLABLE, ON DELETE SET NULL | Set for calls made inside a worker job |
-| operation | VARCHAR(32) | NOT NULL | `condense_query` \| `query_rewrite` \| `hyde` \| `generate` \| `summarize` \| `deep_search` \| `graph_extract` *(P8)* \| `judge` *(eval)* |
+| operation | VARCHAR(32) | NOT NULL | `condense_query` \| `query_rewrite` \| `hyde` \| `generate` \| `summarize` \| `title` \| `deep_search` \| `graph_extract` *(P8)* \| `judge` *(eval)* |
 | provider | VARCHAR(32) | NOT NULL | `openai` \| `anthropic` \| `ollama` |
 | model | VARCHAR(100) | NOT NULL | Exact model string sent to the provider |
 | input_tokens | INTEGER | NOT NULL, default 0 | |
@@ -469,7 +487,7 @@ sparse_vectors_config={
 
 **Payload indexes:** `notebook_id` and `source_id`, both `PayloadSchemaType.UUID` (Qdrant ≥ 1.11). `ensure_collection` creates them on every call rather than only on creation, so a collection made before they existed gains them on its next ingest; re-creating an existing index is a no-op on the server.
 
-**Scoping (D29):** every search carries `must: [notebook_id == <id>]`, plus `source_id ∈ source_ids` when a subset is requested, on every leg — the dense query, the sparse query, and each RRF prefetch as well as the fused query. The collection already isolates the notebook (D7); the filter is the second layer, so a wrongly resolved collection returns nothing rather than another notebook's chunks. Results are never filtered afterwards in Python: asking Qdrant for 10 and dropping 7 would return 3, and nothing downstream could tell a thin answer from a thin notebook. `source_ids=[]` selects nothing and returns no chunks without querying.
+**Scoping (D29):** every read — each search, and `get_chunks`, the read by point ID behind `GET /notebooks/{id}/chunks` — carries the notebook filter inside Qdrant. Every search carries `must: [notebook_id == <id>]`, plus `source_id ∈ source_ids` when a subset is requested, on every leg — the dense query, the sparse query, and each RRF prefetch as well as the fused query. The collection already isolates the notebook (D7); the filter is the second layer, so a wrongly resolved collection returns nothing rather than another notebook's chunks. Results are never filtered afterwards in Python: asking Qdrant for 10 and dropping 7 would return 3, and nothing downstream could tell a thin answer from a thin notebook. `source_ids=[]` selects nothing and returns no chunks without querying.
 
 ### 4.3 Object Storage Layout
 
@@ -1266,10 +1284,12 @@ All routes are prefixed with `/api/v1`. Every route requires `Authorization: Bea
 | PATCH | `/chat/sessions/{id}` | owner | Rename a conversation | 200 + ChatSession |
 | DELETE | `/chat/sessions/{id}` | owner | Delete a conversation; messages, citations and their chunks cascade in Postgres. Nothing to do in Qdrant or MinIO — a transcript owns no chunks and no bytes | 204 |
 | GET | `/notebooks/{id}/chat/cited-sources` | owner | Which sources the notebook's answers lean on, most cited first (D34) | 200 + Page[{source_id, times_cited}] |
+| GET | `/notebooks/{id}/chunks?ids=…` | owner | The passages behind a citation's chunk ids (1–20), read from Qdrant and scoped to the notebook inside it | 200 + `{items: Chunk[]}` |
 | POST | `/notebooks/{id}/summary` | owner | Generate notebook summary (SSE stream) | 200 + SSE stream |
 | POST | `/notebooks/{id}/deep-search` | owner | Search the web for sources | 200 + SearchResult[] |
 | POST | `/notebooks/{id}/deep-search/ingest` | owner | Ingest selected search results | 202 + Source[] |
-| GET | `/notebooks/{id}/usage` | owner | LLM token and cost totals for the notebook | 200 + UsageReport |
+| GET | `/notebooks/{id}/usage` | owner | LLM token and cost totals for the notebook, by operation and by chat | 200 + NotebookUsageReport |
+| GET | `/me/usage` | user | The caller's LLM spend, by notebook (deleted notebooks in one `null` bucket) and by operation | 200 + AccountUsageReport |
 | GET | `/admin/users` | admin | List users with notebook and spend totals | 200 + AdminUser[] |
 | PATCH | `/admin/users/{id}` | admin | Set `role` and/or `is_active` | 200 + AdminUser |
 | GET | `/admin/notebooks` | admin | All notebooks, with owner | 200 + AdminNotebook[] |
@@ -1322,7 +1342,7 @@ Two fields, deliberately. The row is not finished — `chunk_count`, `metadata_j
 
 A separate path rather than a second body shape on `/sources` (D22), and `source_type` is not a field: this endpoint produces `web` sources and nothing else, so accepting the value would only create a way for a client to contradict the path it called.
 
-**What this request does not do: fetch the page.** It validates the scheme (`http`/`https`), that the URL parses and has a host, that it is ≤ 500 characters, and the per-notebook source cap; then it normalizes the URL, hashes it, writes a `pending` row and enqueues. Everything else about the URL is unknown until the worker runs, and a fetch failure is reported the way every other ingestion failure is — `status = failed` with an `error_message` — not as a synchronous error here. An earlier draft (UC-1b step 4) sent a `HEAD` request with a 5s timeout to check reachability: it was dropped because it puts a third-party network call in a request path, fetches the site twice, opens the SSRF surface inside the API process instead of the worker, and still cannot promise the page is reachable a second later when the job actually runs.
+**What this request does not do: fetch the page.** It validates the scheme (`http`/`https`), that the URL parses and has a host and a valid port, that it carries no username or password (the URL becomes the source's visible name, and stripping credentials silently would fetch a different page than the one meant), that it is ≤ 500 characters both as submitted and after normalization (the length of `sources.filename`), and the per-notebook source cap; then it normalizes the URL, hashes it, writes a `pending` row and enqueues. Everything else about the URL is unknown until the worker runs, and a fetch failure is reported the way every other ingestion failure is — `status = failed` with an `error_message` — not as a synchronous error here. An earlier draft (UC-1b step 4) sent a `HEAD` request with a 5s timeout to check reachability: it was dropped because it puts a third-party network call in a request path, fetches the site twice, opens the SSRF surface inside the API process instead of the worker, and still cannot promise the page is reachable a second later when the job actually runs.
 
 **URL normalization.** This is the string `content_hash` is computed over (D23), and therefore the exact definition of "this link is already in the notebook":
 
@@ -1331,13 +1351,15 @@ A separate path rather than a second body shape on `/sources` (D22), and `source
 | Lowercase the scheme and host | `HTTPS://Example.COM/a` → `https://example.com/a` |
 | Drop the default port | `https://example.com:443/a` → `https://example.com/a` |
 | Drop the fragment | `.../article#section-2` → `.../article` |
-| Strip one trailing slash from a non-empty path | `.../article/` → `.../article` |
+| Strip one trailing slash from a non-empty path (a bare `/` becomes empty) | `.../article/` → `.../article`; `https://example.com/` → `https://example.com` |
 | Drop known tracking parameters (`utm_*`, `fbclid`, `gclid`, `mc_eid`) | `?utm_source=x&id=7` → `?id=7` |
-| Sort the remaining query parameters | `?b=2&a=1` → `?a=1&b=2` |
+| Sort the remaining query parameters by key, stably (a repeated key keeps its order) | `?b=2&a=1` → `?a=1&b=2`; `?a=2&a=1` unchanged |
 
 The rest of the query string is kept: on a large part of the web, `?id=7` *is* the document. Note what normalization does **not** attempt — following redirects, resolving `www.`, or comparing page content. Two URLs that differ after these rules are two sources, even if they serve the same article (D23).
 
-**Errors:** `409 SOURCE_DUPLICATE` (this link is already in the notebook), `422 SOURCE_INVALID_URL`, `422 SOURCE_LIMIT_REACHED`.
+**Errors:** `409 SOURCE_DUPLICATE` (this link is already in the notebook), `422 SOURCE_INVALID_URL` (the message says which rule failed), `422 SOURCE_LIMIT_REACHED`.
+
+Until the worker has fetched and archived the page, the source has a reserved `storage_key` and no object: `GET /sources/{id}/download` answers `409 SOURCE_UNAVAILABLE` for it rather than signing a URL to nothing. Implemented by `SourceIntakeService.accept_url` and `normalize_url` in `services/sources.py`.
 
 #### POST /notebooks/{id}/chat
 
@@ -1347,9 +1369,17 @@ that asked for it (D35), so this returns the thread to read and nothing else.
 ```json
 {
   "message": "What are the key architectural decisions?",
-  "session_id": "uuid | null"
+  "session_id": "uuid | null",
+  "source_ids": ["uuid", "..."]
 }
 ```
+
+`source_ids` is optional: omitted or `null` answers from every source of the notebook;
+a list scopes retrieval to those sources, applied inside Qdrant on every leg (D29). An
+empty list is `422` — it would retrieve nothing. Ids are not checked against the
+notebook: the Qdrant filter carries `notebook_id` too, so a foreign id matches nothing.
+The selection is per question, not stored on the session; the web UI keeps it per
+notebook in the browser and sends it with each question.
 
 **Response (202):**
 
@@ -1361,7 +1391,21 @@ that asked for it (D35), so this returns the thread to read and nothing else.
 ```
 
 The question is committed before the run starts, so a client that refreshes
-immediately sees what it asked rather than an empty session.
+immediately sees what it asked rather than an empty session. The flip side is that a
+run which fails leaves that question with no answer after it. The row stays — the user
+did ask it, and `GET /chat/sessions/{id}/messages` returns it as it is — but the history
+the next run hands the model holds answered turns only: an unanswered question, or one
+whose answer was stopped before its first token, is left out together with that empty
+answer. Kept in, it would read as two questions in a row, and the condenser would fold
+the dead one into the live one.
+
+A session's first answered question also names it: the thread carries a `title` event before
+`done` (below, D37). The response itself never waits for the title.
+
+`session_id` must name a session of **this** notebook. One owned by the caller in
+another notebook is `404 CHAT_SESSION_NOT_FOUND`, the same as a session that does not
+exist — continuing it here would retrieve from one corpus and write the turn into
+another notebook's history.
 
 #### GET /chat/threads/{thread_id}/events
 
@@ -1388,21 +1432,42 @@ data: {"text": " key"}
 
 id: 1728044103100-0
 event: citation
-data: {"index": 1, "claim": "The system uses event-driven architecture", "source_chunk_ids": ["chunk_uuid"], "source_ids": ["source_uuid"], "source_id": "source_uuid", "confidence": 0.92, "verified": true}
+data: {"index": 1, "claim": "The system uses event-driven architecture", "source_chunk_ids": ["chunk_uuid"], "source_ids": ["source_uuid"], "source_id": "source_uuid", "confidence": 0.0, "verified": false, "pending": true}
+
+id: 1728044103120-0
+event: answered
+data: {"session_id": "uuid", "message_id": "uuid"}
+
+id: 1728044103150-0
+event: title
+data: {"session_id": "uuid", "title": "Key architectural decisions"}
+
+id: 1728044103160-0
+event: status
+data: {"stage": "verifying"}
+
+id: 1728044103180-0
+event: citation_verified
+data: {"index": 1, "claim": "The system uses event-driven architecture", "source_chunk_ids": ["chunk_uuid"], "source_ids": ["source_uuid"], "source_id": "source_uuid", "confidence": 0.92, "verified": true, "pending": false}
 
 id: 1728044103200-0
 event: done
 data: {"session_id": "uuid", "message_id": "uuid", "generation_time_ms": 3200, "model_name": "gpt-4o-mini", "chunks_used_count": 5}
 ```
 
-**The five events.** A client that handles these handles every answer.
+**The eight events.** A client that handles these handles every answer. A client
+that ignores `answered` and `citation_verified` still works: it reads every citation
+as unverified until `done`, then reloads the message with its scores.
 
 | Event | Payload | Meaning |
 |---|---|---|
-| `status` | `{"stage": "retrieving" \| "generating"}` | Progress, for a UI that wants to say what is happening. Optional and repeatable; never required to appear |
+| `status` | `{"stage": "retrieving" \| "generating" \| "verifying"}` | Progress, for a UI that wants to say what is happening. Optional and repeatable; never required to appear |
 | `token` | `{"text": "..."}` | One piece of the answer. Concatenate in order; the text includes its own spacing |
-| `citation` | `{"index", "claim", "source_chunk_ids", "source_ids", "source_id", "confidence", "verified"}` | One claim and what supports it. `index` is the `[n]` marker in the answer text, and there is exactly one citation per marker — a marker two sentences use is one citation naming both. `source_ids` is parallel to `source_chunk_ids` (chunk *i* came from source *i*), because a claim can rest on chunks from two documents; `source_id` stays as the one thing to link to. Stored relationally (D34) |
-| `done` | `{"session_id", "message_id", "generation_time_ms", "model_name", "chunks_used_count", "stopped"}` | Terminal. The answer is persisted; `message_id` names a row `GET /chat/sessions/{id}/messages` will return. `stopped` is true when the user pressed Stop — the text is what had been generated by then |
+| `citation` | `{"index", "claim", "source_chunk_ids", "source_ids", "source_id", "confidence", "verified"}` | One claim and what supports it. `index` is the `[n]` marker in the answer text, and there is exactly one citation per marker — a marker two sentences use is one citation naming both. `source_ids` is parallel to `source_chunk_ids` (chunk *i* came from source *i*), because a claim can rest on chunks from two documents; `source_id` stays as the one thing to link to. Stored relationally (D34). `pending: true` means a `citation_verified` for this `index` follows, and `verified: false` means "not scored yet" until it does |
+| `answered` | `{"session_id", "message_id"}` | The text and the citations are final and persisted — sent after the last `citation`, before verification finishes. Not terminal, but a client may treat the answer as finished here: re-enable the composer, stop the typing indicator. A follow-up asked now sees this answer in its history. Exactly once per successful answer, before any `citation_verified` |
+| `citation_verified` | the `citation` payload, with `confidence`/`verified` filled in and `pending: false` | Replaces the `citation` with the same `index`. The embeddings behind it were started while the answer streamed, so most land right after `answered`. The score is written to `chat_citations` before `done` |
+| `title` | `{"session_id", "title"}` | At most once per session: on the thread of the session's first answered question, right after `answered`, when the session had no title. The title is already persisted, so `GET /notebooks/{id}/chat/sessions` returns it too. Generated by one `title` LLM call made alongside the answer; if that call fails or takes longer than 10 s after the answer ends, the title is the question cut to 60 characters. Not sent when the session was created with a title, or renamed while the answer streamed (D37) |
+| `done` | `{"session_id", "message_id", "generation_time_ms", "model_name", "chunks_used_count", "stopped"}` | Terminal. The answer and its citation scores are persisted; `message_id` names a row `GET /chat/sessions/{id}/messages` will return. `stopped` is true when the user pressed Stop before the text was finished — the text is what had been generated by then. Stop pressed after `answered` ends the run with `stopped: false` and leaves unscored citations unverified. A failure after `answered` still ends in `done`, never `error` |
 | `error` | `{"message": "..."}` | Terminal. The run failed, was cancelled by a shutdown, or ended without completing |
 
 #### DELETE /chat/threads/{thread_id}
@@ -1473,9 +1538,55 @@ them as events.
 }
 ```
 
+#### GET /notebooks/{id}/chunks
+
+The passage behind a citation. Citations store Qdrant point IDs, not text (D34 — the
+text lives in Qdrant under exactly those IDs), so this is the read that turns
+`chunks[].chunk_id` from `GET /chat/sessions/{id}/messages`, or `source_chunk_ids`
+from a `citation` event, back into what the claim rests on.
+
+Query: `ids` repeated, 1–20 UUIDs (`?ids=…&ids=…`). More or none is `422`.
+
+**Response (200):**
+
+```json
+{
+  "items": [
+    {
+      "chunk_id": "uuid",
+      "source_id": "uuid",
+      "source_type": "pdf",
+      "chunk_index": 12,
+      "text": "HNSW builds a layered proximity graph…",
+      "section_path": ["Vector databases", "Indexing"],
+      "page_number": 4,
+      "url": null
+    }
+  ]
+}
+```
+
+Items come back in the order asked for. An ID with no point is **absent**, not an
+error: its source was deleted, or re-ingested into fewer chunks (D32) — the citation
+outlives its passage, and the client shows the claim alone. Note the converse too: a
+re-ingest that produces the same `chunk_index` overwrites the point in place (D4), so
+an old citation reads the *current* text at that index.
+
+Scoping follows D29: `VectorStore.get_chunks` is a `scroll` whose filter carries the
+notebook condition and a `HasIdCondition` together, never `retrieve(ids)` followed by
+a check in Python. An ID from another notebook therefore reads nothing — the same
+empty answer as an ID that never existed — and a notebook with no collection yet
+returns `{"items": []}`. No vectors and no `char_start`/`char_end` are returned; they
+serve retrieval and evaluation, not a reader.
+
+**Errors:** `401`, `404 NOTEBOOK_NOT_FOUND`, `422` (no `ids`, more than 20, or not UUIDs).
+
 #### GET /notebooks/{id}/usage
 
-Aggregates the `llm_calls` ledger (§4.1) for one notebook. Query params: `since` and `until` (ISO 8601; default is notebook creation → now).
+Aggregates the `llm_calls` ledger (§4.1) for one notebook. Query params: `since`
+(inclusive) and `until` (exclusive), ISO 8601; a timestamp without an offset is read as
+UTC. Only a bound the caller sends filters rows; an omitted one is echoed in `window`
+as the notebook's creation or now. `since >= until` is `422 USAGE_INVALID_WINDOW`.
 
 **Response (200):**
 
@@ -1483,18 +1594,45 @@ Aggregates the `llm_calls` ledger (§4.1) for one notebook. Query params: `since
 {
   "notebook_id": "uuid",
   "window": {"since": "2026-08-01T00:00:00Z", "until": "2026-08-17T00:00:00Z"},
-  "total_calls": 128,
-  "total_cost_usd": "0.412300",
-  "unpriced_calls": 0,
+  "totals": {"calls": 128, "input_tokens": 491800, "output_tokens": 50500, "cost_usd": "0.412300", "unpriced_calls": 0},
   "by_operation": [
-    {"operation": "generate",      "calls": 62, "input_tokens": 388400, "output_tokens": 41200, "cost_usd": "0.331900"},
-    {"operation": "query_rewrite", "calls": 62, "input_tokens":  12400, "output_tokens":  3100, "cost_usd": "0.004700"},
-    {"operation": "summarize",     "calls":  4, "input_tokens":  91000, "output_tokens":  6200, "cost_usd": "0.075700"}
+    {"operation": "generate",       "calls": 62, "input_tokens": 388400, "output_tokens": 41200, "cost_usd": "0.331900", "unpriced_calls": 0},
+    {"operation": "condense_query", "calls": 62, "input_tokens":  12400, "output_tokens":  3100, "cost_usd": "0.004700", "unpriced_calls": 0}
+  ],
+  "by_session": [
+    {"session_id": "uuid", "title": "Benchmarks", "calls": 40, "input_tokens": 150000, "output_tokens": 16000, "cost_usd": "0.130000", "unpriced_calls": 0},
+    {"session_id": null,   "title": null,         "calls":  6, "input_tokens":  20000, "output_tokens":  2000, "cost_usd": "0.017000", "unpriced_calls": 0}
   ]
 }
 ```
 
-`cost_usd` is serialized as a string, not a number — JSON floats cannot represent decimal currency exactly, and the column is `NUMERIC` for the same reason. `unpriced_calls` counts rows whose model was missing from the price table; when it is non-zero, `total_cost_usd` is a lower bound and the response is honest about that rather than quietly under-reporting.
+Every list is sorted most expensive first. `by_session` groups on `llm_calls.session_id`;
+the `null` entry gathers chats since deleted (the key is ON DELETE SET NULL) and calls
+made outside a chat.
+
+`cost_usd` is serialized as a string, not a number — JSON floats cannot represent decimal currency exactly, and the column is `NUMERIC` for the same reason. `unpriced_calls` counts rows whose model was missing from the price table; when it is non-zero, `cost_usd` is a lower bound and the response is honest about that rather than quietly under-reporting.
+
+#### GET /me/usage
+
+The caller's own spend: every ledger row whose `user_id` is theirs, scoped by
+`api.auth.visible_llm_calls` — by the row's owner, not through its notebook, because
+spend outlives the notebook. Same query params, `window` (the default `since` is the
+account's creation) and serialization as above.
+
+```json
+{
+  "window": {"since": "...", "until": "..."},
+  "totals": {"calls": 300, "input_tokens": 1200000, "output_tokens": 110000, "cost_usd": "1.020000", "unpriced_calls": 0},
+  "by_notebook": [
+    {"notebook_id": "uuid", "name": "Vector databases", "calls": 128, "cost_usd": "0.412300", "input_tokens": 491800, "output_tokens": 50500, "unpriced_calls": 0},
+    {"notebook_id": null,   "name": null,               "calls":  20, "cost_usd": "0.050000", "input_tokens":  60000, "output_tokens":  5000, "unpriced_calls": 0}
+  ],
+  "by_operation": [{"operation": "generate", "calls": 150, "input_tokens": 900000, "output_tokens": 90000, "cost_usd": "0.800000", "unpriced_calls": 0}]
+}
+```
+
+The `null` notebook gathers every notebook since deleted, in one bucket: once the key
+is nulled there is nothing left to tell them apart.
 
 #### GET /me
 
@@ -1894,7 +2032,7 @@ Every call to a text-generating model is recorded: what it cost, how long it too
 # services/llm/schemas.py
 class LLMUsage(BaseModel):
     operation: Literal[
-        "condense_query", "query_rewrite", "hyde", "generate", "summarize",
+        "condense_query", "query_rewrite", "hyde", "generate", "summarize", "title",
         "deep_search", "graph_extract", "judge",
     ]
     notebook_id: UUID | None            # From the client that made the call; None for eval/CLI
@@ -1970,12 +2108,12 @@ Prices in `.env` would drift silently between environments and could not be unit
 
 | Caller | When it persists | Ledger linkage |
 |---|---|---|
-| `POST /notebooks/{id}/chat` | After the SSE stream closes — usage metadata only arrives on the provider's final chunk | `notebook_id` + `message_id` |
+| `POST /notebooks/{id}/chat` | Once the answer is committed and before `done` is sent, in a transaction of its own — usage metadata only arrives on the provider's final chunk. Every call of the run lands in one `ListUsageSink` on `AnswerRun.usage`: condense, rewrite/HyDE, generate and the session `title` (D37). A run that fails writes the calls it made with no message, since they were billed | `notebook_id` + `user_id` + `message_id` (null when the run failed) |
 | `POST /notebooks/{id}/summary` | On stream close | `notebook_id` |
 | Ingestion / graph worker | On job completion or failure, alongside the job status update | `notebook_id` + `job_id` |
 | `eval/`, `scripts/` | Never — neither may touch the database (§3.1). The eval harness aggregates usage into its run result file instead (`evaluation.md` §8.2) | — |
 
-Rows are batch-inserted once per request or job rather than one at a time, so a five-call query costs one round trip. Streaming is the subtle case: a client that disconnects mid-stream still produced a call the provider will bill, so the wrapper records it with whatever token counts were reported before the disconnect.
+Rows are batch-inserted once per request or job rather than one at a time, so a five-call query costs one round trip (`LlmCallRepository.add_many` in `repo/llm_calls.py`). The write is deliberately *not* in the answer's transaction: a ledger insert that fails is logged as `llm_calls.write_failed` and costs one batch of rows, never an answer the user has already read. Streaming is the subtle case: a client that disconnects mid-stream still produced a call the provider will bill, so the wrapper records it with whatever token counts were reported before the disconnect.
 
 **Deliberately out of scope for now.** Embeddings and reranking are not tracked. Both run locally by default (Ollama, bge) and cost nothing, so a ledger row per embedded chunk would be a large amount of writing to record zeros. When either moves to a hosted provider, each becomes one more `operation` value and a second wrapper of the same shape — the table does not change. Prompt and completion text are never written to the ledger or to the log line.
 
@@ -2142,7 +2280,7 @@ User types question in React chat UI
   │   ├─ Validate notebook exists
   │   ├─ Load chat history from PostgreSQL (if session_id provided)
   │   ├─ Create ListUsageSink() — collects every LLM call made below
-  │   ├─ Map chat history rows → list[ChatTurn]
+  │   ├─ Map chat history rows → list[ChatTurn] (answered turns only — see §6.2)
   │   ├─ Call RetrievalPipeline.aretrieve(history=...):
   │   │   ├─ QueryCondenser.acondense() → standalone question (skipped without history)
   │   │   ├─ QueryRewriter.arewrite(standalone) → [hypothetical_doc] or [query1, query2, query3]
@@ -2283,6 +2421,9 @@ Key architectural decisions and their rationale, for interview reference.
 | D34 | Citations are **rows** — `chat_citations` (one per claim) plus `chat_citation_chunks` (one per supporting chunk, carrying `source_id`) — not a `citations_json` column as §4.1 originally specified | `citations_json` JSONB array of {claim, source_chunk_id, source_id, confidence}; one flat table repeating the claim per chunk; a JSON column plus a generated index | A JSON array serves exactly one access pattern: render the message it belongs to. Every other question about citations — which source is cited most, how often the verifier disagrees, which claims rest on a source since deleted — becomes a full scan with a parse per row, and no index helps. As rows it is a GROUP BY over an indexed column, which is what `GET /notebooks/{id}/chat/cited-sources` is. The flat single table was rejected because a claim stops being an entity with an id: editing or deleting one means matching on its text. `source_id` is a real FK, so ON DELETE SET NULL keeps the transcript honest when a document is removed; `chunk_id` is not, because chunks live in Qdrant. Cost: two extra tables, a two-level `selectinload` on the read path, and citations written in the same flush as their message (an answer whose citations failed to save renders as unsourced, which is worse than an error the caller can retry). `retrieved_chunks_json` stays JSON on purpose — it is the diagnostic snapshot of everything retrieved, read by a human, never queried. |
 | D36 | LLM **tracing** is Arize Phoenix over OTLP, instrumented globally at the entry point via OpenInference, with one explicit span per unit of work; off by default | Decorate `rag/` with a tracer; LangSmith; a hand-rolled span per stage; rely on the `llm_calls` ledger and structlog alone | The ledger answers "what did it cost?" and deliberately holds no prompt or completion text (§8.3), and structlog answers "what happened?"; neither can show the prompt a wrong answer came from, or where 9 seconds went across condense → rewrite → search → generate. OpenInference instruments `langchain_core` through a global callback handler, so **`rag/` needs no change at all** — no SDK import, no tracer argument, no decorator — which is exactly what the dependency rule (§3.1) exists to protect, and is why a decorator inside `rag/` was rejected: the first one someone forgot would make `eval/` and production diverge silently. LangSmith was rejected for being hosted-only for the feature set that matters here; self-hosted Phoenix keeps prompts, which are user documents, on the same machine as the rest of the data (§8.5). The explicit `chat.answer` / `ingest.source` spans exist because instrumentation alone yields four unrelated traces per answer with nothing saying they were one question — OpenTelemetry parents a span to whatever is current, so one block at the entry point groups them and stamps every log line in between. Off by default because an exporter retrying against a collector nobody is running is a cost with no benefit; `make up` starts one, and `WORKBOOKLM_TRACING__ENABLED=true` is the whole switch. Endpoint and key are passed as arguments, never read by `phoenix.otel` from its own environment variables, because `Settings` is the single reader of the environment (enforced constraint 2) and a second channel would be invisible to it. Cost: ~14 transitive OpenTelemetry packages, and the collector's own container. |
 | D35 | Chat is a **gateway**: `POST /chat` starts a run and returns a `thread_id`; the run writes events to a Redis Stream; `GET /chat/threads/{id}/events` is only a reader, and a disconnect cancels nothing | SSE response *is* the generation (the original design — stream tokens straight out of the POST, cancel the run when the client goes away); Pub/Sub instead of a Stream; a List; run the answer in an ARQ worker | Tying the run to the response means a phone that locks its screen throws away an answer already paid for, and a reconnect has nothing to reconnect *to*. Splitting them makes the failure recoverable: events live in Redis for `chat.thread_ttl_seconds`, and `Last-Event-ID` resumes exactly where the client stopped rendering. Pub/Sub was rejected for having no history — a two-second reconnect loses exactly the two seconds it was meant to recover — and a List for consuming entries, so two tabs on one thread would split the answer between them. An ARQ worker would survive an API restart, but makes chat unavailable whenever the worker is down and adds a hop to the first token; the run is an asyncio task in the API process instead, owned by `ChatRunner`, which holds a strong reference (a task nobody references can be garbage collected mid-run), always ends a thread with a terminal event, and on shutdown drains for `chat.shutdown_grace_seconds` before cancelling. **This supersedes the cancel-on-disconnect behaviour**: a client who asks and walks away still pays for the answer, bounded by the run itself. Stopping is therefore explicit — `DELETE /chat/threads/{id}` — and cooperative: the producer is asked to wind up, persists what it has and sends `done` with `stopped: true`, because `task.cancel()` cannot save the text the user pressed Stop to keep. Forced cancellation remains the fallback for a run that will not honour the signal. |
+| D37 | A session is **titled by one LLM call made alongside its first answer**, persisted before `done` and announced by a `title` SSE event on that thread; the fallback is the question cut to 60 characters | Generate the title inside `POST /chat` and return it in the 202; title from the question alone with no model; title after the answer from question + answer; let the client name sessions | The answer is what the user is waiting for, so nothing may delay its first token — generating in the POST would put a whole model round-trip in front of the stream. Started as a concurrent task when the run starts, a six-word title is finished long before the last token, so waiting for it after the answer costs nothing in practice, and a 10 s cap (`TITLE_WAIT_SECONDS`) keeps a slow provider from holding back `done`. Titling from question + answer would name the session better for vague questions but serialises the call after generation, which is exactly the latency this avoids. The event rather than a field on `done` because `done` describes a message and a title describes a session; a client that ignores it still sees the title on its next session-list fetch. Titled once, by the first question that gets an answer, and only into an empty `title`: a session created with a title, or renamed while the answer streamed, keeps the user's name, and clearing a title with PATCH is respected on later questions because by then the session has an answer. Not "the question at `position == 1`": the title is written in the answer's commit, so a first run that failed would have left the session untitled for good. The titler degrades and never fails the answer — a failed, blank or late call yields the truncated question. The call is ledgered as operation `title` under the answer's notebook. Implemented as `title()` on both engines (`RagAnswerEngine` with the model, `PlaceholderAnswerEngine` by truncation), with the prompt and output cleaning in `rag/generation/titler.py`. |
+| D38 | The dense embedder is **switchable by one setting** (`embedding.provider`: `ollama` / `openai` / `cloudflare`), with per-provider credential blocks and a (provider, model) → dimension table; and a notebook has **one Qdrant collection per embedding** — `notebook_<id>__<embedding_fingerprint>` | One shared `base_url`/`api_key` pair swapped on every switch; dimension always set by hand; keep `notebook_<id>` and rely on re-ingest overwriting it; stamp the model in Qdrant collection metadata | Vectors from two embedders are unrelated spaces, and a query vector from one searched against the other raises nothing when the widths match — `qwen3-embedding:0.6b` and bge-m3 are both 1024-d — it returns wrong neighbours. The fingerprint (provider, model, dimension, slug + short hash) in the collection name turns that into an empty collection until re-ingested (`scripts/reembed_cli.py`), and switching back finds the old one intact. Collection metadata was rejected because the pinned server (1.12) predates it. A whole-source delete and a notebook delete reach every embedding's collection (and the untagged legacy one), or a deleted source would return on the next switch back; the re-ingest trim touches only the live one. Workers AI goes through a ~100-line httpx client rather than `langchain-cloudflare` or the OpenAI-compatible endpoint, to own batch size (schema cap 100) and 429 handling; it returns dense vectors only, so the sparse leg stays on local BM25. Cost: collections of the previous embedding are kept until dropped by hand, a switch means a full re-embed, and documents leave the machine when a hosted provider is live. Embedding calls are not yet in the usage ledger (TODO on `EmbeddingService`). |
+| D39 | **One trace per question, one Phoenix project for the product.** The `chat.answer` root carries the question and the final answer; LLM spans are named after their `operation` (`condense_query`, `hyde`, `generate`, `title`); embeddings and Qdrant calls get spans through `TracedEmbeddingService` / `TracedVectorStore` wrappers handed in by the entry point; API and worker share `<project_name>`, eval keeps `<project_name>-eval`. Amends D36 | Keep `-api`/`-worker` projects (D36 as written); add spans inside `rag/`; instrument httpx/Qdrant globally | Before this, a trace listed with blank input and output, showed three identical `ChatOpenAI` rows, and had an unexplained gap where the query embedding and the search ran — the two steps that decide what the answer can cite. The wrappers keep D36's property that `rag/` imports no tracing: it takes anything with `aembed`/`search`, and the entry point decides that "anything" opens a span. Global httpx instrumentation was rejected because it would also trace every web-loader fetch and Firebase key refresh as noise. One project because an answer and the ingest that produced its chunks answer one question ("why did it cite that?"), and `workbooklm.service` still filters them apart. The test suite now forces `WORKBOOKLM_TRACING__ENABLED=false`: integration tests read the developer's .env, and the first app they built registered a real exporter that shipped every later unit test's fake spans into Phoenix. Cost: ingest batches export only a text count, not the texts; a batch of up to 8 texts (a query set) is exported in full. Each answer also runs inside `trace_session(chat_session.id, user.id)`, which sets OpenInference's `session.id`/`user.id` as context: the instrumentor stamps them on LLM spans, `operation_span` on ours, and Phoenix's Sessions view then lists a chat session's questions in order as one conversation. `user.id` is the internal UUID, never an email. |
 
 ---
 

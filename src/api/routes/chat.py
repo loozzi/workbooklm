@@ -16,6 +16,7 @@ from api.dependencies import (
     ChatStreamDep,
     PageParamsDep,
     SessionDep,
+    SessionTitlerDep,
     SettingsDep,
 )
 from api.errors import (
@@ -107,6 +108,15 @@ class AskRequest(BaseModel):
 
     message: str = Field(..., min_length=1, description="The question to answer.")
     session_id: uuid.UUID | None = None
+    # Not checked against the notebook's sources here: retrieval filters on
+    # `notebook_id` inside Qdrant as well (D29), so another notebook's id matches
+    # nothing rather than leaking. `[]` is refused rather than answered — it would
+    # retrieve nothing and still pay for an answer saying so.
+    source_ids: list[uuid.UUID] | None = Field(
+        default=None,
+        min_length=1,
+        description="Answer from these sources only. Omitted or null searches all of them.",
+    )
 
 
 class AskResponse(BaseModel):
@@ -269,11 +279,17 @@ async def most_cited_sources(
     One GROUP BY over an indexed column — the query `citations_json` could not have
     served without reading and parsing every message ever written (D34).
     """
-    ranked = await chat_repo.most_cited_sources(notebook.id, limit=page_params.page_size)
+    ranked = await chat_repo.most_cited_sources(
+        notebook.id,
+        limit=page_params.page_size,
+        offset=(page_params.page - 1) * page_params.page_size,
+    )
     return Page[CitedSourceResponse](
         items=[CitedSourceResponse(source_id=sid, times_cited=n) for sid, n in ranked],
-        total=len(ranked),
-        page=1,
+        # Every cited source, not len(ranked): a page-sized total made `has_next`
+        # false on page 1 and pinned `page` to 1 whatever the client asked for.
+        total=await chat_repo.count_cited_sources(notebook.id),
+        page=page_params.page,
         page_size=page_params.page_size,
     )
 
@@ -316,6 +332,7 @@ async def ask(
     engine: AnswerEngineDep,
     session_factory: ChatSessionFactoryDep,
     settings: SettingsDep,
+    titler: SessionTitlerDep,
 ) -> AskResponse:
     """Start an answer and hand back the thread it will be written to.
 
@@ -325,6 +342,12 @@ async def ask(
     `GET /chat/threads/{id}/events` for how it is read.
     """
     chat_session = await _resolve_session(chat_repo, current_user, notebook, body.session_id)
+    # Titled once, from the first question that gets answered (D37) — "no answer
+    # yet" rather than "title is None": a user who cleared the title with PATCH asked
+    # for an untitled session, and the next question must not undo that. Nor
+    # `position == 1`: the title is written with the answer, so a first question
+    # whose run failed would have left the session untitled for good.
+    needs_title = chat_session.title is None and not await chat_repo.has_answer(chat_session.id)
     await chat_repo.append_user_message(chat_session, body.message)
     await session.commit()
 
@@ -340,8 +363,13 @@ async def ask(
             session_id=chat_session.id,
             question=body.message,
             notebook_id=notebook.id,
+            source_ids=body.source_ids,
             model_name=settings.llm.model,
+            titler=titler if needs_title else None,
+            user_id=current_user.id,
         ),
+        session_id=chat_session.id,
+        user_id=current_user.id,
     )
     return AskResponse(thread_id=thread_id, session_id=chat_session.id)
 
@@ -407,10 +435,23 @@ async def _events(
 async def _resolve_session(
     chat_repo: ChatDep, user: CurrentUser, notebook, session_id: uuid.UUID | None
 ) -> ChatSession:
-    """The session to append to: the one asked for, or a new one in this notebook."""
+    """The session to append to: the one asked for, or a new one in this notebook.
+
+    A session the user owns but that belongs to *another* notebook is the same 404 as
+    one that does not exist. Accepting it would retrieve from this notebook's sources
+    while writing the turn into the other notebook's history — two corpora in one
+    transcript, and a condenser rewriting questions against the wrong conversation.
+    """
     if session_id is None:
         return await chat_repo.create_session(notebook.id)
-    return await _owned_session(chat_repo, user, session_id)
+    chat_session = await _owned_session(chat_repo, user, session_id)
+    if chat_session.notebook_id != notebook.id:
+        raise ApiError(
+            status.HTTP_404_NOT_FOUND,
+            CHAT_SESSION_NOT_FOUND,
+            "The requested chat session could not be found.",
+        )
+    return chat_session
 
 
 async def _authorize_thread(

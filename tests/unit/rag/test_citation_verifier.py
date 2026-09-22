@@ -224,3 +224,57 @@ async def test_an_answer_with_no_citations_never_calls_the_provider():
 
     assert await verifier(embeddings).averify(cited) is cited
     assert embeddings.batches == []
+
+
+# ── the streaming session ────────────────────────────────────────────────────
+
+
+def a_citation(claim: str = "A. B.") -> Citation:
+    return Citation(index=1, claim=claim, source_chunk_ids=[uuid.uuid4()], source_ids=[SOURCE])
+
+
+async def test_a_session_averages_the_sentences_that_share_a_marker():
+    """Each sentence is what was prefetched while it streamed, so each is scored on
+    its own; the join would be a fresh embedding call for every multi-use marker."""
+    embeddings = FakeEmbeddings(
+        {"A.": [1.0, 0.0, 0.0], "B.": [0.0, 1.0, 0.0], "chunk": [1.0, 0.0, 0.0]}
+    )
+    session = verifier(embeddings).session()
+
+    scored_citation = await session.ascore(a_citation(), ["A.", "B."], ["chunk"])
+    await session.aclose()
+
+    assert scored_citation.confidence == pytest.approx(0.5)
+    assert scored_citation.verified is False
+
+
+async def test_a_session_embeds_a_prefetched_text_only_once():
+    embeddings = FakeEmbeddings({})
+    session = verifier(embeddings).session()
+
+    session.prefetch(["A.", "chunk"])
+    await session.ascore(a_citation("A."), ["A."], ["chunk"])
+    await session.aclose()
+
+    assert embeddings.batches == [["A.", "chunk"]]
+
+
+async def test_a_negative_similarity_is_clamped_to_the_ratio_the_table_accepts():
+    embeddings = FakeEmbeddings({"A.": [1.0, 0.0, 0.0], "chunk": [-1.0, 0.0, 0.0]})
+    session = verifier(embeddings).session()
+
+    scored_citation = await session.ascore(a_citation("A."), ["A."], ["chunk"])
+    await session.aclose()
+
+    assert scored_citation.confidence == 0.0
+
+
+async def test_a_session_whose_provider_is_down_leaves_the_citation_as_it_was():
+    embeddings = FakeEmbeddings({}, error=RuntimeError("embeddings are down"))
+    session = verifier(embeddings).session()
+    original = a_citation("A.")
+
+    result = await session.ascore(original, ["A."], ["chunk"])
+    await session.aclose()
+
+    assert result == original

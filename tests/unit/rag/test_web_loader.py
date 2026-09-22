@@ -18,7 +18,14 @@ import pytest
 
 from rag.ingestion.loaders import web_loader
 from rag.ingestion.loaders.web_loader import WebLoader
-from rag.schemas import BlockType, LoaderError, SourceMetadata, WebFetchConfig, WebLoaderMethod
+from rag.schemas import (
+    BlockType,
+    FetchedPage,
+    LoaderError,
+    SourceMetadata,
+    WebFetchConfig,
+    WebLoaderMethod,
+)
 
 PAGE = b"""<html><head><title>The Page</title></head><body><article>
 <h1>Intro</h1>
@@ -428,3 +435,53 @@ def test_angle_bracket_text_that_is_not_a_tag_is_left_alone(tmp_path):
     document = WebLoader().load(path, metadata())
 
     assert any("<coroutine>" in b.text for b in document.blocks)
+
+
+# ---------------------------------------------------------------------------
+# title_of — what the worker names the source by
+# ---------------------------------------------------------------------------
+
+
+def fetched(content: bytes, content_type: str) -> FetchedPage:
+    return FetchedPage(
+        url="https://example.com/page",
+        content=content,
+        content_type=content_type,
+        method=WebLoaderMethod.MANUAL,
+    )
+
+
+def test_an_html_page_is_titled_by_its_heading_not_the_site_suffixed_title_tag():
+    page = (
+        PAGE.decode()
+        .replace("<title>The Page</title>", "<title>Tên lửa – Wikipedia tiếng Việt</title>")
+        .replace("<h1>Intro</h1>", "<h1>Tên lửa</h1>")
+        .encode()
+    )
+
+    assert WebLoader.title_of(fetched(page, "text/html")) == "Tên lửa"
+
+
+def test_a_markdown_archive_is_titled_by_its_first_heading():
+    page = fetched("# Tên lửa\n\nMột đoạn văn.\n".encode(), "text/markdown")
+
+    assert WebLoader.title_of(page) == "Tên lửa"
+
+
+def test_a_page_with_no_title_gives_none_so_the_url_stays_the_name():
+    # None rather than the URL: falling back is the caller's decision, and the UI
+    # already shows host + path for a web source with no title.
+    assert WebLoader.title_of(fetched(b"just some words, no heading", "text/markdown")) is None
+
+
+def test_an_h1_that_is_not_a_prefix_of_the_title_does_not_replace_it(monkeypatch):
+    # Pinned, because trafilatura sometimes picks the h1 itself: what is under test is
+    # the prefix rule, applied to whatever title trafilatura hands back.
+    monkeypatch.setattr(
+        web_loader.trafilatura,
+        "extract_metadata",
+        lambda raw: types.SimpleNamespace(title="Release notes | Acme"),
+    )
+
+    # The only <h1> is "Intro" — a section heading, not a name the page gave itself.
+    assert WebLoader.title_of(fetched(PAGE, "text/html")) == "Release notes | Acme"

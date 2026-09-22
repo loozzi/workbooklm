@@ -31,6 +31,7 @@ from openinference.semconv.trace import (
 from common.tracing import operation_span
 from config import Settings
 from rag.generation.service import GenerationService
+from rag.generation.titler import LLMSessionTitler
 from rag.generation.verifier import CitationVerifier
 from rag.retrieval.embeddings import EmbeddingService
 from rag.retrieval.pipeline import RetrievalPipeline
@@ -41,7 +42,9 @@ from rag.retrieval.vector_store import VectorStore
 from rag.schemas import (
     AnswerStreamEvent,
     ChatTurn,
+    Citation,
     CitationEvent,
+    CitationVerifiedEvent,
     GenerationConfig,
     RetrievalConfig,
     RetrievalResult,
@@ -49,9 +52,14 @@ from rag.schemas import (
     TokenEvent,
 )
 from services.chat_answers import AnswerRun
-from services.chat_stream import EVENT_CITATION, EVENT_STATUS, EVENT_TOKEN
+from services.chat_stream import (
+    EVENT_CITATION,
+    EVENT_CITATION_VERIFIED,
+    EVENT_STATUS,
+    EVENT_TOKEN,
+)
 from services.llm.client import LLMClient
-from services.llm.usage import ListUsageSink
+from services.llm.usage import ListUsageSink, UsageSink
 
 log = structlog.get_logger(__name__)
 
@@ -111,7 +119,16 @@ class RagAnswerEngine:
         embedding_service: EmbeddingService,
         vector_store: VectorStore,
         sparse_encoder: SparseEncoder | None = None,
+        verification_embedding_service: EmbeddingService | None = None,
     ) -> None:
+        """
+        Args:
+            verification_embedding_service: What the citation verifier embeds with;
+                defaults to `embedding_service`. It must be the same model — it
+                exists only so the entry point can hand in a differently *named*
+                wrapper, and a trace can tell the verifier's embedding calls from
+                retrieval's (`TracedEmbeddingService`).
+        """
         self._settings = settings
         self._chat_model = chat_model
         self._embedding_service = embedding_service
@@ -122,7 +139,7 @@ class RagAnswerEngine:
         # Built once: it holds the embedding service and two numbers, and nothing
         # about it is per-answer.
         self._verifier = CitationVerifier(
-            embedding_service,
+            verification_embedding_service or embedding_service,
             embedding_dimension=settings.embedding.dimensions,
             similarity_threshold=settings.inference.verification_threshold,
         )
@@ -153,13 +170,7 @@ class RagAnswerEngine:
         if notebook_id is None:
             raise ValueError("RagAnswerEngine.answer requires a notebook_id")
 
-        llm = LLMClient(
-            model=self._chat_model,
-            provider=self._settings.llm.provider,
-            model_name=self._settings.llm.model,
-            sink=ListUsageSink(),
-            notebook_id=notebook_id,
-        )
+        llm = self._client(notebook_id, run.usage if run is not None else None)
         turns = list(history)
 
         yield EVENT_STATUS, {"stage": "retrieving"}
@@ -170,6 +181,36 @@ class RagAnswerEngine:
         generation = GenerationService(llm, self._verifier, self._generation_config)
         async for event in generation.astream_answer(question, result.chunks, turns):
             yield _to_wire(event)
+
+    async def title(
+        self,
+        question: str,
+        *,
+        notebook_id: uuid.UUID | None = None,
+        usage: UsageSink | None = None,
+    ) -> str:
+        """A session title from its first question — `SessionTitlerProtocol`.
+
+        On the engine because the engine already owns the one chat model and the
+        per-call `LLMClient` recipe; a separate titler class would hold the same two
+        things. Its own client, since it runs as its own task beside the answer, but
+        the caller's sink: the title call is part of the same answer's bill.
+        """
+        return await LLMSessionTitler(self._client(notebook_id, usage)).atitle(question)
+
+    def _client(self, notebook_id: uuid.UUID | None, usage: UsageSink | None) -> LLMClient:
+        """One wrapper per call site, recording into the caller's sink when it gave one.
+
+        A throwaway sink otherwise (eval and tests call the engine without a run),
+        so the usage is still priced and logged — just not persisted.
+        """
+        return LLMClient(
+            model=self._chat_model,
+            provider=self._settings.llm.provider,
+            model_name=self._settings.llm.model,
+            sink=usage if usage is not None else ListUsageSink(),
+            notebook_id=notebook_id,
+        )
 
     async def _retrieve(
         self,
@@ -232,20 +273,29 @@ def _to_wire(event: AnswerStreamEvent) -> tuple[str, dict]:
         case TokenEvent():
             return EVENT_TOKEN, {"text": event.text}
         case CitationEvent():
-            citation = event.citation
-            return EVENT_CITATION, {
-                "index": citation.index,
-                "claim": citation.claim,
-                "source_chunk_ids": [str(chunk_id) for chunk_id in citation.source_chunk_ids],
-                # Parallel to source_chunk_ids — chunk i came from source i. The
-                # singular `source_id` stays for the documented contract and for a
-                # client that only wants somewhere to link to.
-                "source_ids": [str(source_id) for source_id in citation.source_ids],
-                "source_id": str(citation.source_ids[0]) if citation.source_ids else None,
-                "confidence": citation.confidence,
-                "verified": citation.verified,
-            }
+            return EVENT_CITATION, _citation_payload(event.citation, pending=event.pending)
+        case CitationVerifiedEvent():
+            return EVENT_CITATION_VERIFIED, _citation_payload(event.citation, pending=False)
     raise TypeError(f"unhandled answer event: {type(event).__name__}")
+
+
+def _citation_payload(citation: Citation, *, pending: bool) -> dict:
+    """One shape for `citation` and `citation_verified`: a client replaces by `index`."""
+    return {
+        "index": citation.index,
+        "claim": citation.claim,
+        "source_chunk_ids": [str(chunk_id) for chunk_id in citation.source_chunk_ids],
+        # Parallel to source_chunk_ids — chunk i came from source i. The singular
+        # `source_id` stays for the documented contract and for a client that only
+        # wants somewhere to link to.
+        "source_ids": [str(source_id) for source_id in citation.source_ids],
+        "source_id": str(citation.source_ids[0]) if citation.source_ids else None,
+        "confidence": citation.confidence,
+        "verified": citation.verified,
+        # True until this citation's `citation_verified` arrives: `verified: false`
+        # then means "not scored yet", not "below the threshold".
+        "pending": pending,
+    }
 
 
 def _snapshot(result: RetrievalResult) -> list[dict]:

@@ -34,7 +34,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from config import Settings  # noqa: E402
-from rag.retrieval.embeddings import EmbeddingService  # noqa: E402
+from rag.retrieval.embeddings import EmbeddingService, embedding_fingerprint  # noqa: E402
 from rag.retrieval.pipeline import RetrievalPipeline  # noqa: E402
 from rag.retrieval.sparse_encoder import SparseEncoder  # noqa: E402
 from rag.retrieval.vector_store import VectorStore  # noqa: E402
@@ -141,6 +141,8 @@ async def run(args: argparse.Namespace) -> int:
         model=settings.embedding.model,
         base_url=settings.embedding.base_url,
         api_key=settings.embedding.api_key,
+        account_id=settings.embedding.account_id,
+        dimensions=settings.embedding.dimensions,
     )
     sparse_encoder = (
         SparseEncoder(
@@ -157,6 +159,9 @@ async def run(args: argparse.Namespace) -> int:
         url=settings.qdrant.url,
         api_key=settings.qdrant.api_key,
         collection_prefix=settings.qdrant.collection_prefix,
+        embedding_tag=embedding_fingerprint(
+            settings.embedding.provider, settings.embedding.model, settings.embedding.dimensions
+        ),
     ) as vector_store:
         collection = vector_store.collection_name(args.notebook_id)
         if not await vector_store.client.collection_exists(collection):

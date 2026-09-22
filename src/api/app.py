@@ -12,11 +12,11 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from api.dependencies import managed_clients
 from api.errors import register_error_handlers
-from api.routes import chat, health, me, notebooks, sources
+from api.routes import chat, chunks, health, me, notebooks, sources, usage
 from common.logging import configure_logging
-from common.tracing import configure_tracing
+from common.tracing import TracedEmbeddingService, TracedVectorStore, configure_tracing
 from config import Settings, get_settings
-from rag.retrieval.embeddings import EmbeddingService
+from rag.retrieval.embeddings import EmbeddingService, embedding_fingerprint
 from rag.retrieval.sparse_encoder import SparseEncoder
 from rag.retrieval.vector_store import VectorStore
 from services.chat_answers import AnswerEngineProtocol, PlaceholderAnswerEngine
@@ -40,6 +40,9 @@ def _build_clients(app: FastAPI, settings: Settings) -> None:
         url=settings.qdrant.url,
         api_key=settings.qdrant.api_key,
         collection_prefix=settings.qdrant.collection_prefix,
+        embedding_tag=embedding_fingerprint(
+            settings.embedding.provider, settings.embedding.model, settings.embedding.dimensions
+        ),
     )
     app.state.storage = ObjectStorage(settings.storage)
     app.state.queue = QueueClient(settings.queue)
@@ -50,6 +53,10 @@ def _build_clients(app: FastAPI, settings: Settings) -> None:
     app.state.chat_session_factory = app.state.database.session
     app.state.chat_runner = ChatRunner(app.state.chat_stream)
     app.state.answer_engine = _build_answer_engine(settings, app.state.vector_store)
+    # Both engines name sessions too: the real one with a model call, the placeholder
+    # by cutting the question. One object, so there is never a titler without an
+    # engine or the other way round.
+    app.state.session_titler = app.state.answer_engine
 
 
 def _build_answer_engine(
@@ -86,6 +93,8 @@ def _build_answer_engine(
         model=settings.embedding.model,
         base_url=settings.embedding.base_url,
         api_key=settings.embedding.api_key,
+        account_id=settings.embedding.account_id,
+        dimensions=settings.embedding.dimensions,
     )
     sparse_encoder = (
         SparseEncoder(
@@ -97,11 +106,19 @@ def _build_answer_engine(
         if settings.sparse_embedding.enabled
         else None
     )
+    # Wrapped so the query embedding, the verifier's embeddings and each Qdrant search
+    # appear as spans inside the answer's trace — see `TracedEmbeddingService`. The
+    # wrappers change no result; with tracing off their spans are no-ops.
     return RagAnswerEngine(
         settings=settings,
         chat_model=chat_model,
-        embedding_service=embedding_service,
-        vector_store=vector_store,
+        embedding_service=TracedEmbeddingService(
+            embedding_service, model_name=settings.embedding.model
+        ),
+        vector_store=TracedVectorStore(vector_store),
+        verification_embedding_service=TracedEmbeddingService(
+            embedding_service, model_name=settings.embedding.model, span_name="verify.embed"
+        ),
         sparse_encoder=sparse_encoder,
     )
 
@@ -252,8 +269,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # a refusal to boot instead of a 401 on every request.
     app.state.identity_verifier = build_identity_verifier(resolved)
     app.include_router(chat.router)
+    app.include_router(chunks.router)
     app.include_router(health.router)
     app.include_router(me.router)
     app.include_router(notebooks.router)
     app.include_router(sources.router)
+    app.include_router(usage.router)
     return app

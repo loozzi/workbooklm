@@ -8,6 +8,7 @@ had been persisted at all.
 """
 
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -143,6 +144,32 @@ async def test_sessions_are_listed_newest_first_within_their_notebook(
 
 
 @pytest.mark.asyncio
+async def test_a_new_turn_moves_its_session_to_the_top_of_the_list(
+    engine: AsyncEngine, repo: ChatRepository, notebook: Notebook, session: AsyncSession
+) -> None:
+    """`updated_at` is "last active": a message bumps it even though the insert is
+    into `chat_messages`, not into the session's own row."""
+    older = await repo.create_session(notebook.id, title="older")
+    newer = await repo.create_session(notebook.id, title="newer")
+    # Pinned in the past rather than slept apart: SQLite's CURRENT_TIMESTAMP has
+    # one-second resolution, so two sessions created in one test tie.
+    older.updated_at = datetime(2020, 1, 1, tzinfo=UTC)
+    newer.updated_at = datetime(2021, 1, 1, tzinfo=UTC)
+    await session.commit()
+
+    await repo.append_user_message(older, "back to this one")
+    await session.commit()
+
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as fresh:
+        fresh_repo = ChatRepository(fresh)
+        listed = await fresh_repo.list_page(fresh_repo.in_notebook(notebook.id), limit=10, offset=0)
+
+    assert [chat.title for chat in listed] == ["older", "newer"]
+    assert listed[0].updated_at.year > 2021
+
+
+@pytest.mark.asyncio
 async def test_most_cited_sources_ranks_them(
     repo: ChatRepository, notebook: Notebook, session: AsyncSession, source: Source
 ) -> None:
@@ -180,6 +207,10 @@ async def test_most_cited_sources_ranks_them(
     ranked = await repo.most_cited_sources(notebook.id)
 
     assert ranked == [(source.id, 3), (quiet.id, 1)]
+    # Paged like every other list: the second page starts where the first stopped,
+    # and the count is of distinct sources, not of citation rows.
+    assert await repo.most_cited_sources(notebook.id, limit=1, offset=1) == [(quiet.id, 1)]
+    assert await repo.count_cited_sources(notebook.id) == 2
 
 
 @pytest.mark.asyncio
@@ -197,3 +228,4 @@ async def test_citation_counting_ignores_other_notebooks(
     await session.commit()
 
     assert await repo.most_cited_sources(notebook.id) == []
+    assert await repo.count_cited_sources(notebook.id) == 0

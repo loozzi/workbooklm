@@ -244,3 +244,58 @@ async def test_several_source_ids_match_any_of_them(store):
 
     assert source_ids_of(results) == {first, second}
     assert len(results) == 6
+
+
+# ── reading chunks back by id (the citation card) ─────────────────────────────
+
+
+async def test_chunks_are_read_back_by_id_in_the_order_asked(store):
+    vector_store, notebook = store
+    mine = await notebook()
+    items = chunks(uuid.uuid4(), 3)
+    await write(vector_store, mine, items, FAR)
+
+    found = await vector_store.get_chunks(mine, [items[2].point_id, items[0].point_id])
+
+    assert [chunk.text for chunk in found] == [items[2].text, items[0].text]
+
+
+async def test_another_notebooks_chunk_id_reads_nothing(store):
+    """A point ID is not a capability: the notebook scope applies to reads by id too."""
+    vector_store, notebook = store
+    mine, theirs = await notebook(), await notebook()
+    await write(vector_store, mine, chunks(uuid.uuid4(), 1), FAR)
+    their_chunk = chunks(uuid.uuid4(), 1)[0]
+    await write(vector_store, theirs, [their_chunk], FAR)
+
+    assert await vector_store.get_chunks(mine, [their_chunk.point_id]) == []
+
+
+async def test_a_foreign_point_inside_the_collection_is_not_read_by_id(store):
+    vector_store, notebook = store
+    mine = await notebook()
+    intruder = chunks(uuid.uuid4(), 1)[0]
+    dense, tf = NEAR
+    await vector_store.client.upsert(
+        collection_name=vector_store.collection_name(mine),
+        points=[
+            PointStruct(
+                id=str(intruder.point_id),
+                vector={
+                    "dense": dense,
+                    "sparse": QdrantSparseVector(indices=[TERM], values=[tf]),
+                },
+                payload=VectorStore._payload(uuid.uuid4(), intruder),
+            )
+        ],
+    )
+
+    assert await vector_store.get_chunks(mine, [intruder.point_id]) == []
+
+
+async def test_unknown_ids_and_a_missing_collection_read_nothing(store):
+    vector_store, notebook = store
+    mine = await notebook()
+
+    assert await vector_store.get_chunks(mine, [uuid.uuid4()]) == []
+    assert await vector_store.get_chunks(uuid.uuid4(), [uuid.uuid4()]) == []

@@ -31,6 +31,17 @@ EVENT_CITATION = "citation"
 EVENT_STATUS = "status"
 EVENT_DONE = "done"
 EVENT_ERROR = "error"
+# Once per session, on the thread of its first question, just before `done`: the
+# session's generated title (D37). Not terminal.
+EVENT_TITLE = "title"
+# The text is final and persisted; the run is only scoring citations now. Not
+# terminal — `done` still follows — but a client may treat the answer as finished
+# here: re-enable the composer, stop the typing indicator. Sent exactly once per
+# successful answer, before any `citation_verified`.
+EVENT_ANSWERED = "answered"
+# One citation again, scored — replaces the `citation` with the same `index`, which
+# was sent with `pending: true`. Only after `answered`, only before `done`.
+EVENT_CITATION_VERIFIED = "citation_verified"
 
 # An answer ends exactly once, in one of two ways. A reader that sees either stops;
 # anything else means more is coming.

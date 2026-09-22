@@ -89,7 +89,9 @@ These are rules, not preferences (`docs/software-architecture.md` §10):
    everyone — so this is the one thing to double-check when adding a router.
 8. Every Qdrant search filters on `notebook_id` inside Qdrant — every leg, each RRF prefetch
    included — and `source_ids` narrows the same query (`VectorStore._scope_filter`, D29). Never
-   filter retrieved chunks in Python: it breaks top-k silently. Points are stamped with
+   filter retrieved chunks in Python: it breaks top-k silently. Reads by point ID follow the
+   same rule — `VectorStore.get_chunks` scrolls with the scope filter plus a `HasIdCondition`,
+   never `retrieve(ids)` checked afterwards. Points are stamped with
    `notebook_id` at upsert; ones ingested before that stamp existed match nothing until re-ingested.
 
 ### Key seams
@@ -131,6 +133,13 @@ These are rules, not preferences (`docs/software-architecture.md` §10):
   `workers/`, `models/` or another `services/` module, and no `get_settings()` call (taking a
   `Settings` argument is fine). Whatever it imports, `rag/` and therefore `eval/` import too. Inside
   `rag/`, take the client as a constructor argument rather than building it, so tests pass a fake.
+- `src/config.py` `EmbeddingSettings` + `rag/retrieval/embeddings.py` — the dense embedder
+  is switched by `WORKBOOKLM_EMBEDDING__PROVIDER` alone (`ollama`/`openai`/`cloudflare`):
+  each provider has its own credential block, and a blank `MODEL`/`DIMENSIONS` resolves from
+  `DEFAULT_EMBEDDING_MODELS` / `EMBEDDING_DIMENSIONS`. `VectorStore` names collections
+  `notebook_<id>__<embedding_fingerprint>`, so a new embedding starts on an empty collection
+  (re-embed with `scripts/reembed_cli.py`) instead of searching another model's vectors (D38).
+  Deletes reach every embedding's collection; reads and writes only the live one.
 - `src/common/tracing.py` — the only module that turns tracing on, and the twin of
   `common/logging.py`: the entry point calls `configure_tracing`, `rag/` never imports it.
   OpenInference instruments `langchain_core` globally, so every LLM and embedding call is
@@ -139,6 +148,14 @@ These are rules, not preferences (`docs/software-architecture.md` §10):
   single trace (`chat.answer` in `ChatRunner._run`, `ingest.source` in the worker); it is a
   no-op when tracing is off and works in both `with` and `async with`. Phoenix's endpoint and
   key are passed from `Settings`, never read by `phoenix.otel` from its own env vars.
+  Embeddings and Qdrant are not LangChain calls, so the entry points hand `rag/` a
+  `TracedEmbeddingService` / `TracedVectorStore` instead — same methods, one span each — and
+  `LLMClient` names every LLM span after its `operation`. `current_span()` lets the producer
+  put the question and the answer on the `chat.answer` root. API and worker export to one
+  Phoenix project (`workbooklm.service` tells them apart); eval keeps its own (D39).
+  `ChatRunner` wraps each answer in `trace_session(session_id, user_id)`, which stamps
+  OpenInference's `session.id`/`user.id` on every span of it, so Phoenix's Sessions view shows
+  a chat session as one conversation.
 - `src/services/identity.py` — the word "Firebase" stays in this file. `DevIdentityVerifier` accepts
   `dev:<email>` (and `dev-expired:<email>` to test the refresh path), which is what keeps the suite
   and CLIs free of a network and a Firebase project.

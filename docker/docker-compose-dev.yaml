@@ -48,6 +48,16 @@ services:
       - "${WORKBOOKLM_QDRANT__GRPC_PORT:-6334}:6334"   # gRPC
     volumes:
       - qdrantdata:/qdrant/storage
+    # Every segment of every collection holds RocksDB files open, so descriptors
+    # scale with collections × segments — and there is one collection per notebook
+    # per embedding (D38), plus the ones integration tests and eval runs create.
+    # Docker's default of 1024 runs out at a few dozen collections, and Qdrant then
+    # fails creates and flushes with "Too many open files", leaving half-created
+    # collection directories behind. 65535 is Qdrant's own recommendation.
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
     healthcheck:
       # The qdrant image ships no curl/wget, so probe the port with bash's /dev/tcp.
       test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
@@ -82,7 +92,10 @@ services:
     # seconds went across condense -> rewrite -> search -> generate. The app exports
     # nothing until WORKBOOKLM_TRACING__ENABLED=true, so this container is idle —
     # and cheap — on a stack that has not turned it on.
-    image: arizephoenix/phoenix:version-12.6.0
+    # Not below 19: 12.x's Sessions table navigates to the row *index*
+    # (`/sessions/0`) instead of the session id, so no chat session could be opened.
+    # Upgrades migrate the SQLite DB forward only — back up the volume first.
+    image: arizephoenix/phoenix:version-19.21.0
     container_name: workbooklm-phoenix
     restart: unless-stopped
     environment:

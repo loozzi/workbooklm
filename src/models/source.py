@@ -130,6 +130,18 @@ class Source(TimestampMixin, Base):
     chunk_count: Mapped[int] = mapped_column(nullable=False, default=0)
     metadata_json: Mapped[dict] = mapped_column(JSON_LIST, nullable=True, default=dict)
 
+    @property
+    def title(self) -> str | None:
+        """A web page's own title, recorded by the worker at fetch time; else None.
+
+        Not a rename of `filename`: for a web source that column is the URL the
+        worker fetches again on re-ingest (D22-D24), so the name a person reads has
+        to live beside it. In `metadata_json` rather than a column because nothing
+        queries on it, and a source added before the worker recorded titles simply
+        has none until it is re-ingested.
+        """
+        return (self.metadata_json or {}).get("title")
+
     __table_args__ = (
         CheckConstraint("file_size_bytes >= 0", name="file_size_non_negative"),
         CheckConstraint("chunk_count >= 0", name="chunk_count_non_negative"),

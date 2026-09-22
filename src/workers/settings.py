@@ -4,10 +4,10 @@ import structlog
 from arq import func
 
 from common.logging import configure_logging
-from common.tracing import configure_tracing
+from common.tracing import TracedEmbeddingService, TracedVectorStore, configure_tracing
 from config import Settings
 from rag.ingestion.service import IngestionService
-from rag.retrieval.embeddings import EmbeddingService
+from rag.retrieval.embeddings import EmbeddingService, embedding_fingerprint
 from rag.retrieval.sparse_encoder import SparseEncoder
 from rag.retrieval.vector_store import VectorStore
 from services.database import Database
@@ -27,9 +27,9 @@ async def startup(ctx):
     # First thing the process does: arq logs its own startup through stdlib logging,
     # and this is what routes those lines into the same format as the job lines.
     # Tracing first, for the reason `api/app.py` gives — the log chain is built from
-    # whether a tracer provider exists. "worker" is its own Phoenix project: an
-    # ingest and an answer are different shapes of work and reading them interleaved
-    # helps nobody.
+    # whether a tracer provider exists. The worker shares the API's Phoenix project
+    # (`workbooklm.service` tells them apart): an answer and the ingest behind the
+    # chunks it cited are read together.
     configure_tracing(settings, service="worker")
     configure_logging(settings)
     log.info("worker.starting", environment=settings.environment)
@@ -40,6 +40,9 @@ async def startup(ctx):
         url=settings.qdrant.url,
         api_key=settings.qdrant.api_key,
         collection_prefix=settings.qdrant.collection_prefix,
+        embedding_tag=embedding_fingerprint(
+            settings.embedding.provider, settings.embedding.model, settings.embedding.dimensions
+        ),
     )
     storage = ObjectStorage(settings.storage)
     # Loose constructor parameters, not a Settings object: `rag/` never imports
@@ -50,6 +53,8 @@ async def startup(ctx):
         model=settings.embedding.model,
         base_url=settings.embedding.base_url,
         api_key=settings.embedding.api_key,
+        account_id=settings.embedding.account_id,
+        dimensions=settings.embedding.dimensions,
     )
 
     sparse_encoder = (
@@ -77,9 +82,13 @@ async def startup(ctx):
     # Built once per worker process rather than per job: constructing the embedder
     # resolves a provider and opens an HTTP client, and doing that thousands of times
     # is pure overhead for an object that holds no per-job state.
+    # The wrappers put the embedding batch and the upsert inside `ingest.source` as
+    # spans of their own, so a slow ingest says which half was slow.
     ctx["ingestion_service"] = IngestionService(
-        embedding_service=embedding_service,
-        vector_store=vector_store,
+        embedding_service=TracedEmbeddingService(
+            embedding_service, model_name=settings.embedding.model
+        ),
+        vector_store=TracedVectorStore(vector_store),
         embedding_dimension=settings.embedding.dimensions,
         sparse_encoder=sparse_encoder,
     )

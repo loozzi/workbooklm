@@ -1,0 +1,949 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ArrowUp, ChartColumn, ChevronDown, CircleAlert, Library, LoaderCircle, MessageSquare, Pencil, Plus, RotateCw, Sparkles, Square, Trash } from "lucide-react";
+import { useToken } from "@/lib/token-store";
+import { apiFetch, describeError } from "@/lib/api";
+import { useApi } from "@/lib/use-api";
+import { useChatThread } from "@/lib/use-chat-thread";
+import { forgetThread, rememberThread, useStoredThread } from "@/lib/thread-store";
+import { useDismiss } from "@/lib/use-dismiss";
+import { fromHistory, fromWire, type CitationView } from "@/lib/citations";
+import { displayName, timeAgo } from "@/lib/format";
+import type { AskResponse, ChatMessage, ChatSession, Page, Source } from "@/lib/types";
+import type { SourceSelection } from "@/lib/source-selection";
+import { AnswerMarkdown } from "@/components/answer-markdown";
+import { NotebookUsageReportView } from "@/components/usage";
+import { Dialog } from "@/components/ui/dialog";
+import { Button } from "@/components/ui/button";
+import { Alert } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { ConfirmPopover } from "@/components/ui/confirm-popover";
+
+const STAGE_LABEL: Record<string, string> = {
+  retrieving: "Searching your sources…",
+  generating: "Writing the answer…",
+  verifying: "Checking citations…",
+};
+
+// The messages route pages at 100 max and defaults to 10 — the old client took
+// the default, so a session past ten messages never showed its newest answer.
+async function fetchAllMessages(path: string, token: string): Promise<ChatMessage[]> {
+  const out: ChatMessage[] = [];
+  for (let page = 1; page <= 20; page++) {
+    const res = await apiFetch<Page<ChatMessage>>(`${path}?page=${page}&page_size=100`, { token });
+    out.push(...res.items);
+    if (!res.has_next) break;
+  }
+  return out.sort((a, b) => a.position - b.position);
+}
+
+const NO_MESSAGES: ChatMessage[] = [];
+
+/**
+ * The chat list and the conversation, as two cells of the notebook page's grid:
+ * the list is a sidebar from `lg` up, and below that the header's dropdown is the
+ * only way in. Both render from here because they share one piece of state —
+ * which session is open — and selecting one also has to drop the thread and the
+ * pending question of the one being left.
+ */
+export function ChatPanel({
+  notebookId,
+  sources,
+  selection,
+  visible,
+  initialSessionId,
+  onShowSource,
+}: {
+  notebookId: string;
+  sources: Source[] | undefined;
+  selection: SourceSelection;
+  visible: boolean; // below lg the chat shares the screen with sources as a tab
+  initialSessionId?: string; // `?session=` — a link straight to one chat (the usage page)
+  onShowSource: (sourceId: string) => void;
+}) {
+  const { token } = useToken();
+  const sessions = useApi<Page<ChatSession>>(`/notebooks/${notebookId}/chat/sessions?page=1&page_size=50`);
+  // undefined = nothing picked yet (follow the newest session); null = a new, unsaved chat.
+  const [picked, setPicked] = useState<string | null | undefined>(initialSessionId);
+  // Until the session list arrives there is no answer to "which chat?" yet —
+  // not "a new chat", which is what treating it as null used to render.
+  const listLoaded = sessions.data !== undefined;
+  // A `?session=` that is not one of this notebook's chats (deleted since, or
+  // another notebook's) falls back to the newest instead of opening a chat that
+  // could be read but not asked in. Only the id the page opened with is checked:
+  // a chat just created by asking is legitimately missing until the list reloads.
+  const staleLink =
+    picked !== undefined &&
+    picked === initialSessionId &&
+    listLoaded &&
+    !sessions.data!.has_next &&
+    !sessions.data!.items.some((s) => s.id === picked);
+  const activeId = picked === undefined || staleLink ? (sessions.data?.items[0]?.id ?? null) : picked;
+  const resolving = picked === undefined && !listLoaded;
+  // A linked chat waits for the list that vouches for it: fetched at once, a stale
+  // link's history 404s and flashes an error before the fallback above kicks in.
+  const unverified = picked !== undefined && picked === initialSessionId && !listLoaded;
+  const history = useApi<ChatMessage[]>(
+    activeId && !unverified ? `/chat/sessions/${activeId}/messages` : null,
+    fetchAllMessages,
+  );
+  const messages = activeId ? history.data : NO_MESSAGES;
+
+  // The open chat mirrors into `?session=`, so a reload or a shared link lands on
+  // it. replaceState rather than a router push: switching chats is not a
+  // navigation worth a Back step, and Next's router picks the change up anyway.
+  useEffect(() => {
+    if (resolving) return;
+    const url = new URL(window.location.href);
+    if (activeId) url.searchParams.set("session", activeId);
+    else url.searchParams.delete("session");
+    if (url.href !== window.location.href) window.history.replaceState(null, "", url);
+  }, [activeId, resolving]);
+
+  const [usageOpen, setUsageOpen] = useState(false);
+  // The thread this tab asked for, else the one the session was left waiting on:
+  // a reload, or a switch back to a chat mid-answer, reopens the running answer
+  // (the thread replays from its start) instead of reading the question as failed.
+  const [askedThread, setThreadId] = useState<string | null>(null);
+  const storedThread = useStoredThread(activeId);
+  const threadId = askedThread ?? storedThread;
+  const [pending, setPending] = useState<{ text: string; afterCount: number } | null>(null);
+  const [asking, setAsking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const stream = useChatThread(
+    threadId,
+    token,
+    () => {
+      history.reload();
+      sessions.reload();
+    },
+    // Rename in place the moment the event lands, rather than waiting for the
+    // session-list refetch that follows `done`.
+    ({ session_id, title }) =>
+      sessions.mutate((d) => ({ ...d, items: d.items.map((s) => (s.id === session_id ? { ...s, title } : s)) })),
+    // A failed or expired thread is not reopened after a reload: the question
+    // then reads as "No answer" with Ask again, which is the truth.
+    () => {
+      if (activeId && threadId) forgetThread(activeId, threadId);
+    },
+  );
+
+  const sourceMap = useMemo(() => new Map((sources ?? []).map((s) => [s.id, s])), [sources]);
+  const readyCount = sources?.filter((s) => s.status === "processed").length ?? 0;
+  const noneSelected = selection.total > 0 && selection.selectedCount === 0;
+  // Only while text is still arriving. Once `answered` lands ("finishing") the
+  // answer is saved and only citation scores are outstanding, so the composer is
+  // free: a follow-up asked now finds this answer in its history.
+  const streaming = stream.phase === "streaming";
+  const finishing = stream.phase === "finishing";
+
+  // Keep the live answer on screen until history has the persisted copy —
+  // hiding it on `done` left a blank beat before the reload landed.
+  const persisted = !!stream.messageId && !!messages?.some((m) => m.id === stream.messageId);
+  const showLive = stream.phase !== "idle" && !persisted;
+
+  // Finished and in history: nothing left to reopen. Not at `answered` — the
+  // citation scores still arrive on the thread, and `done` is what reloads them.
+  useEffect(() => {
+    if (persisted && stream.phase === "done" && activeId && threadId) forgetThread(activeId, threadId);
+  }, [persisted, stream.phase, activeId, threadId]);
+  const showPending = !!pending && (asking || (messages?.length ?? 0) <= pending.afterCount);
+
+  const liveCitations = useMemo(() => stream.citations.map(fromWire), [stream.citations]);
+
+  function selectSession(id: string | null | undefined) {
+    setPicked(id);
+    setThreadId(null);
+    setPending(null);
+    setError(null);
+  }
+
+  async function ask(question: string) {
+    const q = question.trim();
+    if (!q || asking || streaming) return false;
+    // The composer is disabled too; this also covers the empty state's suggestions.
+    if (noneSelected) {
+      setError("Tick at least one source to ask about.");
+      return false;
+    }
+    setError(null);
+    setAsking(true);
+    setPending({ text: q, afterCount: messages?.length ?? 0 });
+    setThreadId(null);
+    try {
+      const res = await apiFetch<AskResponse>(`/notebooks/${notebookId}/chat`, {
+        token,
+        method: "POST",
+        // Omitted when every source is ticked: the API reads that as "all".
+        json: { message: q, session_id: activeId, ...(selection.sourceIds && { source_ids: selection.sourceIds }) },
+      });
+      rememberThread(res.session_id, res.thread_id);
+      setPicked(res.session_id);
+      setThreadId(res.thread_id);
+      history.reload();
+      // Every question, not only a new chat's first: the question bumps the
+      // session's "last active", which moves it to the top of the list.
+      sessions.reload();
+      return true;
+    } catch (e) {
+      setError(describeError(e));
+      setPending(null);
+      return false;
+    } finally {
+      setAsking(false);
+    }
+  }
+
+  async function stop() {
+    if (!threadId) return;
+    try {
+      await apiFetch<void>(`/chat/threads/${threadId}`, { token, method: "DELETE" });
+    } catch (e) {
+      setError(describeError(e));
+    }
+  }
+
+  // Optimistic: the new name shows at once and is rolled back if the PATCH fails.
+  // An empty name clears the title (PATCH null), which the list shows as
+  // "Untitled chat" — and which a later question will not overwrite (D37).
+  async function renameSession(s: ChatSession, next: string) {
+    const title = next.trim() || null;
+    if (title === s.title) return;
+    const setTitle = (value: string | null) =>
+      sessions.mutate((d) => ({ ...d, items: d.items.map((x) => (x.id === s.id ? { ...x, title: value } : x)) }));
+    setTitle(title);
+    try {
+      await apiFetch<ChatSession>(`/chat/sessions/${s.id}`, { token, method: "PATCH", json: { title } });
+    } catch (e) {
+      setTitle(s.title);
+      setError(describeError(e));
+    }
+  }
+
+  async function deleteSession(s: ChatSession) {
+    try {
+      await apiFetch<void>(`/chat/sessions/${s.id}`, { token, method: "DELETE" });
+      forgetThread(s.id);
+      if (s.id === activeId) selectSession(undefined);
+      sessions.mutate((d) => ({ ...d, items: d.items.filter((x) => x.id !== s.id) }));
+      sessions.reload();
+    } catch (e) {
+      setError(describeError(e));
+    }
+  }
+
+  // Follow the conversation while the reader is at the bottom; leave them be
+  // once they scroll up to read something.
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const pinned = useRef(true);
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el && pinned.current) el.scrollTop = el.scrollHeight;
+  }, [messages, stream.text, stream.stage, showPending, activeId]);
+
+  const activeSession = sessions.data?.items.find((s) => s.id === activeId);
+  const empty = !resolving && messages !== undefined && messages.length === 0 && !showPending && !showLive;
+
+  const label = resolving ? "Loading chats…" : activeId ? (activeSession?.title ?? "Untitled chat") : "New chat";
+
+  return (
+    <>
+      <aside className="hidden min-h-0 flex-col border-r border-line bg-surface lg:flex">
+        <SessionSidebar
+          sessions={sessions.data?.items}
+          loadError={sessions.error}
+          activeId={activeId}
+          canStartNew={!resolving && activeId !== null}
+          onNew={() => selectSession(null)}
+          onSelect={selectSession}
+          onRename={renameSession}
+          onDelete={deleteSession}
+          onShowUsage={() => setUsageOpen(true)}
+        />
+      </aside>
+      <section className={`${visible ? "flex" : "hidden"} min-h-0 flex-col lg:flex`}>
+        <div className="flex h-12 shrink-0 items-center gap-2 border-b border-line px-4">
+          <div className="flex min-w-0 lg:hidden">
+            <SessionMenu
+              sessions={sessions.data?.items}
+              activeId={activeId}
+              label={label}
+              onSelect={selectSession}
+              onRename={renameSession}
+              onDelete={deleteSession}
+            />
+          </div>
+          <div className="hidden min-w-0 lg:flex">
+            <ChatTitle session={activeSession} label={label} onRename={renameSession} />
+          </div>
+          <div className="ml-auto flex shrink-0 items-center gap-1 lg:hidden">
+            {/* The sidebar's Usage button, for the screens that have no sidebar. */}
+            <Button variant="ghost" size="icon" onClick={() => setUsageOpen(true)} aria-label="Notebook usage" title="Usage">
+              <ChartColumn className="size-4" />
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => selectSession(null)} disabled={resolving || activeId === null}>
+              <Plus className="size-3.5" /> New chat
+            </Button>
+          </div>
+        </div>
+
+        <div
+          ref={scrollRef}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          }}
+          className="min-h-0 flex-1 overflow-y-auto"
+        >
+          <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 py-6 sm:px-6">
+            {history.error && <Alert>{history.error}</Alert>}
+            {/* From lg up the sidebar shows this one. */}
+            {sessions.error && (
+              <div className="lg:hidden">
+                <Alert>{sessions.error}</Alert>
+              </div>
+            )}
+
+            {(resolving || (activeId && messages === undefined)) && !history.error && !sessions.error && (
+              <div className="flex justify-center py-10 text-muted">
+                <LoaderCircle className="size-5 animate-spin" />
+              </div>
+            )}
+
+            {empty && <EmptyState readyCount={readyCount} total={sources?.length} onAsk={ask} />}
+
+            {messages?.map((m, i) =>
+              m.role === "user" ? (
+                <UserBubble
+                  key={m.id}
+                  text={m.content}
+                  // The question is committed before its run starts, so a run that
+                  // failed leaves it with no answer after it. The newest question is
+                  // exempt while this tab holds its thread: that run is still going,
+                  // or its own error is already on screen below.
+                  onAskAgain={
+                    messages[i + 1]?.role !== "assistant" && !(threadId && i === messages.length - 1)
+                      ? () => ask(m.content)
+                      : undefined
+                  }
+                  busy={asking || streaming}
+                />
+              ) : (
+                <AssistantTurn
+                  notebookId={notebookId}
+                  key={m.id}
+                  text={m.content}
+                  citations={m.citations.map(fromHistory)}
+                  sources={sourceMap}
+                  meta={
+                    <>
+                      {m.model_name && <span>{m.model_name}</span>}
+                      <span>{timeAgo(m.created_at)}</span>
+                      {m.stopped && <Badge tone="warn">stopped early</Badge>}
+                    </>
+                  }
+                  onShowSource={onShowSource}
+                />
+              ),
+            )}
+
+            {showPending && pending && <UserBubble text={pending.text} />}
+
+            {showLive && (
+              <AssistantTurn
+                notebookId={notebookId}
+                text={stream.text}
+                citations={liveCitations}
+                sources={sourceMap}
+                streaming={streaming}
+                status={streaming && !stream.text ? STAGE_LABEL[stream.stage] ?? "Thinking…" : undefined}
+                meta={
+                  stream.done ? (
+                    <>
+                      <span>{stream.done.model_name}</span>
+                      <span>{(stream.done.generation_time_ms / 1000).toFixed(1)} s</span>
+                      <span>{stream.done.chunks_used_count} chunks</span>
+                      {stream.done.stopped && <Badge tone="warn">stopped early</Badge>}
+                    </>
+                  ) : streaming && stream.text ? (
+                    <span className="flex items-center gap-1">
+                      <LoaderCircle className="size-3 animate-spin" /> {STAGE_LABEL[stream.stage] ?? "Streaming…"}
+                    </span>
+                  ) : finishing ? (
+                    <span className="flex items-center gap-1">
+                      <LoaderCircle className="size-3 animate-spin" /> {STAGE_LABEL.verifying}
+                    </span>
+                  ) : null
+                }
+                onShowSource={onShowSource}
+              />
+            )}
+
+            {stream.phase === "error" && (
+              <Alert>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="flex-1">{stream.error}</span>
+                  <Button size="sm" variant="secondary" onClick={stream.retry}>
+                    <RotateCw className="size-3.5" /> Retry
+                  </Button>
+                </div>
+              </Alert>
+            )}
+          </div>
+        </div>
+
+        <div className="border-t border-line bg-surface px-4 py-3 sm:px-6">
+          <div className="mx-auto w-full max-w-3xl">
+            {error && (
+              <div className="mb-2">
+                <Alert onClose={() => setError(null)}>{error}</Alert>
+              </div>
+            )}
+            {selection.sourceIds && (
+              <p className={`mb-2 flex items-center gap-1.5 text-xs ${noneSelected ? "text-bad" : "text-muted"}`}>
+                <Library className="size-3.5" />
+                {noneSelected
+                  ? "No sources ticked — tick at least one in Sources to ask."
+                  : `Answering from ${selection.selectedCount} of ${selection.total} sources`}
+                {!noneSelected && (
+                  <button type="button" onClick={() => selection.setAll(true)} className="font-medium text-accent hover:underline">
+                    Use all
+                  </button>
+                )}
+              </p>
+            )}
+            <Composer busy={asking} streaming={streaming} disabled={noneSelected} onAsk={ask} onStop={stop} readyCount={readyCount} />
+          </div>
+        </div>
+      </section>
+      <Dialog open={usageOpen} onClose={() => setUsageOpen(false)} title="Notebook usage" size="lg">
+        {/* Mounted only while open: fetched when asked for, and fresh each time. */}
+        {usageOpen && (
+          <NotebookUsageReportView
+            notebookId={notebookId}
+            chatRow={(sessionId) => ({
+              onSelect: () => {
+                selectSession(sessionId);
+                setUsageOpen(false);
+              },
+            })}
+          />
+        )}
+      </Dialog>
+    </>
+  );
+}
+
+function UserBubble({ text, onAskAgain, busy = false }: { text: string; onAskAgain?: () => void; busy?: boolean }) {
+  return (
+    <div className="flex flex-col items-end gap-1.5">
+      <div className="max-w-[85%] rounded-2xl rounded-br-md bg-accent-soft px-4 py-2.5 text-[0.9375rem] whitespace-pre-wrap text-text">
+        {text}
+      </div>
+      {onAskAgain && (
+        <div className="flex items-center gap-2 text-xs text-muted">
+          <CircleAlert className="size-3.5 text-warn" />
+          <span>No answer — this run failed.</span>
+          <button type="button" onClick={onAskAgain} disabled={busy} className="font-medium text-accent hover:underline disabled:opacity-40 disabled:hover:no-underline">
+            Ask again
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AssistantTurn({
+  notebookId,
+  text,
+  citations,
+  sources,
+  streaming = false,
+  status,
+  meta,
+  onShowSource,
+}: {
+  notebookId: string;
+  text: string;
+  citations: CitationView[];
+  sources: Map<string, Source>;
+  streaming?: boolean;
+  status?: string;
+  meta?: ReactNode;
+  onShowSource: (sourceId: string) => void;
+}) {
+  // Distinct sources behind this answer, in first-cited order.
+  const cited = useMemo(() => {
+    const seen = new Map<string, number[]>();
+    for (const c of [...citations].sort((a, b) => a.n - b.n)) {
+      for (const k of c.chunks) {
+        if (!k.sourceId) continue;
+        const ns = seen.get(k.sourceId) ?? [];
+        if (!ns.includes(c.n)) ns.push(c.n);
+        seen.set(k.sourceId, ns);
+      }
+    }
+    return [...seen];
+  }, [citations]);
+
+  return (
+    <div className="flex gap-3">
+      <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full bg-accent text-accent-fg">
+        <Sparkles className="size-3.5" />
+      </span>
+      <div className="min-w-0 flex-1">
+        {status ? (
+          <p className="flex items-center gap-2 pt-1 text-sm text-muted">
+            <LoaderCircle className="size-4 animate-spin" /> {status}
+          </p>
+        ) : (
+          <AnswerMarkdown
+            text={text}
+            notebookId={notebookId}
+            citations={citations}
+            sources={sources}
+            streaming={streaming}
+            onShowSource={onShowSource}
+          />
+        )}
+
+        {cited.length > 0 && (
+          <div className="mt-3 flex flex-wrap gap-1.5">
+            {cited.map(([sid, ns]) => {
+              const s = sources.get(sid);
+              return (
+                <button
+                  key={sid}
+                  type="button"
+                  onClick={() => onShowSource(sid)}
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-1 text-xs text-muted transition hover:border-accent hover:text-accent"
+                  title="Show in sources"
+                >
+                  <span className="shrink-0 font-mono text-[0.65rem]">{ns.map((n) => `[${n}]`).join("")}</span>
+                  <span className="min-w-0 max-w-56 truncate">{s ? displayName(s) : "Deleted source"}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {meta && <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-muted">{meta}</div>}
+      </div>
+    </div>
+  );
+}
+
+function EmptyState({ readyCount, total, onAsk }: { readyCount: number; total: number | undefined; onAsk: (q: string) => void }) {
+  const suggestions = ["Summarise the key points of these sources", "What are the main concepts and how do they relate?"];
+  return (
+    <div className="flex flex-col items-center gap-4 py-12 text-center">
+      <span className="flex size-12 items-center justify-center rounded-2xl bg-accent-soft text-accent">
+        <MessageSquare className="size-6" />
+      </span>
+      <div>
+        <p className="text-lg font-semibold">Ask your sources</p>
+        <p className="mt-1 max-w-md text-sm text-muted">
+          {total === undefined
+            ? "Answers are grounded only in this notebook's sources."
+            : total === 0
+            ? "Add a source on the left first — answers are grounded only in what you upload."
+            : readyCount === 0
+              ? "Your sources are still being processed. You can ask once one is ready."
+              : `Answers cite the ${readyCount} ready source${readyCount === 1 ? "" : "s"} with numbered markers — click one to see where a claim comes from.`}
+        </p>
+      </div>
+      {readyCount > 0 && (
+        <div className="flex flex-wrap justify-center gap-2">
+          {suggestions.map((s) => (
+            <button
+              key={s}
+              type="button"
+              onClick={() => onAsk(s)}
+              className="rounded-full border border-line bg-surface px-3 py-1.5 text-sm text-muted transition hover:border-accent hover:text-accent"
+            >
+              {s}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Composer({
+  busy,
+  streaming,
+  disabled,
+  readyCount,
+  onAsk,
+  onStop,
+}: {
+  busy: boolean;
+  streaming: boolean;
+  disabled: boolean; // no source ticked: the question would have nothing to search
+  readyCount: number;
+  onAsk: (q: string) => Promise<boolean>;
+  onStop: () => void;
+}) {
+  const [value, setValue] = useState("");
+  const rows = Math.min(6, Math.max(1, value.split("\n").length));
+
+  async function send() {
+    if (disabled) return; // the hint above the composer already says why
+    if (await onAsk(value)) setValue("");
+  }
+
+  return (
+    <div className="flex items-end gap-2 rounded-2xl border border-line bg-surface p-2 shadow-sm transition focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/20">
+      {/* A bare textarea, not <Textarea>: the wrapper draws the border and focus
+          ring, and the field's own focus styles would stack a second one inside. */}
+      <textarea
+        rows={rows}
+        value={value}
+        onChange={(e) => setValue(e.target.value)}
+        onKeyDown={(e) => {
+          // Enter sends, Shift+Enter breaks the line; ignore Enter while an IME
+          // (Vietnamese Telex/VNI) is still composing a character.
+          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            send();
+          }
+        }}
+        placeholder={readyCount > 0 ? "Ask a question about your sources…" : "Ask a question…"}
+        className="max-h-40 min-h-0 flex-1 resize-none bg-transparent px-2 py-1.5 text-sm text-text outline-none placeholder:text-muted"
+      />
+      {streaming ? (
+        <Button variant="secondary" size="icon" onClick={onStop} aria-label="Stop generating" title="Stop">
+          <Square className="size-3.5 fill-current" />
+        </Button>
+      ) : (
+        <Button size="icon" onClick={send} disabled={!value.trim() || busy || disabled} aria-label="Send" title="Send (Enter)">
+          {busy ? <LoaderCircle className="size-4 animate-spin" /> : <ArrowUp className="size-4" />}
+        </Button>
+      )}
+    </div>
+  );
+}
+
+// Replaces the text it edits in place. Enter or blur saves, Escape cancels;
+// the parent decides what an empty value means.
+function TitleEditor({
+  initial,
+  onSave,
+  onCancel,
+  className = "",
+}: {
+  initial: string;
+  onSave: (value: string) => void;
+  onCancel: () => void;
+  className?: string;
+}) {
+  const [value, setValue] = useState(initial);
+  // Escape both cancels and blurs; without this flag the blur would then save.
+  const done = useRef(false);
+  const finish = (save: boolean) => {
+    if (done.current) return;
+    done.current = true;
+    if (save) onSave(value);
+    else onCancel();
+  };
+  return (
+    <input
+      autoFocus
+      value={value}
+      maxLength={255}
+      placeholder="Untitled chat"
+      aria-label="Chat name"
+      onChange={(e) => setValue(e.target.value)}
+      onFocus={(e) => e.currentTarget.select()}
+      onBlur={() => finish(true)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+          e.preventDefault();
+          finish(true);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation(); // keep the menu open: Escape here means "stop editing"
+          finish(false);
+        }
+      }}
+      onClick={(e) => e.stopPropagation()}
+      className={`h-8 min-w-0 rounded-md border border-accent bg-surface px-2 text-sm text-text outline-none ring-2 ring-accent/20 ${className}`}
+    />
+  );
+}
+
+// The rows of the chat list, shared by the sidebar and the small-screen menu.
+// Renaming happens in the row itself; `onEditingChange` lets the menu know, so an
+// outside click saves the name instead of closing the menu under the input.
+function SessionList({
+  sessions,
+  activeId,
+  onSelect,
+  onRename,
+  onDelete,
+  onEditingChange,
+}: {
+  sessions: ChatSession[];
+  activeId: string | null;
+  onSelect: (id: string) => void;
+  onRename: (s: ChatSession, title: string) => void;
+  onDelete: (s: ChatSession) => void;
+  onEditingChange?: (editing: boolean) => void;
+}) {
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const edit = (id: string | null) => {
+    setEditingId(id);
+    onEditingChange?.(id !== null);
+  };
+
+  return (
+    <ul className="flex flex-col gap-0.5">
+      {sessions.map((s) =>
+        editingId === s.id ? (
+          <li key={s.id} className="flex items-center rounded-lg bg-surface-2 px-1.5 py-1.5">
+            <TitleEditor
+              initial={s.title ?? ""}
+              className="flex-1"
+              onSave={(value) => {
+                edit(null);
+                onRename(s, value);
+              }}
+              onCancel={() => edit(null)}
+            />
+          </li>
+        ) : (
+          <li key={s.id} className={`group flex items-center rounded-lg ${s.id === activeId ? "bg-accent-soft" : "hover:bg-surface-2"}`}>
+            <button
+              type="button"
+              onClick={() => onSelect(s.id)}
+              aria-current={s.id === activeId ? "page" : undefined}
+              className="min-w-0 flex-1 px-2.5 py-2 text-left"
+            >
+              <span className={`block truncate text-sm ${s.id === activeId ? "font-medium text-accent" : ""}`}>{s.title ?? "Untitled chat"}</span>
+              <span className="block text-xs text-muted">{timeAgo(s.updated_at)}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => edit(s.id)}
+              className="rounded-md p-1.5 text-muted opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 hover:bg-surface hover:text-text"
+              aria-label={`Rename ${s.title ?? "chat"}`}
+              title="Rename"
+            >
+              <Pencil className="size-3.5" />
+            </button>
+            <ConfirmPopover message={`Delete the chat "${s.title ?? "Untitled"}"?`} onConfirm={() => onDelete(s)}>
+              {(open) => (
+                <button
+                  type="button"
+                  onClick={open}
+                  className="mr-1 rounded-md p-1.5 text-muted opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 hover:bg-bad-soft hover:text-bad"
+                  aria-label={`Delete ${s.title ?? "chat"}`}
+                  title="Delete"
+                >
+                  <Trash className="size-3.5" />
+                </button>
+              )}
+            </ConfirmPopover>
+          </li>
+        ),
+      )}
+    </ul>
+  );
+}
+
+function SessionSidebar({
+  sessions,
+  loadError,
+  activeId,
+  canStartNew,
+  onNew,
+  onSelect,
+  onRename,
+  onDelete,
+  onShowUsage,
+}: {
+  sessions: ChatSession[] | undefined;
+  loadError: string | undefined;
+  activeId: string | null;
+  canStartNew: boolean;
+  onNew: () => void;
+  onSelect: (id: string) => void;
+  onRename: (s: ChatSession, title: string) => void;
+  onDelete: (s: ChatSession) => void;
+  onShowUsage: () => void;
+}) {
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="border-b border-line px-4 py-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold">Chats</h2>
+          <span className="text-xs text-muted">{sessions ? sessions.length : ""}</span>
+        </div>
+        <Button variant="secondary" size="sm" className="mt-3 w-full justify-center" onClick={onNew} disabled={!canStartNew}>
+          <Plus className="size-3.5" /> New chat
+        </Button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto p-2">
+        {loadError && <Alert>{loadError}</Alert>}
+        {!sessions && !loadError && (
+          <div className="flex flex-col gap-2">
+            {[0, 1, 2].map((i) => (
+              <div key={i} className="h-12 animate-pulse rounded-lg bg-surface-2" />
+            ))}
+          </div>
+        )}
+        {sessions?.length === 0 && <p className="px-2.5 py-2 text-sm text-muted">No chats yet — ask a question to start one.</p>}
+        {sessions && sessions.length > 0 && (
+          <SessionList sessions={sessions} activeId={activeId} onSelect={onSelect} onRename={onRename} onDelete={onDelete} />
+        )}
+      </div>
+      <div className="shrink-0 border-t border-line p-2">
+        <button
+          type="button"
+          onClick={onShowUsage}
+          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-sm font-medium text-muted transition hover:bg-surface-2 hover:text-text"
+        >
+          <ChartColumn className="size-4" /> Usage
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// The open chat's name in the header, renamable in place. From lg up the
+// sidebar is the chat list, so the header needs no dropdown.
+function ChatTitle({
+  session,
+  label,
+  onRename,
+}: {
+  session: ChatSession | undefined;
+  label: string;
+  onRename: (s: ChatSession, title: string) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  if (editing && session) {
+    return (
+      <TitleEditor
+        initial={session.title ?? ""}
+        className="w-[min(22rem,40vw)]"
+        onSave={(value) => {
+          setEditing(false);
+          onRename(session, value);
+        }}
+        onCancel={() => setEditing(false)}
+      />
+    );
+  }
+  return (
+    <div className="flex min-w-0 items-center gap-0.5">
+      <MessageSquare className="mx-1.5 size-4 shrink-0 text-muted" />
+      <h2 className="truncate text-sm font-medium">{label}</h2>
+      {session && (
+        <button
+          type="button"
+          onClick={() => setEditing(true)}
+          className="shrink-0 rounded-md p-1.5 text-muted hover:bg-surface-2 hover:text-text"
+          aria-label="Rename this chat"
+          title="Rename"
+        >
+          <Pencil className="size-3.5" />
+        </button>
+      )}
+    </div>
+  );
+}
+
+// Below lg: the chat list as a dropdown on the open chat's name.
+function SessionMenu({
+  sessions,
+  activeId,
+  label,
+  onSelect,
+  onRename,
+  onDelete,
+}: {
+  sessions: ChatSession[] | undefined;
+  activeId: string | null;
+  label: string;
+  onSelect: (id: string) => void;
+  onRename: (s: ChatSession, title: string) => void;
+  onDelete: (s: ChatSession) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [editingHeader, setEditingHeader] = useState(false);
+  const [editingRow, setEditingRow] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  // Not while a row is being renamed: the outside click would unmount the menu —
+  // and the input with it — before the input's blur could save what was typed.
+  // That click blurs the input instead, which saves; the next one closes the menu.
+  useDismiss(open && !editingRow, [ref], () => setOpen(false));
+  const active = sessions?.find((s) => s.id === activeId);
+
+  return (
+    <div ref={ref} className="relative flex min-w-0 items-center gap-0.5">
+      {editingHeader && active ? (
+        <TitleEditor
+          initial={active.title ?? ""}
+          className="w-[min(22rem,60vw)]"
+          onSave={(value) => {
+            setEditingHeader(false);
+            onRename(active, value);
+          }}
+          onCancel={() => setEditingHeader(false)}
+        />
+      ) : (
+        <>
+          <button
+            type="button"
+            onClick={() => setOpen((o) => !o)}
+            aria-expanded={open}
+            className="flex min-w-0 max-w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-sm font-medium hover:bg-surface-2"
+          >
+            <MessageSquare className="size-4 shrink-0 text-muted" />
+            <span className="truncate">{label}</span>
+            <ChevronDown className="size-3.5 shrink-0 text-muted" />
+          </button>
+          {active && (
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                setEditingHeader(true);
+              }}
+              className="shrink-0 rounded-md p-1.5 text-muted hover:bg-surface-2 hover:text-text"
+              aria-label="Rename this chat"
+              title="Rename"
+            >
+              <Pencil className="size-3.5" />
+            </button>
+          )}
+        </>
+      )}
+      {open && (
+        <div className="absolute top-full left-0 z-20 mt-1 w-[min(20rem,calc(100vw-2rem))] rounded-xl border border-line bg-surface p-1 shadow-xl">
+          <p className="px-2.5 pt-1.5 pb-1 text-xs font-medium text-muted">Chats</p>
+          {!sessions?.length && <p className="px-2.5 py-2 text-sm text-muted">No chats yet.</p>}
+          {!!sessions?.length && (
+            <div className="max-h-80 overflow-y-auto">
+              <SessionList
+                sessions={sessions}
+                activeId={activeId}
+                onSelect={(id) => {
+                  onSelect(id);
+                  setOpen(false);
+                }}
+                onRename={onRename}
+                onDelete={onDelete}
+                onEditingChange={setEditingRow}
+              />
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

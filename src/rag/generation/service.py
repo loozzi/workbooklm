@@ -13,15 +13,21 @@ nothing else. A marker is therefore reversible — `chunks_used[n - 1]` names th
 chunk, `chunk.source_id` names the document, and the pair becomes a
 `chat_citation_chunks` row (D34) without the model ever having seen a UUID.
 
-Citations are emitted *after* the last token rather than interleaved. They cannot be
-emitted earlier: a marker is only meaningful once the sentence around it is finished,
-and verification needs an embedding call that would stall the token stream. The cost
-is that the UI draws chips a beat after the text, which is what it does anyway.
+Citations are emitted *after* the last token rather than interleaved: a marker is
+only meaningful once the whole answer is parsed, because one citation covers every
+sentence that used it. Verification, though, starts during the stream — each
+finished sentence with a marker has its claim and its cited chunk sent to the
+embedder in the background — and is not waited for either: the citations go out
+`pending` the moment the text is done, and a `citation_verified` follows for each
+as its score lands. The user reads a finished answer, with chips, while the last
+embeddings are still in flight.
 """
 
+import asyncio
 import re
 import time
 from collections.abc import AsyncIterator, Sequence
+from contextlib import aclosing
 from functools import lru_cache
 
 import structlog
@@ -34,13 +40,14 @@ from rag.generation.prompts.qa_citation import (
     format_context,
 )
 from rag.generation.prompts.qa_system import QA_SYSTEM_PROMPT
-from rag.generation.verifier import CitationVerifier
+from rag.generation.verifier import CitationVerifier, VerificationSession
 from rag.schemas import (
     AnswerStreamEvent,
     ChatTurn,
     Chunk,
     Citation,
     CitationEvent,
+    CitationVerifiedEvent,
     CitedAnswer,
     GenerationConfig,
     ScoredChunk,
@@ -104,7 +111,7 @@ class GenerationService:
         history: Sequence[ChatTurn] | None = None,
         config: GenerationConfig | None = None,
     ) -> AsyncIterator[AnswerStreamEvent]:
-        """Stream one answer: `status`, then `token`s, then a `citation` per marker.
+        """Stream one answer: `status`, `token`s, a `citation` per marker, then scores.
 
         Args:
             query (str): The user's question, verbatim — not the standalone form
@@ -120,9 +127,13 @@ class GenerationService:
                 lets eval run one service twice and attribute the difference.
 
         Yields:
-            AnswerStreamEvent: `status`, `token` and `citation`, in that order. Never
-                a terminal event: only the caller that persists the message knows its
-                id, so `done` belongs to it (services/chat_answers.py).
+            AnswerStreamEvent: `status(generating)`, `token`s, then one `citation`
+                per marker. With verification on, the citations are `pending` and
+                are followed by `status(verifying)` — the promise that the text and
+                the citations are final — and one `citation_verified` per citation,
+                in the order the scores land. Never a terminal event: only the
+                caller that persists the message knows its id, so `done` belongs to
+                it (services/chat_answers.py).
         """
         resolved = config or self._config
 
@@ -136,36 +147,54 @@ class GenerationService:
         context = self._fit(chunks, resolved)
         sources = [scored.chunk for scored in context]
         messages = self._messages(query, sources, history, resolved)
+        verification = (
+            self._verifier.session()
+            if self._verifier is not None and resolved.verify_citations
+            else None
+        )
 
-        yield StatusEvent(stage=StatusStage.GENERATING)
-        pieces: list[str] = []
-        async for piece in self._llm.astream("generate", messages):
-            text = piece.text
-            if not text:
-                # The usage-only final chunk of a streaming call. Forwarding it would
-                # publish an empty token event to every reader for no reason.
-                continue
-            pieces.append(text)
-            yield TokenEvent(text=text)
+        try:
+            yield StatusEvent(stage=StatusStage.GENERATING)
+            pieces: list[str] = []
+            # The text after the last sentence boundary — the only part a new token
+            # can still change. Kept apart so each token scans a sentence, not the
+            # whole answer so far.
+            unfinished = ""
+            async for piece in self._llm.astream("generate", messages):
+                text = piece.text
+                if not text:
+                    # The usage-only final chunk of a streaming call. Forwarding it
+                    # would publish an empty token event to every reader for nothing.
+                    continue
+                pieces.append(text)
+                yield TokenEvent(text=text)
+                if verification is not None:
+                    unfinished = _prefetch_finished(verification, unfinished + text, sources)
 
-        citations = self._extract_citations("".join(pieces), sources)
-        if not citations:
-            return
+            answer_text = "".join(pieces)
+            claims = _claims_by_marker(answer_text)
+            citations = self._extract_citations(answer_text, sources, claims)
+            if not citations:
+                return
 
-        if self._verifier is not None and resolved.verify_citations:
+            if verification is None:
+                for citation in citations:
+                    yield CitationEvent(citation=citation)
+                return
+
+            for citation in citations:
+                yield CitationEvent(citation=citation, pending=True)
             yield StatusEvent(stage=StatusStage.VERIFYING)
-            verified = await self._verifier.averify(
-                CitedAnswer(
-                    answer_text="".join(pieces),
-                    citations=citations,
-                    chunks_used=context,
-                    model_name="",
-                )
-            )
-            citations = verified.citations
-
-        for citation in citations:
-            yield CitationEvent(citation=citation)
+            # aclosing: an early exit must cancel the scoring tasks now, not whenever
+            # the abandoned generator happens to be collected.
+            async with aclosing(
+                _scores_as_they_land(verification, citations, claims, sources)
+            ) as scores:
+                async for verified in scores:
+                    yield CitationVerifiedEvent(citation=verified)
+        finally:
+            if verification is not None:
+                await verification.aclose()
 
     async def agenerate(
         self,
@@ -184,12 +213,15 @@ class GenerationService:
         """
         started = time.perf_counter()
         pieces: list[str] = []
-        citations: list[Citation] = []
+        by_index: dict[int, Citation] = {}
         async for event in self.astream_answer(query, chunks, history, config):
             if isinstance(event, TokenEvent):
                 pieces.append(event.text)
-            elif isinstance(event, CitationEvent):
-                citations.append(event.citation)
+            elif isinstance(event, CitationEvent | CitationVerifiedEvent):
+                # The verified copy replaces the pending one; dict order keeps the
+                # marker order the `citation` events arrived in.
+                by_index[event.citation.index] = event.citation
+        citations = list(by_index.values())
 
         resolved = config or self._config
         return CitedAnswer(
@@ -261,7 +293,11 @@ class GenerationService:
     # ── reading the markers back ──────────────────────────────────────────────
 
     @staticmethod
-    def _extract_citations(answer_text: str, context: Sequence[Chunk]) -> list[Citation]:
+    def _extract_citations(
+        answer_text: str,
+        context: Sequence[Chunk],
+        claims: dict[int, list[str]] | None = None,
+    ) -> list[Citation]:
         """One `Citation` per distinct `[n]` the answer used, in marker order.
 
         Per *marker*, not per sentence, because `chat_citations` is unique on
@@ -273,21 +309,8 @@ class GenerationService:
         It names nothing — the model invented a source — and a citation chip that
         opens no document is worse than no chip.
         """
-        claims: dict[int, list[str]] = {}
-        for sentence in _SENTENCE.split(answer_text):
-            markers = {
-                int(number)
-                for match in _MARKER.finditer(sentence)
-                for number in match.group(1).split(",")
-            }
-            if not markers:
-                continue
-            claim = _clean_claim(sentence)
-            if not claim:
-                # A marker on a line of its own — nothing was asserted next to it.
-                continue
-            for marker in markers:
-                claims.setdefault(marker, []).append(claim)
+        if claims is None:
+            claims = _claims_by_marker(answer_text)
 
         citations: list[Citation] = []
         for marker in sorted(claims):
@@ -305,6 +328,84 @@ class GenerationService:
             )
         return citations
 
+
+
+def _claims_by_marker(answer_text: str) -> dict[int, list[str]]:
+    """Every marker the answer used, with the sentences that used it, in order."""
+    claims: dict[int, list[str]] = {}
+    for sentence in _SENTENCE.split(answer_text):
+        claim, markers = _sentence_claim(sentence)
+        if not claim:
+            continue
+        for marker in markers:
+            claims.setdefault(marker, []).append(claim)
+    return claims
+
+
+def _sentence_claim(sentence: str) -> tuple[str, set[int]]:
+    """The claim a sentence makes and the markers it cites; ("", ...) if it asserts
+    nothing citable — no marker, or a marker on a line of its own."""
+    markers = {
+        int(number)
+        for match in _MARKER.finditer(sentence)
+        for number in match.group(1).split(",")
+    }
+    if not markers:
+        return "", markers
+    return _clean_claim(sentence), markers
+
+
+def _prefetch_finished(
+    verification: VerificationSession, unfinished: str, context: Sequence[Chunk]
+) -> str:
+    """Hand every sentence `unfinished` completes to the embedder; return the rest.
+
+    Called between tokens, so it must not wait: `prefetch` only starts the calls.
+    A marker outside the context is skipped here exactly as `_extract_citations`
+    drops it — there is no chunk to embed.
+
+    The split is the same `_SENTENCE` the final parse uses, applied to a suffix of
+    the text rather than all of it, so a boundary can occasionally fall differently
+    (a whitespace run cut across two tokens). That costs a cache miss in
+    `VerificationSession`, which embeds the final claim at the end instead.
+    """
+    *finished, rest = _SENTENCE.split(unfinished)
+    for sentence in finished:
+        claim, markers = _sentence_claim(sentence)
+        chunk_texts = [context[m - 1].text for m in sorted(markers) if 1 <= m <= len(context)]
+        if claim and chunk_texts:
+            verification.prefetch([claim, *chunk_texts])
+    return rest
+
+
+async def _scores_as_they_land(
+    verification: VerificationSession,
+    citations: Sequence[Citation],
+    claims: dict[int, list[str]],
+    context: Sequence[Chunk],
+) -> AsyncIterator[Citation]:
+    """Each citation, scored, as soon as its own vectors are back.
+
+    One task per citation rather than one `gather`, so a citation whose sentence was
+    prefetched early is not held back by the last sentence's embedding call. The
+    tasks are cancelled if the consumer stops reading (Stop, or a disconnect that
+    closes the generator); `ascore` never raises, so nothing else can end them.
+    """
+    tasks = [
+        asyncio.create_task(
+            verification.ascore(
+                citation, claims.get(citation.index, []), [context[citation.index - 1].text]
+            )
+        )
+        for citation in citations
+    ]
+    try:
+        for next_done in asyncio.as_completed(tasks):
+            yield await next_done
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def _clean_claim(sentence: str) -> str:

@@ -19,7 +19,11 @@ if TYPE_CHECKING:
     # from this module. Importing it for real here would close that loop at import
     # time. Nothing below needs the runtime object — these dependencies only read
     # what lifespan already put on app.state.
-    from services.chat_answers import AnswerEngineProtocol, SessionFactory
+    from services.chat_answers import (
+        AnswerEngineProtocol,
+        SessionFactory,
+        SessionTitlerProtocol,
+    )
 from services.storage import ObjectStorage
 
 
@@ -106,6 +110,22 @@ def get_answer_engine(request: Request) -> "AnswerEngineProtocol":
     return request.app.state.answer_engine
 
 
+def get_session_titler(request: Request) -> "SessionTitlerProtocol":
+    """Names a session from its first question.
+
+    Falls back to cutting the question when lifespan installed none — which is every
+    test app, since tests run without lifespan: a scripted engine has no `title`, and
+    a real model must never be reached from the unit suite.
+    """
+    titler = getattr(request.app.state, "session_titler", None)
+    if titler is None or not hasattr(titler, "title"):
+        # Imported here: services.chat_answers imports this module (see above).
+        from services.chat_answers import TruncatingTitler
+
+        return TruncatingTitler()
+    return titler
+
+
 def get_chat_session_factory(request: Request) -> "SessionFactory":
     """Opens a database session for a background run.
 
@@ -142,5 +162,6 @@ ChatStreamDep = Annotated[ChatStream, Depends(get_chat_stream)]
 ChatRunnerDep = Annotated[ChatRunner, Depends(get_chat_runner)]
 AnswerEngineDep = Annotated["AnswerEngineProtocol", Depends(get_answer_engine)]
 ChatSessionFactoryDep = Annotated["SessionFactory", Depends(get_chat_session_factory)]
+SessionTitlerDep = Annotated["SessionTitlerProtocol", Depends(get_session_titler)]
 VectorStoreDep = Annotated[VectorStore, Depends(get_vector_store)]
 VerifierDep = Annotated[IdentityVerifier | None, Depends(get_identity_verifier)]

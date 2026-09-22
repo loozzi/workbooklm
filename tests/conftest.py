@@ -8,7 +8,18 @@ UUIDs via SQLAlchemy's dialect-aware `Uuid`. The Postgres-specific behavior that
 SQLite cannot stand in for lives in tests/integration/ and skips when the stack is down.
 """
 
+import os
 from collections.abc import AsyncIterator
+
+# Before anything builds a `Settings`: integration tests read the developer's src/.env,
+# and with tracing enabled there, the first app they create registers a real exporter
+# for the whole process — after which every unit test that runs an answer or an ingest
+# ships its fake spans to the developer's Phoenix, as rootless `retrieve` and
+# `ingest.source` traces mixed into real traffic. An environment variable outranks
+# the .env file in pydantic-settings, so this wins without touching the file.
+# `tests/unit/common/test_tracing.py` passes `TracingSettings` explicitly and is
+# unaffected.
+os.environ["WORKBOOKLM_TRACING__ENABLED"] = "false"
 
 import pytest
 from httpx import ASGITransport, AsyncClient

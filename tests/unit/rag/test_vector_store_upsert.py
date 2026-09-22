@@ -6,6 +6,7 @@ named vectors in one write — and that is decided before any bytes leave the pr
 """
 
 import uuid
+from types import SimpleNamespace
 
 import pytest
 from qdrant_client.models import PayloadSchemaType
@@ -17,9 +18,10 @@ from rag.schemas import Chunk, SparseVector
 class FakeQdrantClient:
     """Records upserts and collection setup instead of performing them."""
 
-    def __init__(self, existing: set[str] | None = None) -> None:
+    def __init__(self, existing: set[str] | None = None, dense_size: int = 2) -> None:
         self.upserts: list[tuple[str, list]] = []
         self.existing = existing or set()
+        self.dense_size = dense_size
         self.created: list[str] = []
         self.indexes: list[tuple[str, str, object]] = []
 
@@ -31,6 +33,12 @@ class FakeQdrantClient:
 
     async def create_collection(self, collection_name: str, **_: object) -> None:
         self.created.append(collection_name)
+
+    async def get_collection(self, collection_name: str) -> SimpleNamespace:
+        dense = SimpleNamespace(size=self.dense_size)
+        return SimpleNamespace(
+            config=SimpleNamespace(params=SimpleNamespace(vectors={"dense": dense}))
+        )
 
     async def create_payload_index(
         self, collection_name: str, field_name: str, field_schema: object
@@ -173,6 +181,17 @@ async def test_ensure_collection_indexes_a_collection_that_predates_the_indexes(
 
     assert vector_store.client.created == []
     assert {field for _, field, _ in vector_store.client.indexes} == {"notebook_id", "source_id"}
+
+
+async def test_ensure_collection_refuses_a_collection_of_another_width():
+    """An untagged legacy collection built for 1536-d must not take 1024-d vectors."""
+    notebook_id = uuid.uuid4()
+    vector_store = VectorStore(url="http://localhost:6333")
+    name = vector_store.collection_name(notebook_id)
+    vector_store._client = FakeQdrantClient(existing={name}, dense_size=1536)
+
+    with pytest.raises(ValueError, match="1536-d"):
+        await vector_store.ensure_collection(notebook_id, dense_size=1024)
 
 
 def test_sparse_vector_rejects_unparallel_indices_and_values():

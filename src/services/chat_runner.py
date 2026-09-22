@@ -22,7 +22,7 @@ from collections.abc import AsyncIterator, Callable
 
 import structlog
 
-from common.tracing import operation_span
+from common.tracing import operation_span, trace_session
 from services.chat_stream import EVENT_ERROR, ChatStream
 
 log = structlog.get_logger(__name__)
@@ -68,12 +68,23 @@ class ChatRunner:
         grows is the leak this class is written to prevent, and is assertable."""
         return len(self._running)
 
-    async def start(self, thread_id: uuid.UUID, produce: AnswerProducer) -> None:
+    async def start(
+        self,
+        thread_id: uuid.UUID,
+        produce: AnswerProducer,
+        *,
+        session_id: uuid.UUID | None = None,
+        user_id: uuid.UUID | None = None,
+    ) -> None:
         """Begin an answer. Returns as soon as the task is scheduled.
 
         Refuses a thread that is already running: two producers writing one stream
         would interleave their tokens into a single unreadable answer, and the reader
         has no way to tell them apart.
+
+        `session_id` and `user_id` are for tracing only — they group this answer's
+        trace with the rest of its chat session in Phoenix (`trace_session`). The
+        runner does nothing else with them.
         """
         if thread_id in self._running:
             raise ValueError(f"thread {thread_id} is already running")
@@ -81,7 +92,8 @@ class ChatRunner:
         stop = StopSignal()
         self._stops[thread_id] = stop
         task = asyncio.create_task(
-            self._run(thread_id, produce, stop), name=f"chat-run-{thread_id}"
+            self._run(thread_id, produce, stop, session_id=session_id, user_id=user_id),
+            name=f"chat-run-{thread_id}",
         )
         self._running[thread_id] = task
         # Removed by the callback rather than at the end of _run: a task cancelled
@@ -169,7 +181,13 @@ class ChatRunner:
         self._stops.clear()
 
     async def _run(
-        self, thread_id: uuid.UUID, produce: AnswerProducer, stop: StopSignal
+        self,
+        thread_id: uuid.UUID,
+        produce: AnswerProducer,
+        stop: StopSignal,
+        *,
+        session_id: uuid.UUID | None = None,
+        user_id: uuid.UUID | None = None,
     ) -> None:
         saw_terminal = False
         try:
@@ -178,7 +196,11 @@ class ChatRunner:
             # generation, persistence and the terminal event are all inside it, so
             # a trace shows the whole answer including the parts that are not LLM
             # calls. A no-op when tracing is off.
-            with operation_span("chat.answer", **{"workbooklm.thread_id": str(thread_id)}):
+            # `trace_session` outside the span, so the root itself carries
+            # `session.id` — the attribute Phoenix's Sessions view groups by.
+            with trace_session(session_id, user_id), operation_span(
+                "chat.answer", **{"workbooklm.thread_id": str(thread_id)}
+            ):
                 async for event, data in produce(stop):
                     await self._stream.publish(thread_id, event, data)
                     saw_terminal = ChatStream.is_terminal(event)

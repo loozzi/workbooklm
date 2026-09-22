@@ -23,9 +23,13 @@ tracing that is off — which is visible in the startup log, rather than a secon
 configuration channel nobody knows about.
 """
 
+from collections.abc import Sequence
+from contextlib import AbstractContextManager, nullcontext
 from types import TracebackType
+from typing import Any
 
 import structlog
+from openinference.instrumentation import get_attributes_from_context, using_attributes
 from openinference.semconv.trace import OpenInferenceSpanKindValues, SpanAttributes
 from opentelemetry import trace
 from opentelemetry.util.types import AttributeValue
@@ -45,8 +49,15 @@ _TRACER = "workbooklm"
 # second provider and double every span.
 _configured = False
 
+# Which process registered the provider — "api", "worker", "eval". Stamped on every
+# span this module opens, so the one shared project (see `configure_tracing`) can
+# still be filtered down to a process: `workbooklm.service == "worker"`.
+_service: str | None = None
 
-def configure_tracing(settings: Settings, service: str) -> bool:
+
+def configure_tracing(
+    settings: Settings, service: str, *, separate_project: bool = False
+) -> bool:
     """Point this process's LangChain calls at Phoenix. Returns whether it is on.
 
     Never raises. Tracing is instrumentation: a collector that is down, a package
@@ -56,22 +67,29 @@ def configure_tracing(settings: Settings, service: str) -> bool:
     Args:
         settings (Settings): The process's settings; `settings.tracing` decides
             everything, and nothing here reads the environment.
-        service (str): Which process this is — "api", "worker", "eval". It becomes
-            the Phoenix project suffix, so the worker's ingest spans and the API's
-            answer spans are two selectable projects rather than one interleaved
-            stream from two machines.
+        service (str): Which process this is — "api", "worker", "eval". Stamped on
+            every span this module opens as `workbooklm.service`.
+        separate_project (bool): Export into `<project_name>-<service>` instead of
+            the shared `<project_name>`. The API and the worker share one project on
+            purpose: an answer and the ingest that produced its chunks are two halves
+            of one question ("why did it cite *that*?"), and reading them means
+            switching projects otherwise. Eval opts out — a run is dozens of
+            questions against one config, and mixing them into the product's stream
+            buries the real traffic.
 
     Returns:
         bool: True when spans will be exported from now on.
     """
-    global _configured
+    global _configured, _service
     if not settings.tracing.enabled:
         return False
     if _configured:
         return True
 
     tracing = settings.tracing
-    project_name = f"{tracing.project_name}-{service}"
+    project_name = (
+        f"{tracing.project_name}-{service}" if separate_project else tracing.project_name
+    )
     endpoint = _otlp_endpoint(tracing.endpoint)
     try:
         # Imported here rather than at module top so that the import cost — and any
@@ -112,6 +130,7 @@ def configure_tracing(settings: Settings, service: str) -> bool:
         return False
 
     _configured = True
+    _service = service
     log.info("tracing.enabled", endpoint=endpoint, project=project_name)
     return True
 
@@ -198,8 +217,20 @@ class operation_span:
         # RETRIEVER is what turns a search into the panel of scored documents that
         # answers "what did it actually find?".
         self._attributes[SpanAttributes.OPENINFERENCE_SPAN_KIND] = kind.value
+        if _service is not None:
+            self._attributes.setdefault("workbooklm.service", _service)
         self._span = None
         self._active = None
+
+    def _context_attributes(self) -> dict[str, AttributeValue]:
+        """`session.id` / `user.id` set by an enclosing `trace_session`.
+
+        Read at enter, not at construction: the object may be built before the block
+        that sets them is entered. OpenInference's own LangChain spans read the same
+        context by themselves; this is what gives *our* spans the same stamp, so a
+        session's view in Phoenix is complete rather than LLM calls only.
+        """
+        return {key: value for key, value in get_attributes_from_context() if value}
 
     def set(self, **attributes: AttributeValue | None) -> None:
         """Record attributes that are only known once the work is done.
@@ -214,7 +245,7 @@ class operation_span:
 
     def __enter__(self) -> "operation_span":
         self._span = trace.get_tracer(_TRACER).start_as_current_span(
-            self._name, attributes=self._attributes
+            self._name, attributes={**self._context_attributes(), **self._attributes}
         )
         # Returned so the caller can `set()` on the way out. The context manager
         # yields the span itself, which is a no-op span when tracing is off — so
@@ -243,3 +274,168 @@ class operation_span:
         traceback: TracebackType | None,
     ) -> None:
         self.__exit__(exc_type, exc, traceback)
+
+
+def trace_session(
+    session_id: object | None, user_id: object | None = None
+) -> AbstractContextManager[object]:
+    """Stamp every span opened inside with `session.id` (and `user.id`).
+
+    `session.id` is the OpenInference attribute Phoenix groups traces by: its
+    Sessions view shows one chat session as a conversation — each question's trace
+    in order, with its input and output — which is how "the third answer went
+    wrong" gets read in the context of the two before it. Set as a context rather
+    than on one span so it reaches every span of the answer: the LLM calls get it
+    from OpenInference's instrumentor, ours from `operation_span`.
+
+    `user.id` is the internal UUID, never an email — traces leave the database and
+    carry prompts already; they need not also carry an address.
+
+    A no-op when both are None. Works with tracing off — it only sets context keys.
+    """
+    if session_id is None and user_id is None:
+        return nullcontext()
+    return using_attributes(
+        session_id=str(session_id) if session_id is not None else "",
+        user_id=str(user_id) if user_id is not None else "",
+    )
+
+
+class SpanHandle:
+    """A span to annotate later, from code that did not open it.
+
+    The root span of an answer is opened by `ChatRunner`, which knows the thread
+    and nothing else; the question and the final text are known only inside the
+    producer it runs. `current_span()` hands the producer the root while it is
+    still current — before any LLM call has started a child — so it can fill in
+    `input.value` and `output.value`, the two columns Phoenix's trace list shows.
+    Without them every row reads blank and a question can only be found by opening
+    traces one at a time.
+
+    Holding the span rather than looking it up again at the end matters: by then a
+    child may be the current span, and the output would land on the wrong row.
+    """
+
+    def __init__(self, span: trace.Span) -> None:
+        self._span = span
+
+    def set(self, **attributes: AttributeValue | None) -> None:
+        """Set attributes, dropping `None` like `operation_span` does."""
+        for key, value in attributes.items():
+            if value is not None:
+                self._span.set_attribute(key, value)
+
+
+def current_span() -> SpanHandle:
+    """The span current right now, as a handle. A no-op span when tracing is off."""
+    return SpanHandle(trace.get_current_span())
+
+
+class TracedEmbeddingService:
+    """An `EmbeddingService` whose calls each become an EMBEDDING span.
+
+    OpenInference instruments LangChain's chat models and chains, not its
+    `Embeddings` — so the query embedding, the verifier's claim embeddings and the
+    whole ingest batch are invisible in a trace, and the seconds they take show up
+    as an unexplained gap. `rag/` cannot open the spans itself (it never imports
+    this module), so the entry point wraps the service it hands in: same methods,
+    same results, one span around each. Structural typing is what makes this free
+    — `rag/` asks for something with `aembed`/`abatch_embed`, not for the class.
+
+    Texts are exported for a single query (it is short, and it is the thing to
+    read) but only counted for a batch: an ingest batch is the whole document, and
+    shipping it to the collector on every re-ingest is a cost with no reader.
+    Vectors are never exported.
+
+    `span_name` is how two callers of the same model are told apart in one trace:
+    the verifier's claim embeddings run after generation, directly under the
+    answer, and named `embed` they would read as a second retrieval.
+    """
+
+    def __init__(self, inner: Any, model_name: str, span_name: str = "embed") -> None:
+        self._inner = inner
+        self._model_name = model_name
+        self._span_name = span_name
+
+    async def aembed(self, text: str, dimension: int) -> list[float]:
+        with operation_span(
+            self._span_name,
+            kind=OpenInferenceSpanKindValues.EMBEDDING,
+            **{
+                SpanAttributes.EMBEDDING_MODEL_NAME: self._model_name,
+                f"{SpanAttributes.EMBEDDING_EMBEDDINGS}.0.embedding.text": text,
+            },
+        ):
+            return await self._inner.aembed(text, dimension)
+
+    async def abatch_embed(self, texts: Sequence[str], dimension: int) -> list[list[float]]:
+        with operation_span(
+            f"{self._span_name}.batch",
+            kind=OpenInferenceSpanKindValues.EMBEDDING,
+            **{
+                SpanAttributes.EMBEDDING_MODEL_NAME: self._model_name,
+                "workbooklm.embedding.text_count": len(texts),
+                # A query batch (multi-query, HyDE) is a handful of short strings and
+                # worth reading; an ingest batch is not.
+                **(
+                    {
+                        f"{SpanAttributes.EMBEDDING_EMBEDDINGS}.{i}.embedding.text": text
+                        for i, text in enumerate(texts)
+                    }
+                    if len(texts) <= 8
+                    else {}
+                ),
+            },
+        ):
+            return await self._inner.abatch_embed(list(texts), dimension)
+
+    def __getattr__(self, name: str) -> Any:
+        # Everything else (the sync methods) passes straight through, untraced.
+        return getattr(self._inner, name)
+
+
+class TracedVectorStore:
+    """A `VectorStore` whose searches and writes each become a span.
+
+    The retrieve span already lists the documents that came back; what it cannot
+    show is the Qdrant round trip itself — how many legs ran, how long the engine
+    took, and on the ingest side how long the upsert took against the embedding.
+    Wraps rather than edits `VectorStore` for the reason `TracedEmbeddingService`
+    gives. Lifecycle (`connect`, `close`, `ping`) and every untraced method pass
+    through, so the wrapped object can stand in anywhere the original does.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    async def search(self, notebook_id: object, **kwargs: Any) -> Any:
+        legs = [
+            leg
+            for leg, key in (("dense", "query_vector"), ("sparse", "query_sparse_vector"))
+            if kwargs.get(key) is not None
+        ]
+        with operation_span(
+            "qdrant.search",
+            **{
+                "workbooklm.qdrant.collection": self._inner.collection_name(notebook_id),
+                "workbooklm.qdrant.legs": ",".join(legs),
+                "workbooklm.qdrant.limit": kwargs.get("limit"),
+            },
+        ) as span:
+            results = await self._inner.search(notebook_id, **kwargs)
+            span.set(**{"workbooklm.qdrant.result_count": len(results)})
+            return results
+
+    async def upsert_chunks(self, notebook_id: object, chunks: Sequence[Any], *args: Any,
+                            **kwargs: Any) -> None:
+        with operation_span(
+            "qdrant.upsert",
+            **{
+                "workbooklm.qdrant.collection": self._inner.collection_name(notebook_id),
+                "workbooklm.qdrant.point_count": len(chunks),
+            },
+        ):
+            await self._inner.upsert_chunks(notebook_id, chunks, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)

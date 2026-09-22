@@ -39,7 +39,9 @@ class QueueClient:
         """Close the connection to the Redis server. Calling it again is a no-op."""
         # The ARQ worker closes lazily on shutdown, so we don't need to do anything here.
         if self._pool is not None:
-            await self._pool.close()
+            # aclose(), not close(): the pool is a redis.asyncio client, and close()
+            # has been a deprecated alias since redis-py 5.0.1.
+            await self._pool.aclose()
             self._pool = None
 
     async def ping(self) -> bool:

@@ -75,7 +75,7 @@ from eval.schemas import (  # noqa: E402
 from rag.ingestion.chunkers.recursive import RecursiveChunker  # noqa: E402
 from rag.ingestion.chunkers.structural import StructuralChunker  # noqa: E402
 from rag.ingestion.service import IngestionService  # noqa: E402
-from rag.retrieval.embeddings import EmbeddingService  # noqa: E402
+from rag.retrieval.embeddings import EmbeddingService, embedding_fingerprint  # noqa: E402
 from rag.retrieval.pipeline import RetrievalPipeline  # noqa: E402
 from rag.retrieval.query_rewriter import LLMQueryRewriter  # noqa: E402
 from rag.retrieval.sparse_encoder import SparseEncoder  # noqa: E402
@@ -518,13 +518,15 @@ async def run(args: argparse.Namespace) -> int:
     # and the reason to look at its traces is to compare two configs — which is a
     # different question from "why was this one answer slow?" and deserves not to be
     # mixed into the API's stream. Off unless tracing.enabled, like everywhere else.
-    configure_tracing(settings, service="eval")
+    configure_tracing(settings, service="eval", separate_project=True)
 
     embedding_service = EmbeddingService(
         provider=settings.embedding.provider,
         model=settings.embedding.model,
         base_url=settings.embedding.base_url,
         api_key=settings.embedding.api_key,
+        account_id=settings.embedding.account_id,
+        dimensions=settings.embedding.dimensions,
     )
     # Always built, whatever WORKBOOKLM_SPARSE_EMBEDDING__ENABLED says: that setting
     # governs production ingest. The eval index must serve a sparse-leg config too,
@@ -553,6 +555,9 @@ async def run(args: argparse.Namespace) -> int:
         url=settings.qdrant.url,
         api_key=settings.qdrant.api_key,
         collection_prefix=settings.qdrant.collection_prefix,
+        embedding_tag=embedding_fingerprint(
+            settings.embedding.provider, settings.embedding.model, settings.embedding.dimensions
+        ),
     ) as vector_store:
         print(f"index: {vector_store.collection_name(notebook_id)}", file=sys.stderr)
         ingestion = IngestionService(

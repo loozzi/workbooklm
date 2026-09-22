@@ -92,7 +92,7 @@ New here? Start with [high-level-architecture.md](docs/high-level-architecture.m
 | Relational | PostgreSQL + SQLAlchemy (async) | Durable state: notebooks, sources, job lifecycle, chat history |
 | Job queue | ARQ (Redis) | Async-native, minimal config, built-in retry with backoff |
 | Object storage | MinIO (dev) / S3 (prod) | Originals survive worker crashes; prod is a config change |
-| Embeddings | Ollama (local) | Zero cost, model-swappable, no rate limits during development |
+| Embeddings | Ollama (local) · OpenAI · Cloudflare Workers AI | One setting switches provider; Ollama by default for zero cost and no rate limits in development, Workers AI (`@cf/baai/bge-m3`) for a cheap hosted multilingual model |
 | LLM | Provider-agnostic via LangChain | OpenAI, Anthropic, or Ollama by configuration |
 | Reranker | Cohere Rerank or local bge | Highest-impact retrieval improvement; cost vs. latency per deployment |
 | Graph *(Phase 8)* | Neo4j 5 Community | Multi-hop traversal in Cypher plus GDS Leiden for global GraphRAG |
@@ -186,6 +186,41 @@ curl -s localhost:8000/health     # per-dependency status, 503 if any is down
 | `make nuke` | Destroy containers **and volumes** — deletes local data, asks first |
 
 Service consoles while the stack is up: Qdrant at `:6333/dashboard`, MinIO at `:9001` (`minioadmin` / `minioadmin`).
+
+### Choosing an embedding provider
+
+The dense embedder is switched by one line in `src/.env`. Every provider keeps its own credentials, so they can all stay filled in, and only `PROVIDER` decides which one is live:
+
+```bash
+WORKBOOKLM_EMBEDDING__PROVIDER=cloudflare     # ollama (default) | openai | cloudflare
+WORKBOOKLM_EMBEDDING__MODEL=                  # blank → the provider's default model
+WORKBOOKLM_EMBEDDING__DIMENSIONS=             # blank → looked up per (provider, model)
+
+WORKBOOKLM_EMBEDDING__OLLAMA__BASE_URL=http://localhost:11434
+WORKBOOKLM_EMBEDDING__OPENAI__API_KEY=
+WORKBOOKLM_EMBEDDING__CLOUDFLARE__ACCOUNT_ID=
+WORKBOOKLM_EMBEDDING__CLOUDFLARE__API_TOKEN=  # needs the "Workers AI: Read" permission
+```
+
+| Provider | Default model | Dimensions |
+|---|---|---|
+| `ollama` | `qwen3-embedding:0.6b` | 1024 |
+| `openai` | `text-embedding-3-small` | 1536 |
+| `cloudflare` | `@cf/baai/bge-m3` | 1024 |
+
+Other known models and their widths are listed in `EMBEDDING_DIMENSIONS` in [src/config.py](src/config.py). A model that isn't listed there needs `DIMENSIONS` set explicitly, and the app refuses to boot without it rather than guessing. It also refuses to boot when `cloudflare` is selected without credentials.
+
+**Switching model means re-embedding.** Vectors from two models can't be compared, even when they have the same width. Each notebook therefore gets one Qdrant collection per embedding (`notebook_<id>__<fingerprint>`). Right after a switch, retrieval sees an empty collection instead of the other model's vectors. To fill it:
+
+```bash
+# after editing src/.env, restart the worker and the API, then:
+cd src && uv run python ../scripts/reembed_cli.py --dry-run   # list what would be re-ingested
+cd src && uv run python ../scripts/reembed_cli.py             # re-enqueue every processed source
+```
+
+Collections from the previous embedding are kept, so switching back is instant. Deleting a notebook or a source removes every embedding's copy. Anything else that is stale can be dropped from the Qdrant dashboard. See [architecture.md D38](docs/architecture.md) for the reasoning.
+
+> Upgrading from before per-embedding collections: the old `notebook_<id>` collections are no longer read. Run `reembed_cli.py` once.
 
 ---
 

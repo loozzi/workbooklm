@@ -20,11 +20,12 @@ from api.dependencies import (
 from api.errors import (
     SOURCE_IN_PROGRESS,
     SOURCE_NOT_FOUND,
+    SOURCE_UNAVAILABLE,
     ApiError,
     ErrorResponse,
 )
 from common.pagination import Page
-from models.source import SourceStatus
+from models.source import SourceStatus, SourceType
 from repo.sources import SourceDep
 from services.sources import SourceIntakeDep
 from services.storage import ObjectStorage
@@ -56,6 +57,9 @@ class SourceResponse(BaseModel):
     content_hash: str
     file_size_bytes: int
     filename: str
+    # The page's own title for a web source once the worker has fetched it; null
+    # before that and for uploads. `filename` stays the URL either way.
+    title: str | None = None
     source_type: str
     status: SourceStatus
     error_message: str | None
@@ -108,6 +112,15 @@ class NotebookIngestStatus(BaseModel):
         )
 
 
+class AddUrlRequest(BaseModel):
+    """A link to ingest. No `source_type`: this path only ever makes `web` sources, and
+    a field could only contradict it (D22). A plain `str` rather than `HttpUrl` so
+    every rejection is one `SOURCE_INVALID_URL` from the service, with its reason,
+    instead of FastAPI's validation shape for some and ours for the rest."""
+
+    url: str
+
+
 class SourceUploadResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -142,6 +155,32 @@ async def upload_source(
     what a 202 body looks like.
     """
     source = await intake.accept_upload(notebook.id, file)
+    return SourceUploadResponse(source_id=source.id, status=source.status)
+
+
+@router.post(
+    "/notebooks/{notebook_id}/add-url",
+    response_model=SourceUploadResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+        status.HTTP_409_CONFLICT: {"model": ErrorResponse},
+        status.HTTP_422_UNPROCESSABLE_CONTENT: {"model": ErrorResponse},
+    },
+)
+async def add_url(
+    body: AddUrlRequest,
+    notebook: OwnedNotebook,
+    intake: SourceIntakeDep,
+) -> SourceUploadResponse:
+    """Submit a web page as a source. JSON, on its own path (D22).
+
+    Returns as soon as the row is written and the job enqueued — the page is fetched
+    by the worker, so an unreachable site shows up as `status = failed` on the source,
+    not as an error here.
+    """
+    source = await intake.accept_url(notebook.id, body.url)
     return SourceUploadResponse(source_id=source.id, status=source.status)
 
 
@@ -233,6 +272,7 @@ async def get_source(
     responses={
         status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
         status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+        status.HTTP_409_CONFLICT: {"model": ErrorResponse},
     },
 )
 async def download_source(
@@ -252,6 +292,15 @@ async def download_source(
             status_code=status.HTTP_404_NOT_FOUND,
             code=SOURCE_NOT_FOUND,
             message="Source not found",
+        )
+
+    # A web source's key is reserved at submit and filled by the worker's fetch; until
+    # then signing it would redirect the browser to the store's own 404 page.
+    if source.source_type == SourceType.WEB and source.file_size_bytes == 0:
+        raise ApiError(
+            status.HTTP_409_CONFLICT,
+            SOURCE_UNAVAILABLE,
+            "This web page has not been fetched yet.",
         )
 
     url = await storage.presigned_url(source.storage_key)
