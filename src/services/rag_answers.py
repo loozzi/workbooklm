@@ -341,6 +341,7 @@ def _retrieval_attributes(result: RetrievalResult) -> dict:
         "workbooklm.retrieval.rewrite_count": len(result.rewritten_query),
         "workbooklm.retrieval.condense_ms": result.timings.condense_ms,
         "workbooklm.retrieval.rewrite_ms": result.timings.rewrite_ms,
+        "workbooklm.retrieval.embed_ms": result.timings.embed_ms,
         "workbooklm.retrieval.search_ms": result.timings.search_ms,
         "workbooklm.retrieval.rerank_ms": result.timings.rerank_ms,
     }

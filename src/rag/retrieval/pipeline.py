@@ -134,10 +134,17 @@ class RetrievalPipeline:
         standalone_query = await self._condense(query, history, config, timings)
         queries = await self._rewrite(standalone_query, config, timings)
 
-        # No condition around this one: search is the stage that always runs, which is
-        # why it is timed here rather than inside the helper like the optional two.
+        # No condition around these two: encoding and search are the stages that
+        # always run, which is why they are timed here rather than inside the helper
+        # like the optional ones.
         started = time.perf_counter()
-        candidates = await self._search(notebook_id, queries, config, source_ids)
+        dense_vectors, sparse_vectors = await self._encode(queries, config)
+        timings.embed_ms = _elapsed_ms(started)
+
+        started = time.perf_counter()
+        candidates = await self._search(
+            notebook_id, dense_vectors, sparse_vectors, config, source_ids
+        )
         timings.search_ms = _elapsed_ms(started)
 
         # Before reranking and the final cut, per `RetrievalResult.candidate_count`:
@@ -241,18 +248,16 @@ class RetrievalPipeline:
         # A rewriter that returns nothing must not turn into a search for nothing.
         return rewrites or [query]
 
-    async def _search(
+    async def _encode(
         self,
-        notebook_id: object,
         queries: list[str],
         config: RetrievalConfig,
-        source_ids: Sequence[uuid.UUID] | None,
-    ) -> list[ScoredChunk]:
-        """Encode every query, search them concurrently, merge what comes back.
+    ) -> tuple[list[list[float] | None], list[SparseVector | None]]:
+        """One dense and one sparse vector per query, `None` for a disabled leg.
 
-        `source_ids` goes to the store as-is and nothing here filters the results: the
-        scope is applied inside Qdrant, and a second filter in Python would only hide
-        a store that stopped applying it.
+        Apart from `_search` so the two can be timed apart (`StageTimings.embed_ms`):
+        with a hosted embedder this is a network round trip of its own, and folded
+        into the search it read as a slow Qdrant.
         """
         dense_vectors: list[list[float] | None] = [None] * len(queries)
         if config.dense_enabled:
@@ -265,7 +270,22 @@ class RetrievalPipeline:
         sparse_vectors: list[SparseVector | None] = [None] * len(queries)
         if config.sparse_enabled:
             sparse_vectors = list(await self._encode_queries(queries))
+        return dense_vectors, sparse_vectors
 
+    async def _search(
+        self,
+        notebook_id: object,
+        dense_vectors: list[list[float] | None],
+        sparse_vectors: list[SparseVector | None],
+        config: RetrievalConfig,
+        source_ids: Sequence[uuid.UUID] | None,
+    ) -> list[ScoredChunk]:
+        """Search every encoded query concurrently, merge what comes back.
+
+        `source_ids` goes to the store as-is and nothing here filters the results: the
+        scope is applied inside Qdrant, and a second filter in Python would only hide
+        a store that stopped applying it.
+        """
         # One `limit` reaches the store, which spends `LIMIT_FACTOR * limit` per leg
         # internally when fusing. Taking the max rather than the sum: with RRF the two
         # legs are fused into one ranked list, so `dense_top_k` and `sparse_top_k`

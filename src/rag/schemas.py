@@ -477,16 +477,25 @@ class StageTimings(BaseModel):
 
     A stage that did not run stays 0.0 — that is honest here, because it is the
     duration of something that did not happen, not a missing measurement.
+
+    `embed_ms` is the query encoding (dense embedding and BM25) and `search_ms` the
+    Qdrant round trips alone. They were one number until the embedder became a
+    remote API (Cloudflare Workers AI, D38): a local Ollama embeds a query in a few
+    milliseconds, a hosted one in a network round trip, and a `search_ms` that hid
+    the difference pointed the latency budget at Qdrant for a cost it did not incur.
     """
 
     condense_ms: float = 0.0
     rewrite_ms: float = 0.0
+    embed_ms: float = 0.0
     search_ms: float = 0.0
     rerank_ms: float = 0.0
 
     @property
     def total_ms(self) -> float:
-        return self.condense_ms + self.rewrite_ms + self.search_ms + self.rerank_ms
+        return (
+            self.condense_ms + self.rewrite_ms + self.embed_ms + self.search_ms + self.rerank_ms
+        )
 
 
 class RetrievalState(TypedDict):
