@@ -25,13 +25,14 @@ from openinference.semconv.trace import SpanAttributes
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from common.tracing import current_span
+from common.tracing import SpanHandle, current_span
 from models.chat import ChatRole, ChatSession
 from models.source import Source
 from rag.generation.titler import fallback_title
 from rag.schemas import ChatTurn, StatusStage
 from repo.chat import ChatRepository, CitationDraft
 from repo.llm_calls import LlmCallRepository
+from services.answer_timings import AnswerTimings, elapsed_ms
 from services.chat_runner import AnswerProducer, StopSignal
 from services.chat_stream import (
     EVENT_ANSWERED,
@@ -72,10 +73,14 @@ class AnswerRun:
     it to the `LLMClient`s it builds, the titler records into it too — so that
     `build_producer` can write the whole answer's bill to `llm_calls` in one batch,
     linked to the message it produced (§8.3).
+
+    `timings` is the answer's latency breakdown: the engine records retrieval and
+    generation into it, `build_producer` the rest, and logs it once per answer.
     """
 
     retrieved_chunks: list[dict] | None = None
     usage: ListUsageSink = field(default_factory=ListUsageSink)
+    timings: AnswerTimings = field(default_factory=AnswerTimings)
 
 
 class AnswerEngineProtocol(Protocol):
@@ -210,6 +215,7 @@ def build_producer(
         async def persist() -> list[tuple[str, dict]]:
             """Save the answer as it stands; return the events that announce it."""
             nonlocal message_id, title, stopped
+            persist_started = time.perf_counter()
             root_span.set(**{SpanAttributes.OUTPUT_VALUE: "".join(text_parts).strip()})
             settled = await _settle_title(title_task, question) if title_task else None
             # Read once, here: Stop pressed while citations are being scored ends
@@ -235,6 +241,8 @@ def build_producer(
                     title = settled
                 await session.commit()
                 message_id = message.id
+            # Title wait included: an unsettled title holds up `answered` too.
+            run.timings.persist_ms = elapsed_ms(persist_started)
 
             announced = [
                 (EVENT_ANSWERED, {"session_id": str(session_id), "message_id": str(message_id)})
@@ -246,8 +254,10 @@ def build_producer(
             return announced
 
         try:
+            history_started = time.perf_counter()
             async with session_factory() as session:
                 history = await _history(session, session_id)
+            run.timings.history_ms = elapsed_ms(history_started)
 
             async for event, data in engine.answer(
                 question,
@@ -258,6 +268,8 @@ def build_producer(
             ):
                 if event == EVENT_TOKEN:
                     text_parts.append(str(data.get("text", "")))
+                    if run.timings.ttft_ms is None:
+                        run.timings.ttft_ms = elapsed_ms(started)
                 elif event == EVENT_CITATION:
                     citations.append(_to_draft(data))
                 elif event == EVENT_CITATION_VERIFIED:
@@ -293,6 +305,16 @@ def build_producer(
                 await _record_usage(
                     session_factory, run.usage.records, user_id=user_id, session_id=session_id
                 )
+                # Failures belong in the budget too: a p95 computed over the
+                # answers that finished hides the ones that timed out.
+                _report_timings(
+                    run.timings,
+                    started,
+                    root_span,
+                    outcome="failed",
+                    session_id=session_id,
+                    notebook_id=notebook_id,
+                )
                 raise
             # The answer is saved and the client was told so. Whatever failed after
             # that could only cost citation scores, and turning it into `error` would
@@ -314,10 +336,18 @@ def build_producer(
             message_id=message_id,
         )
 
+        _report_timings(
+            run.timings,
+            started,
+            root_span,
+            outcome="stopped" if stopped else "answered",
+            session_id=session_id,
+            notebook_id=notebook_id,
+        )
         yield EVENT_DONE, {
             "session_id": str(session_id),
             "message_id": str(message_id),
-            "generation_time_ms": int((time.perf_counter() - started) * 1000),
+            "generation_time_ms": int(run.timings.total_ms),
             "model_name": model_name,
             # What generation actually read, not how many chunks got cited: the
             # number answers "how much evidence was behind this?", and an answer
@@ -329,6 +359,36 @@ def build_producer(
         }
 
     return produce
+
+
+def _report_timings(
+    timings: AnswerTimings,
+    started: float,
+    span: SpanHandle,
+    *,
+    outcome: str,
+    session_id: uuid.UUID,
+    notebook_id: uuid.UUID | None,
+) -> None:
+    """Close the clock and publish the breakdown: one log line, and the root span.
+
+    One line per answer carrying every stage, rather than a line per stage: p50 and
+    p95 of any stage are then one query over one event name, and the stages of an
+    answer can never be split across log shipping batches.
+
+    On the root span as well, so Phoenix can sort traces by any stage (`SpanHandle`
+    drops the `None`s, which an OpenTelemetry attribute cannot hold).
+    """
+    timings.total_ms = elapsed_ms(started)
+    fields = timings.fields()
+    log.info(
+        "chat.answer.timings",
+        outcome=outcome,
+        session_id=str(session_id),
+        notebook_id=str(notebook_id) if notebook_id is not None else None,
+        **fields,
+    )
+    span.set(**{f"workbooklm.latency.{name}": value for name, value in fields.items()})
 
 
 async def _record_verdicts(

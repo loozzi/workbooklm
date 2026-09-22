@@ -17,6 +17,7 @@ per run — and because condenser, rewriter and generation all take that same wr
 every provider call an answer makes lands in one sink under one notebook id.
 """
 
+import time
 import uuid
 from collections.abc import AsyncIterator, Sequence
 
@@ -49,8 +50,10 @@ from rag.schemas import (
     RetrievalConfig,
     RetrievalResult,
     StatusEvent,
+    StatusStage,
     TokenEvent,
 )
+from services.answer_timings import AnswerTimings, elapsed_ms
 from services.chat_answers import AnswerRun
 from services.chat_stream import (
     EVENT_CITATION,
@@ -172,14 +175,21 @@ class RagAnswerEngine:
 
         llm = self._client(notebook_id, run.usage if run is not None else None)
         turns = list(history)
+        # Into the run's when there is one, so the producer can log it; a throwaway
+        # otherwise, so the timing code below has one shape either way.
+        timings = run.timings if run is not None else AnswerTimings()
 
         yield EVENT_STATUS, {"stage": "retrieving"}
+        started = time.perf_counter()
         result = await self._retrieve(llm, notebook_id, question, turns, source_ids)
+        timings.record_retrieval(result.timings, elapsed_ms(started))
         if run is not None:
             run.retrieved_chunks = _snapshot(result)
 
         generation = GenerationService(llm, self._verifier, self._generation_config)
-        async for event in generation.astream_answer(question, result.chunks, turns):
+        async for event in _timed_generation(
+            generation.astream_answer(question, result.chunks, turns), timings
+        ):
             yield _to_wire(event)
 
     async def title(
@@ -258,6 +268,48 @@ class RagAnswerEngine:
             )
             span.set(**_retrieval_attributes(result))
         return result
+
+
+async def _timed_generation(
+    events: AsyncIterator[AnswerStreamEvent], timings: AnswerTimings
+) -> AsyncIterator[AnswerStreamEvent]:
+    """Pass generation's events through, reading its stage boundaries off them.
+
+    Timed here, from the events, rather than inside `GenerationService`: the events
+    already mark every boundary the budget needs — the first token, the text being
+    final, the last score — so `rag/` stays unaware it is measured, exactly as it
+    is unaware it is traced.
+
+    The clock keeps running while the consumer holds a yielded event (the producer
+    writes the answer to Postgres on `status: verifying` before asking for the next
+    one), so `verify_ms` is when the last score *reached the run*, which is what a
+    user waits for — not the verifier's own compute time.
+    """
+    started = time.perf_counter()
+    text_final: float | None = None
+    verifying_since: float | None = None
+    async for event in events:
+        if isinstance(event, TokenEvent):
+            if timings.first_token_ms is None:
+                timings.first_token_ms = elapsed_ms(started)
+        elif text_final is None and (
+            isinstance(event, CitationEvent)
+            or (isinstance(event, StatusEvent) and event.stage == StatusStage.VERIFYING)
+        ):
+            # The first non-token event after the stream: the text cannot change.
+            text_final = time.perf_counter()
+            timings.generate_ms = elapsed_ms(started)
+        if (
+            verifying_since is None
+            and isinstance(event, StatusEvent)
+            and event.stage == StatusStage.VERIFYING
+        ):
+            verifying_since = time.perf_counter()
+        yield event
+    if text_final is None:
+        timings.generate_ms = elapsed_ms(started)
+    if verifying_since is not None:
+        timings.verify_ms = elapsed_ms(verifying_since)
 
 
 def _to_wire(event: AnswerStreamEvent) -> tuple[str, dict]:

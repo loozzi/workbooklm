@@ -15,6 +15,7 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from models.chat import ChatCitation, ChatRole
 from models.llm_call import LlmCall, LlmCallStatus
@@ -563,3 +564,62 @@ async def test_a_failure_after_answered_still_ends_the_thread_with_done(
     messages = await ChatRepository(session).load_history(chat_session.id)
     assert messages[-1].content == "An answer [1]."
     assert messages[-1].citations[0].verified is False
+
+
+# ── the latency budget ───────────────────────────────────────────────────────
+
+
+class FailingEngine:
+    async def answer(self, question: str, **_) -> AsyncIterator[tuple[str, dict]]:
+        yield "token", {"text": "Half an"}
+        raise RuntimeError("provider went away")
+
+
+async def test_every_answer_logs_one_line_with_every_stage(
+    session: AsyncSession, notebook: Notebook, sources: list[Source], session_factory
+):
+    chat_session = await a_conversation(session, notebook, "why?")
+    with capture_logs() as logs:
+        events = await run(
+            build_producer(
+                engine=VerifyingEngine(sources),
+                session_factory=session_factory,
+                session_id=chat_session.id,
+                question="why?",
+                notebook_id=notebook.id,
+            )
+        )
+
+    [line] = [entry for entry in logs if entry["event"] == "chat.answer.timings"]
+    assert line["outcome"] == "answered"
+    assert line["session_id"] == str(chat_session.id)
+    # The producer's own stages are measured; the engine's stay 0.0 because this
+    # scripted engine records none — a stage that did not run, not a missing one.
+    assert line["history_ms"] > 0
+    assert line["persist_ms"] > 0
+    assert line["retrieve_ms"] == 0.0
+    assert line["ttft_ms"] is not None
+    assert line["total_ms"] >= line["ttft_ms"]
+    # `done` reports the same clock rather than a second reading of it.
+    assert dict(events[-1][1])["generation_time_ms"] == int(line["total_ms"])
+
+
+async def test_a_failed_answer_is_still_counted_in_the_budget(
+    session: AsyncSession, notebook: Notebook, session_factory
+):
+    """A p95 over the answers that finished would hide the ones that did not."""
+    chat_session = await a_conversation(session, notebook, "why?")
+    with capture_logs() as logs, pytest.raises(RuntimeError):
+        await run(
+            build_producer(
+                engine=FailingEngine(),
+                session_factory=session_factory,
+                session_id=chat_session.id,
+                question="why?",
+                notebook_id=notebook.id,
+            )
+        )
+
+    [line] = [entry for entry in logs if entry["event"] == "chat.answer.timings"]
+    assert line["outcome"] == "failed"
+    assert line["ttft_ms"] is not None
