@@ -48,6 +48,16 @@ services:
       - "${WORKBOOKLM_QDRANT__GRPC_PORT:-6334}:6334"   # gRPC
     volumes:
       - qdrantdata:/qdrant/storage
+    # Every segment of every collection holds RocksDB files open, so descriptors
+    # scale with collections × segments — and there is one collection per notebook
+    # per embedding (D38), plus the ones integration tests and eval runs create.
+    # Docker's default of 1024 runs out at a few dozen collections, and Qdrant then
+    # fails creates and flushes with "Too many open files", leaving half-created
+    # collection directories behind. 65535 is Qdrant's own recommendation.
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
     healthcheck:
       # The qdrant image ships no curl/wget, so probe the port with bash's /dev/tcp.
       test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
