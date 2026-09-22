@@ -92,7 +92,10 @@ services:
     # seconds went across condense -> rewrite -> search -> generate. The app exports
     # nothing until WORKBOOKLM_TRACING__ENABLED=true, so this container is idle —
     # and cheap — on a stack that has not turned it on.
-    image: arizephoenix/phoenix:version-12.6.0
+    # Not below 19: 12.x's Sessions table navigates to the row *index*
+    # (`/sessions/0`) instead of the session id, so no chat session could be opened.
+    # Upgrades migrate the SQLite DB forward only — back up the volume first.
+    image: arizephoenix/phoenix:version-19.21.0
     container_name: workbooklm-phoenix
     restart: unless-stopped
     environment:
