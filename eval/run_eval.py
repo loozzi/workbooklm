@@ -159,6 +159,21 @@ class EvalConfig(BaseModel):
         ).hexdigest()
 
 
+def index_encoders(settings: Settings) -> dict[str, object]:
+    """The encoders an eval index was built with — part of its notebook id.
+
+    A function rather than inline in `run`, so `scripts/latency_cli.py` derives the
+    same id and times answers against the very index this harness built.
+    """
+    return {
+        "embedding": f"{settings.embedding.provider}/{settings.embedding.model}",
+        "embedding_dimension": settings.embedding.dimensions,
+        "sparse": settings.sparse_embedding.model,
+        "sparse_language": settings.sparse_embedding.language,
+        "sparse_disable_stemmer": settings.sparse_embedding.disable_stemmer,
+    }
+
+
 def index_notebook_id(
     dataset_notebook_id: str,
     corpus_version: str,
@@ -538,15 +553,8 @@ async def run(args: argparse.Namespace) -> int:
         disable_stemmer=settings.sparse_embedding.disable_stemmer,
         cache_dir=settings.sparse_embedding.cache_dir,
     )
-    index_models: dict[str, object] = {
-        "embedding": f"{settings.embedding.provider}/{settings.embedding.model}",
-        "embedding_dimension": settings.embedding.dimensions,
-        "sparse": settings.sparse_embedding.model,
-        "sparse_language": settings.sparse_embedding.language,
-        "sparse_disable_stemmer": settings.sparse_embedding.disable_stemmer,
-    }
     notebook_id = index_notebook_id(
-        dataset_notebook, manifest.corpus_version, config, index_models
+        dataset_notebook, manifest.corpus_version, config, index_encoders(settings)
     )
 
     uses_llm = config.retrieval.rewrite_strategy != "none"
