@@ -368,6 +368,8 @@ async def ask(
             titler=titler if needs_title else None,
             user_id=current_user.id,
         ),
+        session_id=chat_session.id,
+        user_id=current_user.id,
     )
     return AskResponse(thread_id=thread_id, session_id=chat_session.id)
 

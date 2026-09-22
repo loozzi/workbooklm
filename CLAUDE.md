@@ -153,6 +153,9 @@ These are rules, not preferences (`docs/software-architecture.md` §10):
   `LLMClient` names every LLM span after its `operation`. `current_span()` lets the producer
   put the question and the answer on the `chat.answer` root. API and worker export to one
   Phoenix project (`workbooklm.service` tells them apart); eval keeps its own (D39).
+  `ChatRunner` wraps each answer in `trace_session(session_id, user_id)`, which stamps
+  OpenInference's `session.id`/`user.id` on every span of it, so Phoenix's Sessions view shows
+  a chat session as one conversation.
 - `src/services/identity.py` — the word "Firebase" stays in this file. `DevIdentityVerifier` accepts
   `dev:<email>` (and `dev-expired:<email>` to test the refresh path), which is what keeps the suite
   and CLIs free of a network and a Firebase project.

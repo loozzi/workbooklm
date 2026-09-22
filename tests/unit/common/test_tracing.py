@@ -19,6 +19,7 @@ from common.tracing import (
     configure_tracing,
     current_span,
     operation_span,
+    trace_session,
 )
 from config import AuthSettings, Settings, TracingSettings
 
@@ -338,3 +339,28 @@ async def test_vector_store_calls_become_spans_and_the_rest_passes_through(spans
     assert search["workbooklm.qdrant.result_count"] == 2
     assert search["workbooklm.qdrant.collection"] == "notebook_n__tag"
     assert finished["qdrant.upsert"].attributes["workbooklm.qdrant.point_count"] == 3
+
+
+def test_a_session_stamps_the_root_and_every_span_under_it(spans):
+    """`session.id` is what Phoenix's Sessions view groups one chat's traces by."""
+    with (
+        trace_session("sess-1", "user-1"),
+        operation_span("chat.answer"),
+        operation_span("retrieve"),
+    ):
+        pass
+
+    for span in spans.get_finished_spans():
+        assert span.attributes["session.id"] == "sess-1"
+        assert span.attributes["user.id"] == "user-1"
+
+
+def test_no_session_means_no_session_attributes(spans):
+    with trace_session(None), operation_span("ingest.source"):
+        pass
+    with operation_span("after"):
+        pass
+
+    for span in spans.get_finished_spans():
+        assert "session.id" not in span.attributes
+        assert "user.id" not in span.attributes

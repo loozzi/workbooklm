@@ -24,10 +24,12 @@ configuration channel nobody knows about.
 """
 
 from collections.abc import Sequence
+from contextlib import AbstractContextManager, nullcontext
 from types import TracebackType
 from typing import Any
 
 import structlog
+from openinference.instrumentation import get_attributes_from_context, using_attributes
 from openinference.semconv.trace import OpenInferenceSpanKindValues, SpanAttributes
 from opentelemetry import trace
 from opentelemetry.util.types import AttributeValue
@@ -220,6 +222,16 @@ class operation_span:
         self._span = None
         self._active = None
 
+    def _context_attributes(self) -> dict[str, AttributeValue]:
+        """`session.id` / `user.id` set by an enclosing `trace_session`.
+
+        Read at enter, not at construction: the object may be built before the block
+        that sets them is entered. OpenInference's own LangChain spans read the same
+        context by themselves; this is what gives *our* spans the same stamp, so a
+        session's view in Phoenix is complete rather than LLM calls only.
+        """
+        return {key: value for key, value in get_attributes_from_context() if value}
+
     def set(self, **attributes: AttributeValue | None) -> None:
         """Record attributes that are only known once the work is done.
 
@@ -233,7 +245,7 @@ class operation_span:
 
     def __enter__(self) -> "operation_span":
         self._span = trace.get_tracer(_TRACER).start_as_current_span(
-            self._name, attributes=self._attributes
+            self._name, attributes={**self._context_attributes(), **self._attributes}
         )
         # Returned so the caller can `set()` on the way out. The context manager
         # yields the span itself, which is a no-op span when tracing is off — so
@@ -262,6 +274,31 @@ class operation_span:
         traceback: TracebackType | None,
     ) -> None:
         self.__exit__(exc_type, exc, traceback)
+
+
+def trace_session(
+    session_id: object | None, user_id: object | None = None
+) -> AbstractContextManager[object]:
+    """Stamp every span opened inside with `session.id` (and `user.id`).
+
+    `session.id` is the OpenInference attribute Phoenix groups traces by: its
+    Sessions view shows one chat session as a conversation — each question's trace
+    in order, with its input and output — which is how "the third answer went
+    wrong" gets read in the context of the two before it. Set as a context rather
+    than on one span so it reaches every span of the answer: the LLM calls get it
+    from OpenInference's instrumentor, ours from `operation_span`.
+
+    `user.id` is the internal UUID, never an email — traces leave the database and
+    carry prompts already; they need not also carry an address.
+
+    A no-op when both are None. Works with tracing off — it only sets context keys.
+    """
+    if session_id is None and user_id is None:
+        return nullcontext()
+    return using_attributes(
+        session_id=str(session_id) if session_id is not None else "",
+        user_id=str(user_id) if user_id is not None else "",
+    )
 
 
 class SpanHandle:
