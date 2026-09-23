@@ -51,9 +51,10 @@ async def an_exchange(session: AsyncSession, notebook_id: str, source: Source) -
     """A question and a cited answer, written the way the SSE route will write them."""
     repo = ChatRepository(session)
     chat = await repo.create_session(uuid.UUID(notebook_id), title="Benchmarks")
-    await repo.append_user_message(chat, "What did it score?")
-    await repo.append_assistant_message(
+    question = await repo.append_question(chat, "What did it score?", parent_answer_id=None)
+    await repo.append_answer(
         chat,
+        question,
         "It scored 91.2 [1].",
         model_name="claude-sonnet-5",
         citations=[

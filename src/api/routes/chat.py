@@ -247,8 +247,8 @@ async def list_chat_messages(
     everywhere else. Ordering is `position`, the conversation's own sequence, because
     `created_at` is identical for turns written in one transaction.
     """
-    chat_session = await _owned_session(chat_repo, current_user, session_id)
-    messages = _flatten(await chat_repo.load_history(chat_session))
+    await _owned_session(chat_repo, current_user, session_id)
+    messages = _flatten(await chat_repo.load_history(session_id))
     return Page[ChatMessageResponse](
         items=messages,
         total=len(messages),

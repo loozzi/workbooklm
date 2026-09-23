@@ -17,7 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
-from models.chat import ChatCitation, ChatRole
+from models.chat import ChatCitation, ChatSession
 from models.llm_call import LlmCall, LlmCallStatus
 from models.notebook import Notebook
 from models.source import Source, SourceStatus, SourceType
@@ -124,15 +124,32 @@ async def run(producer) -> list[tuple[str, dict]]:
     return [event async for event in producer(StopSignal())]
 
 
+async def ask(repo: ChatRepository, chat_session: ChatSession, text: str):
+    """A question on the active branch, the way the route commits one."""
+    return await repo.append_question(
+        chat_session, text, parent_answer_id=chat_session.active_answer_id
+    )
+
+
+async def answered(repo: ChatRepository, chat_session: ChatSession, question: str, text: str, **kw):
+    """One full exchange: the question, then an answer that becomes active."""
+    message = await ask(repo, chat_session, question)
+    return await repo.append_answer(chat_session, message, text, **kw)
+
+
 async def a_conversation(session: AsyncSession, notebook: Notebook, question: str):
-    """A session with one answered turn behind it, then `question` asked."""
+    """A session with one answered turn behind it, then `question` asked.
+
+    Returns the session and the pending question, because `build_producer` now takes
+    the id of the question it is answering — the same argument a retry passes, which
+    is what makes the two one code path.
+    """
     repo = ChatRepository(session)
     chat_session = await repo.create_session(notebook.id)
-    await repo.append_user_message(chat_session, "What is RRF?")
-    await repo.append_assistant_message(chat_session, "Reciprocal rank fusion.")
-    await repo.append_user_message(chat_session, question)
+    await answered(repo, chat_session, "What is RRF?", "Reciprocal rank fusion.")
+    message = await ask(repo, chat_session, question)
     await session.commit()
-    return chat_session
+    return chat_session, message
 
 
 # ── what the engine is handed ────────────────────────────────────────────────
@@ -141,7 +158,7 @@ async def a_conversation(session: AsyncSession, notebook: Notebook, question: st
 async def test_the_engine_receives_the_notebook_and_the_conversation(
     session: AsyncSession, notebook: Notebook, session_factory
 ):
-    chat_session = await a_conversation(session, notebook, "and the second one?")
+    chat_session, message = await a_conversation(session, notebook, "and the second one?")
     engine = RecordingEngine()
 
     await run(
@@ -149,6 +166,7 @@ async def test_the_engine_receives_the_notebook_and_the_conversation(
             engine=engine,
             session_factory=session_factory,
             session_id=chat_session.id,
+            message_id=message.id,
             question="and the second one?",
             notebook_id=notebook.id,
         )
@@ -167,7 +185,7 @@ async def test_the_question_being_answered_is_not_repeated_in_the_history(
     Left in, the condenser would be asked to resolve a follow-up against a
     transcript whose last line is that same follow-up.
     """
-    chat_session = await a_conversation(session, notebook, "and the second one?")
+    chat_session, message = await a_conversation(session, notebook, "and the second one?")
     engine = RecordingEngine()
 
     await run(
@@ -175,6 +193,7 @@ async def test_the_question_being_answered_is_not_repeated_in_the_history(
             engine=engine,
             session_factory=session_factory,
             session_id=chat_session.id,
+            message_id=message.id,
             question="and the second one?",
             notebook_id=notebook.id,
         )
@@ -188,7 +207,7 @@ async def test_the_first_question_of_a_conversation_has_an_empty_history(
 ):
     repo = ChatRepository(session)
     chat_session = await repo.create_session(notebook.id)
-    await repo.append_user_message(chat_session, "First question")
+    message = await ask(repo, chat_session, "First question")
     await session.commit()
     engine = RecordingEngine()
 
@@ -197,6 +216,7 @@ async def test_the_first_question_of_a_conversation_has_an_empty_history(
             engine=engine,
             session_factory=session_factory,
             session_id=chat_session.id,
+            message_id=message.id,
             question="First question",
             notebook_id=notebook.id,
         )
@@ -212,10 +232,11 @@ async def test_a_question_whose_run_failed_is_left_out_of_the_history(
     questions in a row, and the condenser would fold the dead one into the live one."""
     repo = ChatRepository(session)
     chat_session = await repo.create_session(notebook.id)
-    await repo.append_user_message(chat_session, "What is RRF?")
-    await repo.append_assistant_message(chat_session, "Reciprocal rank fusion.")
-    await repo.append_user_message(chat_session, "a question whose run failed")
-    await repo.append_user_message(chat_session, "and the second one?")
+    await answered(repo, chat_session, "What is RRF?", "Reciprocal rank fusion.")
+    # Both hang off the same answer: the failed run never moved the pointer, so the
+    # next question was asked from the same place.
+    await ask(repo, chat_session, "a question whose run failed")
+    message = await ask(repo, chat_session, "and the second one?")
     await session.commit()
     engine = RecordingEngine()
 
@@ -224,6 +245,7 @@ async def test_a_question_whose_run_failed_is_left_out_of_the_history(
             engine=engine,
             session_factory=session_factory,
             session_id=chat_session.id,
+            message_id=message.id,
             question="and the second one?",
             notebook_id=notebook.id,
         )
@@ -240,9 +262,8 @@ async def test_an_answer_stopped_before_its_first_token_is_left_out_with_its_que
 ):
     repo = ChatRepository(session)
     chat_session = await repo.create_session(notebook.id)
-    await repo.append_user_message(chat_session, "Stopped at once")
-    await repo.append_assistant_message(chat_session, "", stopped=True)
-    await repo.append_user_message(chat_session, "Next question")
+    await answered(repo, chat_session, "Stopped at once", "", stopped=True)
+    message = await ask(repo, chat_session, "Next question")
     await session.commit()
     engine = RecordingEngine()
 
@@ -251,6 +272,7 @@ async def test_an_answer_stopped_before_its_first_token_is_left_out_with_its_que
             engine=engine,
             session_factory=session_factory,
             session_id=chat_session.id,
+            message_id=message.id,
             question="Next question",
             notebook_id=notebook.id,
         )
@@ -265,7 +287,7 @@ async def test_an_answer_stopped_before_its_first_token_is_left_out_with_its_que
 async def test_the_retrieval_snapshot_is_persisted_and_counted_in_done(
     session: AsyncSession, notebook: Notebook, session_factory
 ):
-    chat_session = await a_conversation(session, notebook, "why?")
+    chat_session, message = await a_conversation(session, notebook, "why?")
     snapshot = [{"chunk_id": str(uuid.uuid4()), "score": 0.9} for _ in range(3)]
 
     events = await run(
@@ -273,6 +295,7 @@ async def test_the_retrieval_snapshot_is_persisted_and_counted_in_done(
             engine=RecordingEngine(snapshot=snapshot),
             session_factory=session_factory,
             session_id=chat_session.id,
+            message_id=message.id,
             question="why?",
             notebook_id=notebook.id,
         )
@@ -283,15 +306,15 @@ async def test_the_retrieval_snapshot_is_persisted_and_counted_in_done(
     # of ten sources still stood on ten.
     assert done["chunks_used_count"] == 3
 
-    messages = await ChatRepository(session).load_history(chat_session.id)
-    assert messages[-1].retrieved_chunks_json == snapshot
+    history = await ChatRepository(session).load_history(chat_session.id)
+    assert history[-1].answer.retrieved_chunks_json == snapshot
 
 
 async def test_each_cited_chunk_keeps_its_own_source(
     session: AsyncSession, notebook: Notebook, sources: list[Source], session_factory
 ):
     """A claim can rest on chunks from two documents, and the table records that."""
-    chat_session = await a_conversation(session, notebook, "why?")
+    chat_session, message = await a_conversation(session, notebook, "why?")
     chunk_ids = [uuid.uuid4(), uuid.uuid4()]
     citation = {
         "index": 1,
@@ -308,13 +331,14 @@ async def test_each_cited_chunk_keeps_its_own_source(
             engine=RecordingEngine(citation=citation),
             session_factory=session_factory,
             session_id=chat_session.id,
+            message_id=message.id,
             question="why?",
             notebook_id=notebook.id,
         )
     )
 
-    messages = await ChatRepository(session).load_history(chat_session.id)
-    stored = messages[-1].citations[0]
+    history = await ChatRepository(session).load_history(chat_session.id)
+    stored = history[-1].answer.citations[0]
     assert [chunk.source_id for chunk in stored.chunks] == [sources[0].id, sources[1].id]
 
 
@@ -322,7 +346,7 @@ async def test_an_engine_that_sends_only_the_singular_source_id_still_persists(
     session: AsyncSession, notebook: Notebook, sources: list[Source], session_factory
 ):
     """The documented §7.2 payload has one `source_id`; `source_ids` is additive."""
-    chat_session = await a_conversation(session, notebook, "why?")
+    chat_session, message = await a_conversation(session, notebook, "why?")
     citation = {
         "index": 1,
         "claim": "It says so.",
@@ -337,15 +361,16 @@ async def test_an_engine_that_sends_only_the_singular_source_id_still_persists(
             engine=RecordingEngine(citation=citation),
             session_factory=session_factory,
             session_id=chat_session.id,
+            message_id=message.id,
             question="why?",
             notebook_id=notebook.id,
         )
     )
 
-    messages = await ChatRepository(session).load_history(chat_session.id)
-    stored = messages[-1].citations[0]
+    history = await ChatRepository(session).load_history(chat_session.id)
+    stored = history[-1].answer.citations[0]
     assert [chunk.source_id for chunk in stored.chunks] == [sources[0].id, sources[0].id]
-    assert messages[-1].role is ChatRole.ASSISTANT
+    assert history[-1].answer is not None
 
 
 # ── the cost ledger (§8.3) ────────────────────────────────────────────────────
@@ -401,7 +426,7 @@ async def test_every_call_of_an_answer_is_written_to_the_ledger_with_its_message
     session: AsyncSession, notebook: Notebook, session_factory
 ):
     owner, notebook_id = notebook.user_id, notebook.id  # read before any expire_all()
-    chat_session = await a_conversation(session, notebook, "and the second one?")
+    chat_session, message = await a_conversation(session, notebook, "and the second one?")
     chat_session_id = chat_session.id
 
     events = await run(
@@ -409,6 +434,7 @@ async def test_every_call_of_an_answer_is_written_to_the_ledger_with_its_message
             engine=BillingEngine(notebook.id),
             session_factory=session_factory,
             session_id=chat_session.id,
+            message_id=message.id,
             question="and the second one?",
             notebook_id=notebook.id,
             titler=BillingTitler(),
@@ -416,10 +442,10 @@ async def test_every_call_of_an_answer_is_written_to_the_ledger_with_its_message
         )
     )
 
-    message_id = uuid.UUID(events[-1][1]["message_id"])
+    answer_id = uuid.UUID(events[-1][1]["answer_id"])
     rows = await ledger(session)
     assert [row.operation for row in rows] == ["condense_query", "generate", "title"]
-    assert {row.message_id for row in rows} == {message_id}
+    assert {row.answer_id for row in rows} == {answer_id}
     assert {row.session_id for row in rows} == {chat_session_id}
     assert {row.user_id for row in rows} == {owner}
     assert {row.notebook_id for row in rows} == {notebook_id}
@@ -430,15 +456,16 @@ async def test_every_call_of_an_answer_is_written_to_the_ledger_with_its_message
 async def test_a_failed_run_still_writes_the_calls_it_made(
     session: AsyncSession, notebook: Notebook, session_factory
 ):
-    """They were billed. No message exists to link them to, so message_id is null —
+    """They were billed. No answer exists to link them to, so answer_id is null —
     but they were spent in this chat, and per-chat usage must count them."""
     owner = notebook.user_id  # read before any expire_all()
-    chat_session = await a_conversation(session, notebook, "and the second one?")
+    chat_session, message = await a_conversation(session, notebook, "and the second one?")
     chat_session_id = chat_session.id
     producer = build_producer(
         engine=BillingEngine(notebook.id, fail=True),
         session_factory=session_factory,
         session_id=chat_session.id,
+        message_id=message.id,
         question="and the second one?",
         notebook_id=notebook.id,
         user_id=owner,
@@ -452,7 +479,7 @@ async def test_a_failed_run_still_writes_the_calls_it_made(
         ("condense_query", LlmCallStatus.OK),
         ("generate", LlmCallStatus.ERROR),
     ]
-    assert {row.message_id for row in rows} == {None}
+    assert {row.answer_id for row in rows} == {None}
     assert {row.session_id for row in rows} == {chat_session_id}
     assert rows[1].error_type == "RateLimitError"
 
@@ -464,13 +491,14 @@ async def test_a_ledger_that_cannot_be_written_does_not_cost_the_answer(
         raise RuntimeError("ledger table missing")
 
     monkeypatch.setattr(LlmCallRepository, "add_many", broken)
-    chat_session = await a_conversation(session, notebook, "and the second one?")
+    chat_session, message = await a_conversation(session, notebook, "and the second one?")
 
     events = await run(
         build_producer(
             engine=BillingEngine(notebook.id),
             session_factory=session_factory,
             session_id=chat_session.id,
+            message_id=message.id,
             question="and the second one?",
             notebook_id=notebook.id,
         )
@@ -484,12 +512,13 @@ async def test_ledger_rows_outlive_the_notebook_they_were_spent_on(
 ):
     """ON DELETE SET NULL: deleting a notebook must not shrink last month's bill."""
     owner, notebook_id = notebook.user_id, notebook.id  # read before any expire_all()
-    chat_session = await a_conversation(session, notebook, "and the second one?")
+    chat_session, message = await a_conversation(session, notebook, "and the second one?")
     await run(
         build_producer(
             engine=BillingEngine(notebook.id),
             session_factory=session_factory,
             session_id=chat_session.id,
+            message_id=message.id,
             question="and the second one?",
             notebook_id=notebook.id,
             user_id=owner,
@@ -501,7 +530,7 @@ async def test_ledger_rows_outlive_the_notebook_they_were_spent_on(
 
     rows = await ledger(session)
     assert len(rows) == 2
-    assert {(row.notebook_id, row.message_id) for row in rows} == {(None, None)}
+    assert {(row.notebook_id, row.answer_id) for row in rows} == {(None, None)}
     assert {row.user_id for row in rows} == {owner}
 
 
@@ -511,11 +540,12 @@ async def test_ledger_rows_outlive_the_notebook_they_were_spent_on(
 async def test_the_answer_is_saved_and_announced_before_its_citations_are_scored(
     session: AsyncSession, notebook: Notebook, sources: list[Source], session_factory
 ):
-    chat_session = await a_conversation(session, notebook, "why?")
+    chat_session, message = await a_conversation(session, notebook, "why?")
     producer = build_producer(
         engine=VerifyingEngine(sources),
         session_factory=session_factory,
         session_id=chat_session.id,
+        message_id=message.id,
         question="why?",
         notebook_id=notebook.id,
     )
@@ -529,17 +559,17 @@ async def test_the_answer_is_saved_and_announced_before_its_citations_are_scored
                 saved_when_answered = (
                     await probe.execute(select(ChatCitation.verified))
                 ).scalars().all()
-            answered_id = data["message_id"]
+            answered_id = data["answer_id"]
         if name == "done":
             done = data
 
     # Saved (unscored) by the time the client may unlock; scored by `done`.
     assert names == ["token", "citation", "answered", "status", "citation_verified", "done"]
     assert saved_when_answered == [False]
-    assert answered_id == done["message_id"]
+    assert answered_id == done["answer_id"]
 
-    messages = await ChatRepository(session).load_history(chat_session.id)
-    stored = messages[-1].citations[0]
+    history = await ChatRepository(session).load_history(chat_session.id)
+    stored = history[-1].answer.citations[0]
     await session.refresh(stored)
     assert stored.verified is True
     assert stored.confidence == pytest.approx(0.93)
@@ -549,21 +579,22 @@ async def test_a_failure_after_answered_still_ends_the_thread_with_done(
     session: AsyncSession, notebook: Notebook, sources: list[Source], session_factory
 ):
     """The client already acted on `answered`; an `error` now would contradict it."""
-    chat_session = await a_conversation(session, notebook, "why?")
+    chat_session, message = await a_conversation(session, notebook, "why?")
     events = await run(
         build_producer(
             engine=VerifyingEngine(sources, fail_after_verifying=True),
             session_factory=session_factory,
             session_id=chat_session.id,
+            message_id=message.id,
             question="why?",
             notebook_id=notebook.id,
         )
     )
 
     assert [name for name, _ in events][-1] == "done"
-    messages = await ChatRepository(session).load_history(chat_session.id)
-    assert messages[-1].content == "An answer [1]."
-    assert messages[-1].citations[0].verified is False
+    history = await ChatRepository(session).load_history(chat_session.id)
+    assert history[-1].answer.content == "An answer [1]."
+    assert history[-1].answer.citations[0].verified is False
 
 
 # ── the latency budget ───────────────────────────────────────────────────────
@@ -578,13 +609,14 @@ class FailingEngine:
 async def test_every_answer_logs_one_line_with_every_stage(
     session: AsyncSession, notebook: Notebook, sources: list[Source], session_factory
 ):
-    chat_session = await a_conversation(session, notebook, "why?")
+    chat_session, message = await a_conversation(session, notebook, "why?")
     with capture_logs() as logs:
         events = await run(
             build_producer(
                 engine=VerifyingEngine(sources),
                 session_factory=session_factory,
                 session_id=chat_session.id,
+                message_id=message.id,
                 question="why?",
                 notebook_id=notebook.id,
             )
@@ -608,13 +640,14 @@ async def test_a_failed_answer_is_still_counted_in_the_budget(
     session: AsyncSession, notebook: Notebook, session_factory
 ):
     """A p95 over the answers that finished would hide the ones that did not."""
-    chat_session = await a_conversation(session, notebook, "why?")
+    chat_session, message = await a_conversation(session, notebook, "why?")
     with capture_logs() as logs, pytest.raises(RuntimeError):
         await run(
             build_producer(
                 engine=FailingEngine(),
                 session_factory=session_factory,
                 session_id=chat_session.id,
+                message_id=message.id,
                 question="why?",
                 notebook_id=notebook.id,
             )

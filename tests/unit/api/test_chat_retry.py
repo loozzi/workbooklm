@@ -18,23 +18,12 @@ import uuid
 from collections.abc import AsyncIterator
 
 import pytest
+from chat_rig import engine, open_gateway  # noqa: F401 - `engine` is a fixture
 from conftest import auth_header
-from httpx import ASGITransport, AsyncClient
-from sqlalchemy import event
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
-from test_chat_stream_endpoint import FakeRedis
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from api.app import create_app
-from api.dependencies import get_session
 from config import Settings
-from models import Base
-from services.chat_runner import ChatRunner
-from services.chat_stream import ChatStream
 
 OWNER = "retry-owner@example.com"
 STRANGER = "retry-stranger@example.com"
@@ -60,24 +49,6 @@ class CountingEngine:
 
 
 @pytest.fixture
-async def engine(tmp_path) -> AsyncIterator[AsyncEngine]:
-    """File-backed SQLite: the asking request and the background run need the
-    database at the same time, which one shared connection cannot serve."""
-    db_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/retry.db")
-
-    @event.listens_for(db_engine.sync_engine, "connect")
-    def _enable_sqlite_foreign_keys(dbapi_connection, _record) -> None:
-        cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
-
-    async with db_engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
-    yield db_engine
-    await db_engine.dispose()
-
-
-@pytest.fixture
 def answer_engine() -> CountingEngine:
     return CountingEngine()
 
@@ -85,27 +56,15 @@ def answer_engine() -> CountingEngine:
 @pytest.fixture
 async def gateway(
     settings: Settings,
-    engine: AsyncEngine,
+    # Shadows the imported fixture of the same name on purpose: the name is what
+    # makes it override the suite-wide in-memory `engine`, and therefore what puts
+    # the request's `session` on the same file-backed database as the run.
+    engine: AsyncEngine,  # noqa: F811
     session: AsyncSession,
     answer_engine: CountingEngine,
 ) -> AsyncIterator[AsyncClient]:
-    app = create_app(settings)
-
-    async def _session_override() -> AsyncIterator[AsyncSession]:
-        yield session
-
-    stream = ChatStream(dsn="redis://unused")
-    stream._client = FakeRedis()
-    app.state.chat_stream = stream
-    app.state.chat_runner = ChatRunner(stream)
-    app.state.answer_engine = answer_engine
-    app.state.chat_session_factory = async_sessionmaker(engine, expire_on_commit=False)
-
-    app.dependency_overrides[get_session] = _session_override
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async for client in open_gateway(settings, engine, session, answer_engine):
         yield client
-    await app.state.chat_runner.drain(timeout=5)
 
 
 async def a_notebook(client: AsyncClient) -> str:

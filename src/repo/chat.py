@@ -204,6 +204,12 @@ class ChatRepository:
         # own id is a Python-side default that does not exist until the flush, so
         # reading it here would write NULL into a NOT NULL column. Assigning the
         # collection lets the unit of work order the inserts and fill both keys.
+        #
+        # Sorted by ordinal rather than left in the order the engine reported them.
+        # The relationship's `order_by` only applies to a collection loaded from the
+        # database, so a caller that writes and reads back in one session would
+        # otherwise see [2], [1] — the numbering is the contract, and it must not
+        # depend on whether the rows happen to have been reloaded.
         answer.citations = [
             ChatCitation(
                 ordinal=draft.ordinal,
@@ -215,7 +221,7 @@ class ChatRepository:
                     for chunk_id, source_id in draft.chunks
                 ],
             )
-            for draft in citations
+            for draft in sorted(citations, key=lambda draft: draft.ordinal)
         ]
         self.db_session.add(answer)
         # Flushed before the pointer moves, for the same reason: `active_answer_id`
@@ -313,13 +319,22 @@ class ChatRepository:
         )
         return found is not None
 
-    async def load_history(self, chat_session: ChatSession) -> list[HistoryTurn]:
+    async def load_history(self, session_id: uuid.UUID) -> list[HistoryTurn]:
         """The active branch, oldest turn first, citations and chunks already loaded.
 
         This is what a client re-renders: the branch the pointer names, plus the
         question that has been asked but not yet answered, if there is one.
+
+        Takes an id and reads the pointer itself rather than taking a loaded
+        `ChatSession`: the run that writes an answer moves `active_answer_id` from a
+        session of its own, so a caller holding an object from an earlier transaction
+        has a stale pointer and would silently render the branch as it was before the
+        answer landed.
         """
-        path = await self.branch_to(chat_session, chat_session.active_answer_id)
+        active_answer_id = await self.db_session.scalar(
+            select(ChatSession.active_answer_id).where(ChatSession.id == session_id)
+        )
+        path = await self.branch_to(session_id, active_answer_id)
 
         # The unanswered tail: the route commits a question before the run starts, so
         # a client that reloads mid-answer must still see what it just asked. It hangs
@@ -330,7 +345,7 @@ class ChatRepository:
             (
                 await self.db_session.execute(
                     select(ChatMessage).where(
-                        ChatMessage.session_id == chat_session.id,
+                        ChatMessage.session_id == session_id,
                         ChatMessage.parent_answer_id == tip
                         if tip is not None
                         else ChatMessage.parent_answer_id.is_(None),
@@ -347,7 +362,7 @@ class ChatRepository:
         return path
 
     async def branch_to(
-        self, chat_session: ChatSession, answer_id: uuid.UUID | None
+        self, session_id: uuid.UUID, answer_id: uuid.UUID | None
     ) -> list[HistoryTurn]:
         """The answered turns from the root down to `answer_id`, oldest first.
 
@@ -372,7 +387,7 @@ class ChatRepository:
         questions = (
             (
                 await self.db_session.execute(
-                    select(ChatMessage).where(ChatMessage.session_id == chat_session.id)
+                    select(ChatMessage).where(ChatMessage.session_id == session_id)
                 )
             )
             .scalars()
@@ -383,7 +398,7 @@ class ChatRepository:
                 await self.db_session.execute(
                     select(ChatAnswer)
                     .join(ChatMessage, ChatMessage.id == ChatAnswer.message_id)
-                    .where(ChatMessage.session_id == chat_session.id)
+                    .where(ChatMessage.session_id == session_id)
                     .order_by(ChatAnswer.variant_index)
                     .options(selectinload(ChatAnswer.citations).selectinload(ChatCitation.chunks))
                 )

@@ -13,7 +13,6 @@ from datetime import UTC, datetime
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from models.chat import ChatRole
 from models.notebook import Notebook
 from models.source import Source, SourceStatus, SourceType
 from models.user import User
@@ -62,6 +61,24 @@ def a_citation(source: Source, *, ordinal: int = 1, chunks: int = 2) -> Citation
     )
 
 
+async def a_turn(
+    repo: ChatRepository,
+    chat,
+    question: str,
+    answer: str,
+    *,
+    citations=(),
+    model_name: str = "claude-sonnet-5",
+):
+    """One full exchange on the active branch — the shape almost every test needs."""
+    message = await repo.append_question(
+        chat, question, parent_answer_id=chat.active_answer_id
+    )
+    return await repo.append_answer(
+        chat, message, answer, model_name=model_name, citations=list(citations)
+    )
+
+
 @pytest.mark.asyncio
 async def test_a_turn_survives_a_brand_new_session(
     engine: AsyncEngine, session: AsyncSession, repo: ChatRepository,
@@ -69,21 +86,16 @@ async def test_a_turn_survives_a_brand_new_session(
 ) -> None:
     """The reload test: written by one session, read by another that shares nothing."""
     chat = await repo.create_session(notebook.id, title="Benchmarks")
-    await repo.append_user_message(chat, "What did it score?")
-    await repo.append_assistant_message(
-        chat,
-        "It scored 91.2 [1].",
-        model_name="claude-sonnet-5",
-        citations=[a_citation(source)],
-    )
+    await a_turn(repo, chat, "What did it score?", "It scored 91.2 [1].",
+                 citations=[a_citation(source)])
     await session.commit()
 
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with factory() as fresh:
         history = await ChatRepository(fresh).load_history(chat.id)
 
-    assert [message.role for message in history] == [ChatRole.USER, ChatRole.ASSISTANT]
-    answer = history[1]
+    assert [turn.question.content for turn in history] == ["What did it score?"]
+    answer = history[0].answer
     assert answer.model_name == "claude-sonnet-5"
     assert [citation.claim for citation in answer.citations] == ["The model scored 91.2."]
     assert len(answer.citations[0].chunks) == 2
@@ -96,33 +108,32 @@ async def test_history_is_oldest_first_and_citations_keep_their_numbering(
 ) -> None:
     """[2] must still be [2] after a reload, whatever order the rows come back in."""
     chat = await repo.create_session(notebook.id)
-    await repo.append_user_message(chat, "first")
-    await repo.append_assistant_message(
-        chat,
-        "second",
-        model_name="m",
-        citations=[a_citation(source, ordinal=2), a_citation(source, ordinal=1)],
-    )
+    await a_turn(repo, chat, "first", "second", model_name="m",
+                 citations=[a_citation(source, ordinal=2), a_citation(source, ordinal=1)])
     await session.commit()
 
     history = await repo.load_history(chat.id)
 
-    assert [message.content for message in history] == ["first", "second"]
-    assert [citation.ordinal for citation in history[1].citations] == [1, 2]
+    assert [turn.question.content for turn in history] == ["first"]
+    assert history[0].answer.content == "second"
+    assert [citation.ordinal for citation in history[0].answer.citations] == [1, 2]
 
 
 @pytest.mark.asyncio
-async def test_a_user_message_carries_no_citations(
+async def test_a_question_awaiting_its_answer_is_still_in_the_history(
     repo: ChatRepository, notebook: Notebook, session: AsyncSession
 ) -> None:
+    """The route commits the question before the run starts, so a client reloading
+    mid-answer has to see what it just asked — with nothing answering it yet."""
     chat = await repo.create_session(notebook.id)
-    await repo.append_user_message(chat, "a question")
+    await repo.append_question(chat, "a question", parent_answer_id=None)
     await session.commit()
 
     history = await repo.load_history(chat.id)
 
-    assert history[0].citations == []
-    assert history[0].model_name is None
+    assert [turn.question.content for turn in history] == ["a question"]
+    assert history[0].answer is None
+    assert history[0].variants == ()
 
 
 @pytest.mark.asyncio
@@ -157,7 +168,7 @@ async def test_a_new_turn_moves_its_session_to_the_top_of_the_list(
     newer.updated_at = datetime(2021, 1, 1, tzinfo=UTC)
     await session.commit()
 
-    await repo.append_user_message(older, "back to this one")
+    await repo.append_question(older, "back to this one", parent_answer_id=None)
     await session.commit()
 
     factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -187,8 +198,10 @@ async def test_most_cited_sources_ranks_them(
     await session.flush()
 
     chat = await repo.create_session(notebook.id)
-    await repo.append_assistant_message(
+    await a_turn(
+        repo,
         chat,
+        "which sources?",
         "answer",
         model_name="m",
         citations=[
@@ -222,9 +235,8 @@ async def test_citation_counting_ignores_other_notebooks(
     session.add(elsewhere)
     await session.flush()
     their_chat = await repo.create_session(elsewhere.id)
-    await repo.append_assistant_message(
-        their_chat, "answer", model_name="m", citations=[a_citation(source, chunks=5)]
-    )
+    await a_turn(repo, their_chat, "q", "answer", model_name="m",
+                 citations=[a_citation(source, chunks=5)])
     await session.commit()
 
     assert await repo.most_cited_sources(notebook.id) == []

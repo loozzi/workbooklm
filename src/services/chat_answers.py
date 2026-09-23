@@ -494,9 +494,8 @@ async def _history(
     message = await session.get(ChatMessage, message_id)
     if message is None:  # pragma: no cover - the route committed it
         return []
-    chat_session = await session.get(ChatSession, session_id)
     turns: list[ChatTurn] = []
-    for turn in await repo.branch_to(chat_session, message.parent_answer_id):
+    for turn in await repo.branch_to(session_id, message.parent_answer_id):
         if turn.answer is None or not turn.answer.content.strip():
             continue
         turns += [
