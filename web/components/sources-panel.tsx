@@ -98,19 +98,26 @@ export function SourcesPanel({
         upload([...e.dataTransfer.files]);
       }}
     >
-      <div className="border-b border-line px-4 py-3">
-        <div className="flex items-center justify-between">
+      {/* One line, the same height as the chat's headers beside it, so the three
+          columns share a single top edge. */}
+      <div className="border-b border-line">
+        <div className="flex h-12 items-center gap-1 pr-2 pl-4">
           <h2 className="text-sm font-semibold">Sources</h2>
-          <span className="text-xs text-muted">
+          <span className="ml-1.5 flex-1 text-xs text-muted tabular-nums">
             {sources ? `${ready}/${sources.length} ready` : ""}
           </span>
-        </div>
-        <div className="mt-3 grid grid-cols-2 gap-2">
-          <Button variant="secondary" size="sm" className="justify-center" onClick={() => fileRef.current?.click()}>
-            <Upload className="size-3.5" /> Upload
+          <Button variant="ghost" size="icon" onClick={() => fileRef.current?.click()} aria-label="Upload files" title="Upload PDF, TXT or Markdown">
+            <Upload className="size-4" />
           </Button>
-          <Button variant={showUrl ? "primary" : "secondary"} size="sm" className="justify-center" onClick={() => setShowUrl((s) => !s)}>
-            <Link2 className="size-3.5" /> Web link
+          <Button
+            variant={showUrl ? "primary" : "ghost"}
+            size="icon"
+            onClick={() => setShowUrl((s) => !s)}
+            aria-label="Add a web link"
+            aria-pressed={showUrl}
+            title="Add a web link"
+          >
+            <Link2 className="size-4" />
           </Button>
         </div>
         <input
@@ -124,7 +131,11 @@ export function SourcesPanel({
             e.target.value = ""; // picking the same file twice must fire again
           }}
         />
-        {showUrl && <AddUrlForm notebookId={notebookId} onAdded={onChanged} />}
+        {showUrl && (
+          <div className="px-3 pb-3">
+            <AddUrlForm notebookId={notebookId} onAdded={onChanged} />
+          </div>
+        )}
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto p-2">
@@ -247,7 +258,7 @@ function SourceItem({
   return (
     <li
       ref={ref}
-      className={`group rounded-lg px-2.5 py-2 transition ${focused ? "bg-accent-soft ring-2 ring-accent" : "hover:bg-surface-2"}`}
+      className={`group relative rounded-lg px-2.5 py-1.5 transition ${focused ? "bg-accent-soft ring-2 ring-accent" : "hover:bg-surface-2"}`}
     >
       <div className="flex items-start gap-2.5">
         <Icon className={`mt-0.5 size-4 shrink-0 ${focused ? "text-accent" : "text-muted"}`} />
@@ -255,7 +266,7 @@ function SourceItem({
           <p className={`truncate text-sm font-medium ${selected ? "" : "text-muted"}`} title={s.filename}>
             {displayName(s)}
           </p>
-          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted">
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted">
             <Badge tone={st.tone}>
               {busy && <LoaderCircle className="size-3 animate-spin" />}
               {st.label}
@@ -265,7 +276,10 @@ function SourceItem({
           </div>
           {s.error_message && <p className="mt-1 text-xs break-words text-bad">{s.error_message}</p>}
         </div>
-        <div className="flex shrink-0 items-center opacity-0 transition group-focus-within:opacity-100 group-hover:opacity-100">
+        {/* Laid over the row's right end rather than beside the name: hidden but
+            still in the flow, the actions kept ~90px of every row empty and pushed
+            the size onto a third line. */}
+        <div className="pointer-events-none absolute top-1 right-8 flex items-center rounded-md bg-surface-2 opacity-0 shadow-sm transition group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
           {/* A web page has nothing to download until the worker has fetched it. */}
           {!(s.source_type === "web" && s.file_size_bytes === 0) && (
             <button type="button" onClick={onDownload} className="rounded-md p-1.5 text-muted hover:bg-surface hover:text-text" title="Download">
@@ -315,7 +329,7 @@ function AddUrlForm({ notebookId, onAdded }: { notebookId: string; onAdded: () =
 
   return (
     <form
-      className="mt-2 flex flex-col gap-2"
+      className="flex flex-col gap-2"
       onSubmit={(e) => {
         e.preventDefault();
         submit();

@@ -13,7 +13,7 @@ import { Badge } from "@/components/ui/badge";
 
 export function AppHeader() {
   return (
-    <header className="sticky top-0 z-30 flex h-14 items-center justify-between border-b border-line bg-surface/85 px-4 backdrop-blur sm:px-6">
+    <header className="sticky top-0 z-30 flex h-12 items-center justify-between border-b border-line bg-surface/85 px-4 backdrop-blur sm:px-6">
       <Link href="/" className="flex items-center gap-2 font-semibold tracking-tight">
         <span className="flex size-7 items-center justify-center rounded-lg bg-accent text-accent-fg">
           <BookOpen className="size-4" />

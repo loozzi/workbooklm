@@ -60,34 +60,23 @@ export default function NotebookDetail({
 
   const count = sources.data?.items.length;
 
+  // One heading, two homes: the top of the chat sidebar from lg up — so the three
+  // columns start at one shared header line instead of under a full-width bar —
+  // and its own row below lg, where it also carries the sources/chat tabs.
+  const heading = (
+    <NotebookHeading
+      name={notebook.data?.name ?? (notebook.error ? "Notebook unavailable" : " ")}
+      subtitle={notebook.error ?? notebook.data?.description ?? undefined}
+      failed={!!notebook.error}
+      onEdit={notebook.data ? () => setEditing(true) : undefined}
+    />
+  );
+
   return (
-    <main className="flex h-[calc(100dvh-3.5rem)] flex-col">
-      <div className="flex items-center gap-3 border-b border-line bg-surface px-4 py-3 sm:px-6">
-        <Link href="/" className="rounded-lg p-1.5 text-muted hover:bg-surface-2 hover:text-text" aria-label="All notebooks">
-          <ArrowLeft className="size-4" />
-        </Link>
-        <div className="min-w-0 flex-1">
-          <div className="flex min-w-0 items-center gap-1">
-            <h1 className="truncate font-semibold">
-              {notebook.data?.name ?? (notebook.error ? "Notebook unavailable" : " ")}
-            </h1>
-            {notebook.data && (
-              <button
-                type="button"
-                onClick={() => setEditing(true)}
-                className="-my-1 shrink-0 rounded-md p-1.5 text-muted hover:bg-surface-2 hover:text-text"
-                aria-label="Edit notebook"
-                title="Edit name and description"
-              >
-                <Pencil className="size-3.5" />
-              </button>
-            )}
-          </div>
-          {(notebook.data?.description || notebook.error) && (
-            <p className={`truncate text-xs ${notebook.error ? "text-bad" : "text-muted"}`}>{notebook.error ?? notebook.data?.description}</p>
-          )}
-        </div>
-        <div className="flex rounded-lg bg-surface-2 p-0.5 lg:hidden" role="tablist">
+    <main className="flex h-[calc(100dvh-3rem)] flex-col">
+      <div className="flex h-12 shrink-0 items-center gap-2 border-b border-line bg-surface px-2 sm:px-3 lg:hidden">
+        {heading}
+        <div className="flex rounded-lg bg-surface-2 p-0.5" role="tablist">
           <PaneTab active={pane === "sources"} onClick={() => setPane("sources")} icon={<Library className="size-3.5" />}>
             Sources{count !== undefined ? ` ${count}` : ""}
           </PaneTab>
@@ -102,7 +91,7 @@ export default function NotebookDetail({
           ChatPanel renders the first two cells (see there for why). The one-column
           track is declared rather than implicit: an implicit track sizes to its
           content, so a long chat name widened the page instead of truncating. */}
-      <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] lg:grid-cols-[220px_minmax(0,1fr)_280px] xl:grid-cols-[260px_minmax(0,1fr)_340px]">
+      <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] lg:grid-cols-[220px_minmax(0,1fr)_280px] xl:grid-cols-[240px_minmax(0,1fr)_300px]">
         <ChatPanel
           notebookId={id}
           sources={sources.data?.items}
@@ -110,6 +99,7 @@ export default function NotebookDetail({
           visible={pane === "chat"}
           initialSessionId={typeof session === "string" ? session : undefined}
           onShowSource={showSource}
+          sidebarHeader={heading}
         />
         <aside className={`${pane === "sources" ? "flex" : "hidden"} min-h-0 flex-col border-line bg-surface lg:flex lg:border-l`}>
           <SourcesPanel
@@ -138,6 +128,47 @@ export default function NotebookDetail({
         />
       )}
     </main>
+  );
+}
+
+function NotebookHeading({
+  name,
+  subtitle,
+  failed,
+  onEdit,
+}: {
+  name: string;
+  subtitle: string | undefined;
+  failed: boolean;
+  onEdit: (() => void) | undefined;
+}) {
+  return (
+    <div className="flex min-w-0 flex-1 items-center gap-1">
+      <Link href="/" className="shrink-0 rounded-lg p-1.5 text-muted hover:bg-surface-2 hover:text-text" aria-label="All notebooks">
+        <ArrowLeft className="size-4" />
+      </Link>
+      <div className="min-w-0 flex-1">
+        <h1 className="truncate text-sm leading-tight font-semibold" title={name}>
+          {name}
+        </h1>
+        {subtitle && (
+          <p className={`truncate text-xs leading-tight ${failed ? "text-bad" : "text-muted"}`} title={subtitle}>
+            {subtitle}
+          </p>
+        )}
+      </div>
+      {onEdit && (
+        <button
+          type="button"
+          onClick={onEdit}
+          className="shrink-0 rounded-md p-1.5 text-muted hover:bg-surface-2 hover:text-text"
+          aria-label="Edit notebook"
+          title="Edit name and description"
+        >
+          <Pencil className="size-3.5" />
+        </button>
+      )}
+    </div>
   );
 }
 

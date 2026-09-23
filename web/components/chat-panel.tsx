@@ -58,6 +58,7 @@ export function ChatPanel({
   visible,
   initialSessionId,
   onShowSource,
+  sidebarHeader,
 }: {
   notebookId: string;
   sources: Source[] | undefined;
@@ -65,6 +66,7 @@ export function ChatPanel({
   visible: boolean; // below lg the chat shares the screen with sources as a tab
   initialSessionId?: string; // `?session=` — a link straight to one chat (the usage page)
   onShowSource: (sourceId: string) => void;
+  sidebarHeader: ReactNode; // the notebook's name, on the sidebar's header line from lg up
 }) {
   const { token } = useToken();
   const sessions = useApi<Page<ChatSession>>(`/notebooks/${notebookId}/chat/sessions?page=1&page_size=50`);
@@ -331,6 +333,7 @@ export function ChatPanel({
     <>
       <aside className="hidden min-h-0 flex-col border-r border-line bg-surface lg:flex">
         <SessionSidebar
+          header={sidebarHeader}
           sessions={sessions.data?.items}
           loadError={sessions.error}
           activeId={activeId}
@@ -343,7 +346,7 @@ export function ChatPanel({
         />
       </aside>
       <section className={`${visible ? "flex" : "hidden"} min-h-0 flex-col lg:flex`}>
-        <div className="flex h-12 shrink-0 items-center gap-2 border-b border-line px-4">
+        <div className="flex h-12 shrink-0 items-center gap-2 border-b border-line bg-surface px-2 sm:px-3">
           <div className="flex min-w-0 lg:hidden">
             <SessionMenu
               sessions={sessions.data?.items}
@@ -376,7 +379,7 @@ export function ChatPanel({
           }}
           className="min-h-0 flex-1 overflow-y-auto"
         >
-          <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 py-6 sm:px-6">
+          <div className="mx-auto flex w-full max-w-4xl flex-col gap-5 px-3 py-4 sm:px-5">
             {history.error && <Alert>{history.error}</Alert>}
             {/* From lg up the sidebar shows this one. */}
             {sessions.error && (
@@ -481,15 +484,17 @@ export function ChatPanel({
           </div>
         </div>
 
-        <div className="border-t border-line bg-surface px-4 py-3 sm:px-6">
-          <div className="mx-auto w-full max-w-3xl">
+        {/* No band of its own: the composer's border already sets it apart, and
+            the strip around it was a second frame costing a row of height. */}
+        <div className="shrink-0 px-3 pt-1 pb-3 sm:px-5">
+          <div className="mx-auto w-full max-w-4xl">
             {error && (
-              <div className="mb-2">
+              <div className="mb-1.5">
                 <Alert onClose={() => setError(null)}>{error}</Alert>
               </div>
             )}
             {selection.sourceIds && (
-              <p className={`mb-2 flex items-center gap-1.5 text-xs ${noneSelected ? "text-bad" : "text-muted"}`}>
+              <p className={`mb-1.5 flex items-center gap-1.5 px-1 text-xs ${noneSelected ? "text-bad" : "text-muted"}`}>
                 <Library className="size-3.5" />
                 {noneSelected
                   ? "No sources ticked — tick at least one in Sources to ask."
@@ -525,8 +530,8 @@ export function ChatPanel({
 
 function UserBubble({ text, onAskAgain, busy = false }: { text: string; onAskAgain?: () => void; busy?: boolean }) {
   return (
-    <div className="flex flex-col items-end gap-1.5">
-      <div className="max-w-[85%] rounded-2xl rounded-br-md bg-accent-soft px-4 py-2.5 text-[0.9375rem] whitespace-pre-wrap text-text">
+    <div className="flex flex-col items-end gap-1">
+      <div className="max-w-[85%] rounded-2xl rounded-br-md bg-accent-soft px-3.5 py-2 text-[0.9375rem] whitespace-pre-wrap text-text">
         {text}
       </div>
       {onAskAgain && (
@@ -576,9 +581,9 @@ function AssistantTurn({
   }, [citations]);
 
   return (
-    <div className="flex gap-3">
-      <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full bg-accent text-accent-fg">
-        <Sparkles className="size-3.5" />
+    <div className="flex gap-2.5">
+      <span className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full bg-accent text-accent-fg">
+        <Sparkles className="size-3" />
       </span>
       <div className="min-w-0 flex-1">
         {status ? (
@@ -596,8 +601,10 @@ function AssistantTurn({
           />
         )}
 
-        {cited.length > 0 && (
-          <div className="mt-3 flex flex-wrap gap-1.5">
+        {/* The cited sources and the answer's details share one row: they were two,
+            and between them most of an answer's footprint below its text. */}
+        {(cited.length > 0 || meta) && (
+          <div className="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1">
             {cited.map(([sid, ns]) => {
               const s = sources.get(sid);
               return (
@@ -605,7 +612,7 @@ function AssistantTurn({
                   key={sid}
                   type="button"
                   onClick={() => onShowSource(sid)}
-                  className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-1 text-xs text-muted transition hover:border-accent hover:text-accent"
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-line bg-surface px-2 py-0.5 text-xs text-muted transition hover:border-accent hover:text-accent"
                   title="Show in sources"
                 >
                   <span className="shrink-0 font-mono text-[0.65rem]">{ns.map((n) => `[${n}]`).join("")}</span>
@@ -613,10 +620,9 @@ function AssistantTurn({
                 </button>
               );
             })}
+            {meta && <div className={`flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-muted ${cited.length ? "ml-1" : ""}`}>{meta}</div>}
           </div>
         )}
-
-        {meta && <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-muted">{meta}</div>}
       </div>
     </div>
   );
@@ -625,7 +631,7 @@ function AssistantTurn({
 function EmptyState({ readyCount, total, onAsk }: { readyCount: number; total: number | undefined; onAsk: (q: string) => void }) {
   const suggestions = ["Summarise the key points of these sources", "What are the main concepts and how do they relate?"];
   return (
-    <div className="flex flex-col items-center gap-4 py-12 text-center">
+    <div className="flex flex-col items-center gap-4 py-10 text-center">
       <span className="flex size-12 items-center justify-center rounded-2xl bg-accent-soft text-accent">
         <MessageSquare className="size-6" />
       </span>
@@ -635,7 +641,7 @@ function EmptyState({ readyCount, total, onAsk }: { readyCount: number; total: n
           {total === undefined
             ? "Answers are grounded only in this notebook's sources."
             : total === 0
-            ? "Add a source on the left first — answers are grounded only in what you upload."
+            ? "Add a source in Sources first — answers are grounded only in what you upload."
             : readyCount === 0
               ? "Your sources are still being processed. You can ask once one is ready."
               : `Answers cite the ${readyCount} ready source${readyCount === 1 ? "" : "s"} with numbered markers — click one to see where a claim comes from.`}
@@ -683,7 +689,7 @@ function Composer({
   }
 
   return (
-    <div className="flex items-end gap-2 rounded-2xl border border-line bg-surface p-2 shadow-sm transition focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/20">
+    <div className="flex items-end gap-2 rounded-2xl border border-line bg-surface p-1.5 shadow-sm transition focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/20">
       {/* A bare textarea, not <Textarea>: the wrapper draws the border and focus
           ring, and the field's own focus styles would stack a second one inside. */}
       <textarea
@@ -790,7 +796,7 @@ function SessionList({
     <ul className="flex flex-col gap-0.5">
       {sessions.map((s) =>
         editingId === s.id ? (
-          <li key={s.id} className="flex items-center rounded-lg bg-surface-2 px-1.5 py-1.5">
+          <li key={s.id} className="flex items-center rounded-lg bg-surface-2 px-1.5 py-1">
             <TitleEditor
               initial={s.title ?? ""}
               className="flex-1"
@@ -807,7 +813,7 @@ function SessionList({
               type="button"
               onClick={() => onSelect(s.id)}
               aria-current={s.id === activeId ? "page" : undefined}
-              className="min-w-0 flex-1 px-2.5 py-2 text-left"
+              className="min-w-0 flex-1 px-2.5 py-1.5 text-left"
             >
               <span className={`block truncate text-sm ${s.id === activeId ? "font-medium text-accent" : ""}`}>{s.title ?? "Untitled chat"}</span>
               <span className="block text-xs text-muted">{timeAgo(s.updated_at)}</span>
@@ -842,6 +848,7 @@ function SessionList({
 }
 
 function SessionSidebar({
+  header,
   sessions,
   loadError,
   activeId,
@@ -852,6 +859,7 @@ function SessionSidebar({
   onDelete,
   onShowUsage,
 }: {
+  header: ReactNode;
   sessions: ChatSession[] | undefined;
   loadError: string | undefined;
   activeId: string | null;
@@ -864,21 +872,26 @@ function SessionSidebar({
 }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="border-b border-line px-4 py-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold">Chats</h2>
-          <span className="text-xs text-muted">{sessions ? sessions.length : ""}</span>
-        </div>
-        <Button variant="secondary" size="sm" className="mt-3 w-full justify-center" onClick={onNew} disabled={!canStartNew}>
+      <div className="flex h-12 shrink-0 items-center border-b border-line px-2">{header}</div>
+      {/* Usage sits beside New chat rather than in a footer of its own. */}
+      <div className="flex shrink-0 items-center gap-1 px-2 pt-2">
+        <Button variant="secondary" size="sm" className="flex-1 justify-center" onClick={onNew} disabled={!canStartNew}>
           <Plus className="size-3.5" /> New chat
         </Button>
+        <Button variant="ghost" size="icon" onClick={onShowUsage} aria-label="Notebook usage" title="Usage">
+          <ChartColumn className="size-4" />
+        </Button>
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto p-2">
+      <div className="flex items-center justify-between px-4 pt-3 pb-1 text-xs font-medium text-muted">
+        <span>Chats</span>
+        <span className="tabular-nums">{sessions ? sessions.length : ""}</span>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
         {loadError && <Alert>{loadError}</Alert>}
         {!sessions && !loadError && (
           <div className="flex flex-col gap-2">
             {[0, 1, 2].map((i) => (
-              <div key={i} className="h-12 animate-pulse rounded-lg bg-surface-2" />
+              <div key={i} className="h-11 animate-pulse rounded-lg bg-surface-2" />
             ))}
           </div>
         )}
@@ -886,15 +899,6 @@ function SessionSidebar({
         {sessions && sessions.length > 0 && (
           <SessionList sessions={sessions} activeId={activeId} onSelect={onSelect} onRename={onRename} onDelete={onDelete} />
         )}
-      </div>
-      <div className="shrink-0 border-t border-line p-2">
-        <button
-          type="button"
-          onClick={onShowUsage}
-          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-sm font-medium text-muted transition hover:bg-surface-2 hover:text-text"
-        >
-          <ChartColumn className="size-4" /> Usage
-        </button>
       </div>
     </div>
   );
