@@ -10,9 +10,20 @@ Backfill keeps the assistant row's UUID as its answer's id. That is what makes t
 two dependent tables a rename rather than a lookup: `chat_citations.message_id` and
 `llm_calls.message_id` already hold exactly the values their `answer_id` needs.
 
-An assistant row with no question before it — impossible through the API, but not
-impossible in a database — is dropped rather than migrated, since `message_id` is
-NOT NULL and there is nothing to point it at.
+**Questions and answers are paired by rank, not by adjacency** — the nth answer of a
+session belongs to its nth question. "The nearest question above it" is wrong on real
+data: two runs on one session are allowed (D35) and `position` is assigned when a row
+is written, so a second question asked before the first answer landed leaves
+`Q, Q, A, A`, where both answers would claim the second question. Rank pairs them
+correctly, and is what the live rows actually are.
+
+Rank is wrong in one case: a question whose run failed, with answered questions after
+it, shifts every later pairing by one. `_check_pairable` refuses to migrate such a
+session rather than silently rewriting a transcript — an unanswered question at the
+*end* is fine and common, and is what the check allows.
+
+An assistant row with no question to pair with is dropped rather than migrated, since
+`message_id` is NOT NULL and there is nothing to point it at.
 
 **Downgrade is lossy.** A flat transcript cannot represent a branched one, so it
 keeps the active branch and discards every other variant and everything hanging off
@@ -75,26 +86,87 @@ sessions = sa.table(
 )
 
 
-def _neighbour(role: str, before: bool = True):
-    """The id of the nearest row of `role` in the same session, by `position`.
+PAIRS = sa.table(
+    "_d40_pairs",
+    sa.column("session_id", sa.Uuid()),
+    sa.column("rank", sa.Integer()),
+    sa.column("question_id", sa.Uuid()),
+    sa.column("answer_id", sa.Uuid()),
+    sa.column("question_position", sa.Integer()),
+)
 
-    One correlated subquery serves both directions the backfill needs: the question
-    an answer replies to (the nearest `user` row before it) and the answer a
-    follow-up was asked after (the nearest `assistant` row before it).
+
+def _build_pairs(connection) -> None:
+    """One temporary row per turn: which question, which answer, and which rank.
+
+    Computed once into a table rather than as correlated subqueries against
+    `chat_messages`. The subqueries would have to rank the same table they are
+    updating, and SQLAlchemy's auto-correlation ties the inner `chat_messages` to the
+    outer one, so the window is computed over a single row. A table also makes the
+    pairing inspectable if a migration ever goes wrong: it is the one decision this
+    whole revision rests on.
+
+    FULL JOIN so a question with no answer keeps its rank (and so gets a `depth`),
+    and an answer with no question is visible to the check below rather than silently
+    dropped.
     """
-    other = messages.alias("other")
-    comparison = other.c.position < messages.c.position if before else other.c.position > messages.c.position
-    return (
-        sa.select(other.c.id)
-        .where(
-            other.c.session_id == messages.c.session_id,
-            other.c.role == role,
-            comparison,
+    connection.execute(
+        sa.text(
+            """
+            CREATE TEMPORARY TABLE _d40_pairs ON COMMIT DROP AS
+            WITH ranked AS (
+                SELECT id, session_id, role, position,
+                       row_number() OVER (PARTITION BY session_id, role
+                                              ORDER BY position) AS rank
+                  FROM chat_messages
+            )
+            SELECT COALESCE(q.session_id, a.session_id) AS session_id,
+                   COALESCE(q.rank, a.rank)             AS rank,
+                   q.id                                 AS question_id,
+                   a.id                                 AS answer_id,
+                   q.position                           AS question_position
+              FROM (SELECT * FROM ranked WHERE role = 'user') q
+              FULL JOIN (SELECT * FROM ranked WHERE role = 'assistant') a
+                ON a.session_id = q.session_id AND a.rank = q.rank
+            """
         )
-        .order_by(other.c.position.desc() if before else other.c.position.asc())
-        .limit(1)
-        .scalar_subquery()
     )
+
+
+def _check_pairable(connection) -> None:
+    """Refuse a session whose questions and answers cannot be paired with confidence.
+
+    Rank pairing is only safe when every question that *could* have been answered
+    was. The test is positional, not rank-based — rank is the thing under suspicion:
+    a question left unpaired must come after every answer in its session. Then it can
+    only be a run that failed or is still going, which is normal and common.
+
+    A question left unpaired with answers *after* it is genuinely ambiguous. `Q A Q Q
+    A` is either "the third question failed and the last answer is the fourth's", or
+    "two runs raced and only one finished" — the flat rows do not say which, and
+    guessing files an answer under the wrong question, which no constraint catches
+    and nobody notices until they read the transcript back.
+    """
+    broken = connection.execute(
+        sa.text(
+            """
+            SELECT DISTINCT session_id FROM _d40_pairs p
+             WHERE (question_id IS NULL AND answer_id IS NOT NULL)
+                OR (answer_id IS NULL
+                    AND question_position < (SELECT MAX(m.position)
+                                               FROM chat_messages m
+                                              WHERE m.session_id = p.session_id
+                                                AND m.role = 'assistant'))
+            """
+        )
+    ).fetchall()
+    if broken:
+        names = ", ".join(str(row[0]) for row in broken)
+        raise RuntimeError(
+            "Cannot pair questions with answers in these chat sessions, because a "
+            f"question with no answer is followed by one: {names}. Pair them by hand "
+            "(or delete the dead questions) before migrating."
+        )
 
 
 def upgrade() -> None:
@@ -118,7 +190,14 @@ def upgrade() -> None:
     op.create_index('ix_chat_answers_message_id_variant_index', 'chat_answers', ['message_id', 'variant_index'], unique=False)
 
     # ── move the assistant rows across, keeping their ids ─────────────────────
-    question = _neighbour("user")
+    connection = op.get_bind()
+    _build_pairs(connection)
+    _check_pairable(connection)
+    paired_question = (
+        sa.select(PAIRS.c.question_id)
+        .where(PAIRS.c.answer_id == messages.c.id)
+        .scalar_subquery()
+    )
     op.execute(
         sa.insert(answers).from_select(
             [
@@ -127,7 +206,7 @@ def upgrade() -> None:
             ],
             sa.select(
                 messages.c.id,
-                question,
+                paired_question,
                 sa.literal(1),
                 messages.c.content,
                 messages.c.model_name,
@@ -135,7 +214,7 @@ def upgrade() -> None:
                 messages.c.retrieved_chunks_json,
                 messages.c.created_at,
                 messages.c.updated_at,
-            ).where(messages.c.role == "assistant", question.is_not(None)),
+            ).where(messages.c.role == "assistant", paired_question.is_not(None)),
         )
     )
 
@@ -157,30 +236,36 @@ def upgrade() -> None:
     op.add_column('chat_messages', sa.Column('depth', sa.Integer(), nullable=True))
     op.add_column('chat_sessions', sa.Column('active_answer_id', sa.Uuid(), nullable=True))
 
-    # Depth counts the questions up to and including this one. Not `(position + 1) / 2`:
-    # a run that failed leaves a question with no answer, and the formula drifts from
-    # there on.
-    earlier = messages.alias("earlier")
-    depth = (
-        sa.select(sa.func.count())
-        .select_from(earlier)
+    # Depth is the question's rank; the branch it hangs off is the answer ranked one
+    # below it. Both read the same pairing the answers were filed under, so a
+    # `Q, Q, A, A` session comes out as two turns rather than one turn and two
+    # orphans.
+    #
+    # Joined against the pairing (UPDATE ... FROM) rather than nesting one scalar
+    # subquery inside another: the inner one would have to correlate two levels out
+    # to `chat_messages`, which it does not, and the result is a subquery returning
+    # every row instead of one.
+    earlier = PAIRS.alias("earlier")
+    parent = (
+        sa.select(earlier.c.answer_id)
         .where(
-            earlier.c.session_id == messages.c.session_id,
-            earlier.c.role == "user",
-            earlier.c.position <= messages.c.position,
+            earlier.c.session_id == PAIRS.c.session_id,
+            earlier.c.rank == PAIRS.c.rank - 1,
         )
         .scalar_subquery()
     )
     op.execute(
         sa.update(messages)
-        .where(messages.c.role == "user")
-        .values(depth=depth, parent_answer_id=_neighbour("assistant"))
+        .where(messages.c.role == "user", PAIRS.c.question_id == messages.c.id)
+        .values(depth=PAIRS.c.rank, parent_answer_id=parent)
     )
 
+    # The deepest answer, which is the highest-ranked one: a flat transcript has a
+    # single branch, so its tip is where the conversation continues from.
     last_answer = (
-        sa.select(messages.c.id)
-        .where(messages.c.session_id == sessions.c.id, messages.c.role == "assistant")
-        .order_by(messages.c.position.desc())
+        sa.select(PAIRS.c.answer_id)
+        .where(PAIRS.c.session_id == sessions.c.id, PAIRS.c.answer_id.is_not(None))
+        .order_by(PAIRS.c.rank.desc())
         .limit(1)
         .scalar_subquery()
     )

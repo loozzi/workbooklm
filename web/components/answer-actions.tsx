@@ -1,6 +1,6 @@
 "use client";
 
-import { ChevronLeft, ChevronRight, LoaderCircle, RotateCw } from "lucide-react";
+import { ChevronLeft, ChevronRight, RotateCw } from "lucide-react";
 
 import type { AnswerVariant } from "@/lib/types";
 
@@ -56,7 +56,11 @@ export function AnswerActions({
         aria-label="Answer again"
         className="inline-flex items-center gap-1 rounded px-1 py-0.5 transition hover:text-accent disabled:opacity-50"
       >
-        {busy ? <LoaderCircle className="size-3.5 animate-spin" /> : <RotateCw className="size-3.5" />}
+        {/* Never a spinner: `busy` is true for every answer in the transcript while
+            any one run is going, so a spinner here would set all of them turning.
+            The answer being retried is not on screen anyway — it is cut away while
+            its replacement streams, and the live bubble is what shows progress. */}
+        <RotateCw className="size-3.5" />
       </button>
     </span>
   );
