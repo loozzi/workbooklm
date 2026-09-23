@@ -1,10 +1,16 @@
 # /src/repo/chat.py
-"""Chat persistence: sessions, turns, and the citations behind an answer.
+"""Chat persistence: sessions, the question tree, the answers hanging off it.
 
 Like the other repositories, every method flushes and the handler commits — one
 transaction per request, so an answer and the citations that justify it can never
 land apart. Ownership is not decided here: the scope arrives as a Select from
 `api/auth.py`, or is built from a notebook the caller has already been granted.
+
+A conversation is a tree (D40). A question hangs off the answer it was asked after
+(`ChatMessage.parent_answer_id`), a question has one answer per attempt
+(`ChatAnswer.variant_index`), and `ChatSession.active_answer_id` is the one pointer
+saying which branch of that tree is the conversation right now. Everything in the
+"turns" section below is either walking that tree or moving that pointer.
 """
 
 import uuid
@@ -18,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from api.dependencies import SessionDep
-from models.chat import ChatCitation, ChatCitationChunk, ChatMessage, ChatRole, ChatSession
+from models.chat import ChatAnswer, ChatCitation, ChatCitationChunk, ChatMessage, ChatSession
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +45,21 @@ class CitationDraft:
     confidence: float
     verified: bool
     chunks: Sequence[tuple[uuid.UUID, uuid.UUID | None]] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryTurn:
+    """One step along the active branch: a question, the answer showing, its siblings.
+
+    `answer` is None for the question currently being answered and for one whose run
+    failed — the row stays, because the user did ask it. `variants` is every attempt
+    at this question including the one showing, so a caller can render "2 / 3" and
+    switch between them without a second query.
+    """
+
+    question: ChatMessage
+    answer: ChatAnswer | None
+    variants: Sequence[ChatAnswer]
 
 
 class ChatRepository:
@@ -100,96 +121,45 @@ class ChatRepository:
         return chat_session
 
     async def delete_session(self, chat_session: ChatSession) -> None:
-        """Delete a session; messages, citations and their chunks follow by cascade."""
+        """Delete a session; questions, answers, citations and chunks follow by cascade.
+
+        The pointer is cleared first. Deleting the session cascades into the answers
+        it points at, and clearing it by hand means the end state does not depend on
+        which of two ON DELETE rules the database applies first — a difference
+        Postgres and SQLite need not agree on.
+        """
+        chat_session.active_answer_id = None
+        await self.db_session.flush()
         await self.db_session.delete(chat_session)
         await self.db_session.flush()
 
     # ── turns ─────────────────────────────────────────────────────────────────
 
-    async def append_user_message(self, chat_session: ChatSession, content: str) -> ChatMessage:
-        """A question. No citations and no model: the user is not a model."""
-        return await self._append(chat_session, ChatRole.USER, content)
-
-    async def append_assistant_message(
-        self,
-        chat_session: ChatSession,
-        content: str,
-        *,
-        model_name: str | None = None,
-        citations: Sequence[CitationDraft] = (),
-        retrieved_chunks: list | None = None,
-        stopped: bool = False,
+    async def append_question(
+        self, chat_session: ChatSession, content: str, *, parent_answer_id: uuid.UUID | None
     ) -> ChatMessage:
-        """An answer, its citations, and the chunks behind each one.
+        """A question, asked after `parent_answer_id` — normally the active answer.
 
-        Written in one flush with the message, not appended afterwards: an answer
-        whose citations failed to save is an answer the UI renders as unsourced, and
-        that is worse than an error the caller can retry.
+        `parent_answer_id=None` starts a branch at the root, which is what the first
+        question of a session does. It is passed explicitly rather than read off the
+        session here, because the caller is the one that knows whether this question
+        continues the conversation or starts it.
         """
-        message = await self._append(
-            chat_session,
-            ChatRole.ASSISTANT,
-            content,
-            model_name=model_name,
-            retrieved_chunks=retrieved_chunks,
-            stopped=stopped,
-        )
-        for draft in citations:
-            citation = ChatCitation(
-                message_id=message.id,
-                ordinal=draft.ordinal,
-                claim=draft.claim,
-                confidence=draft.confidence,
-                verified=draft.verified,
+        parent_depth = 0
+        if parent_answer_id is not None:
+            parent_depth = (
+                await self.db_session.scalar(
+                    select(ChatMessage.depth)
+                    .join(ChatAnswer, ChatAnswer.message_id == ChatMessage.id)
+                    .where(ChatAnswer.id == parent_answer_id)
+                )
+                or 0
             )
-            citation.chunks = [
-                ChatCitationChunk(chunk_id=chunk_id, source_id=source_id)
-                for chunk_id, source_id in draft.chunks
-            ]
-            self.db_session.add(citation)
-        await self.db_session.flush()
-        return message
-
-    async def record_verdicts(
-        self, message_id: uuid.UUID, verdicts: Mapping[int, tuple[float, bool]]
-    ) -> None:
-        """Fill in `confidence`/`verified` on citations already written, by ordinal.
-
-        The one write that lands *after* the answer: the message is saved with its
-        citations unscored so the user can move on while the verifier finishes
-        (services/chat_answers.py), and the scores follow here. An ordinal with no
-        row — impossible unless the engine invented one — is skipped, not an error.
-        """
-        if not verdicts:
-            return
-        rows = await self.db_session.execute(
-            select(ChatCitation).where(
-                ChatCitation.message_id == message_id,
-                ChatCitation.ordinal.in_(list(verdicts)),
-            )
-        )
-        for citation in rows.scalars():
-            citation.confidence, citation.verified = verdicts[citation.ordinal]
-        await self.db_session.flush()
-
-    async def _append(
-        self,
-        chat_session: ChatSession,
-        role: ChatRole,
-        content: str,
-        *,
-        model_name: str | None = None,
-        retrieved_chunks: list | None = None,
-        stopped: bool = False,
-    ) -> ChatMessage:
         message = ChatMessage(
             session_id=chat_session.id,
-            position=await self._next_position(chat_session.id),
-            role=role,
+            parent_answer_id=parent_answer_id,
             content=content,
-            model_name=model_name,
-            retrieved_chunks_json=retrieved_chunks,
-            stopped=stopped,
+            depth=parent_depth + 1,
         )
         self.db_session.add(message)
         # A turn is activity on the session, and `updated_at` is what the session
@@ -200,43 +170,218 @@ class ChatRepository:
         await self.db_session.flush()
         return message
 
-    async def _next_position(self, session_id: uuid.UUID) -> int:
-        """One past the highest position in this session, counting from 1.
+    async def append_answer(
+        self,
+        chat_session: ChatSession,
+        message: ChatMessage,
+        content: str,
+        *,
+        model_name: str | None = None,
+        citations: Sequence[CitationDraft] = (),
+        retrieved_chunks: list | None = None,
+        stopped: bool = False,
+    ) -> ChatAnswer:
+        """An attempt at `message`, its citations, and the chunks behind each one.
 
-        A SELECT per append, which is the price of an ordering the database can
-        enforce. Two concurrent appends to one session would collide on the unique
-        constraint rather than silently interleave — the right failure, and one a
-        single-writer chat path does not reach anyway.
+        A retry lands here too and adds a row; nothing is ever overwritten, which is
+        the whole point of the table. The new answer becomes the active one in the
+        same flush — an answer nobody points at is an answer the user cannot see,
+        and splitting the two writes means a crash in between can leave exactly that.
+
+        Citations are written in one flush with the answer, not appended afterwards:
+        an answer whose citations failed to save is an answer the UI renders as
+        unsourced, and that is worse than an error the caller can retry.
+        """
+        answer = ChatAnswer(
+            message_id=message.id,
+            variant_index=await self._next_variant_index(message.id),
+            content=content,
+            model_name=model_name,
+            retrieved_chunks_json=retrieved_chunks,
+            stopped=stopped,
+        )
+        # Through the relationship rather than by setting `answer_id`: the answer's
+        # own id is a Python-side default that does not exist until the flush, so
+        # reading it here would write NULL into a NOT NULL column. Assigning the
+        # collection lets the unit of work order the inserts and fill both keys.
+        answer.citations = [
+            ChatCitation(
+                ordinal=draft.ordinal,
+                claim=draft.claim,
+                confidence=draft.confidence,
+                verified=draft.verified,
+                chunks=[
+                    ChatCitationChunk(chunk_id=chunk_id, source_id=source_id)
+                    for chunk_id, source_id in draft.chunks
+                ],
+            )
+            for draft in citations
+        ]
+        self.db_session.add(answer)
+        # Flushed before the pointer moves, for the same reason: `active_answer_id`
+        # is a real foreign key and the row it names has to exist first.
+        await self.db_session.flush()
+        chat_session.active_answer_id = answer.id
+        chat_session.updated_at = func.now()
+        await self.db_session.flush()
+        return answer
+
+    async def set_active_answer(self, chat_session: ChatSession, answer: ChatAnswer) -> ChatSession:
+        """Switch the conversation to the branch `answer` is on. Caller commits.
+
+        Not simply `active_answer_id = answer.id`: a variant the user is switching
+        back to may already have follow-up turns hanging off it, and pointing at the
+        variant itself would cut them off. The walk descends to the deepest answer of
+        that branch instead, so switching away and back is lossless.
+        """
+        chat_session.active_answer_id = (await self._deepest_answer(answer)).id
+        await self.db_session.flush()
+        return chat_session
+
+    async def _deepest_answer(self, answer: ChatAnswer) -> ChatAnswer:
+        """Follow a branch down to its tip, taking the most recent answer each step.
+
+        "Most recent" rather than "highest variant index": the step is choosing among
+        the answers of *several* follow-up questions, which variant indexes cannot be
+        compared across. It is deterministic either way, so switching to a branch and
+        back lands on the same answer both times.
+        """
+        current = answer
+        while True:
+            deeper = await self.db_session.execute(
+                select(ChatAnswer)
+                .join(ChatMessage, ChatMessage.id == ChatAnswer.message_id)
+                .where(ChatMessage.parent_answer_id == current.id)
+                .order_by(ChatAnswer.created_at.desc(), ChatAnswer.id.desc())
+                .limit(1)
+            )
+            nxt = deeper.scalar_one_or_none()
+            if nxt is None:
+                return current
+            current = nxt
+
+    async def get_message(self, message_id: uuid.UUID) -> ChatMessage | None:
+        """One question by id. The caller checks ownership through its session."""
+        return await self.db_session.get(ChatMessage, message_id)
+
+    async def get_answer(self, answer_id: uuid.UUID) -> ChatAnswer | None:
+        """One answer by id. The caller checks ownership through its question's session."""
+        return await self.db_session.get(ChatAnswer, answer_id)
+
+    async def record_verdicts(
+        self, answer_id: uuid.UUID, verdicts: Mapping[int, tuple[float, bool]]
+    ) -> None:
+        """Fill in `confidence`/`verified` on citations already written, by ordinal.
+
+        The one write that lands *after* the answer: the answer is saved with its
+        citations unscored so the user can move on while the verifier finishes
+        (services/chat_answers.py), and the scores follow here. An ordinal with no
+        row — impossible unless the engine invented one — is skipped, not an error.
+        """
+        if not verdicts:
+            return
+        rows = await self.db_session.execute(
+            select(ChatCitation).where(
+                ChatCitation.answer_id == answer_id,
+                ChatCitation.ordinal.in_(list(verdicts)),
+            )
+        )
+        for citation in rows.scalars():
+            citation.confidence, citation.verified = verdicts[citation.ordinal]
+        await self.db_session.flush()
+
+    async def _next_variant_index(self, message_id: uuid.UUID) -> int:
+        """One past this question's highest attempt, counting from 1.
+
+        A SELECT per answer, which is the price of a numbering the database can
+        enforce. Two concurrent answers to one question would collide on the unique
+        constraint rather than silently share an index — the right failure, and one
+        the route avoids reaching by refusing a second run on a busy session.
         """
         highest = await self.db_session.scalar(
-            select(func.max(ChatMessage.position)).where(ChatMessage.session_id == session_id)
+            select(func.max(ChatAnswer.variant_index)).where(ChatAnswer.message_id == message_id)
         )
         return (highest or 0) + 1
 
     async def has_answer(self, session_id: uuid.UUID) -> bool:
         """Whether any run in this session has written an answer, stopped ones included."""
         found = await self.db_session.scalar(
-            select(ChatMessage.id)
-            .where(ChatMessage.session_id == session_id, ChatMessage.role == ChatRole.ASSISTANT)
+            select(ChatAnswer.id)
+            .join(ChatMessage, ChatMessage.id == ChatAnswer.message_id)
+            .where(ChatMessage.session_id == session_id)
             .limit(1)
         )
         return found is not None
 
-    async def load_history(self, session_id: uuid.UUID) -> Sequence[ChatMessage]:
-        """Every turn of a session, oldest first, citations and chunks already loaded.
+    async def load_history(self, chat_session: ChatSession) -> list[HistoryTurn]:
+        """The active branch, oldest turn first, citations and chunks already loaded.
 
-        `selectinload` down both levels is what keeps this three queries instead of
-        one per citation: history is read on every page refresh, and an N+1 there
+        The whole session is read in two queries and the branch is assembled here
+        rather than walked with a recursive CTE: a session is tens of turns, so
+        loading all of them and following the parent links in Python is both cheaper
+        than a round trip per level and far easier to read. If a session ever grows
+        big enough for that to matter, the CTE is a change inside this one method.
+
+        `selectinload` down both levels of citations is what keeps this from becoming
+        an N+1: history is read on every page refresh, and the cost of forgetting it
         grows with the length of the conversation.
         """
-        query = (
-            select(ChatMessage)
-            .where(ChatMessage.session_id == session_id)
-            .order_by(ChatMessage.position)
-            .options(selectinload(ChatMessage.citations).selectinload(ChatCitation.chunks))
+        questions = (
+            (
+                await self.db_session.execute(
+                    select(ChatMessage).where(ChatMessage.session_id == chat_session.id)
+                )
+            )
+            .scalars()
+            .all()
         )
-        result = await self.db_session.execute(query)
-        return result.scalars().all()
+        answers = (
+            (
+                await self.db_session.execute(
+                    select(ChatAnswer)
+                    .join(ChatMessage, ChatMessage.id == ChatAnswer.message_id)
+                    .where(ChatMessage.session_id == chat_session.id)
+                    .order_by(ChatAnswer.variant_index)
+                    .options(selectinload(ChatAnswer.citations).selectinload(ChatCitation.chunks))
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        by_question: dict[uuid.UUID, list[ChatAnswer]] = {}
+        by_id: dict[uuid.UUID, ChatAnswer] = {}
+        for answer in answers:
+            by_question.setdefault(answer.message_id, []).append(answer)
+            by_id[answer.id] = answer
+        questions_by_id = {question.id: question for question in questions}
+
+        # Up from the pointer to the root, then reversed — the path is discovered
+        # backwards because a node knows its parent and not its children.
+        path: list[HistoryTurn] = []
+        answer = by_id.get(chat_session.active_answer_id) if chat_session.active_answer_id else None
+        while answer is not None:
+            question = questions_by_id.get(answer.message_id)
+            if question is None:  # pragma: no cover - a FK makes this unreachable
+                break
+            path.append(HistoryTurn(question, answer, by_question.get(question.id, [])))
+            answer = by_id.get(question.parent_answer_id) if question.parent_answer_id else None
+        path.reverse()
+
+        # The unanswered tail: the route commits a question before the run starts, so
+        # a client that reloads mid-answer must still see what it just asked. It hangs
+        # off the tip of the branch (or off nothing, on a session's first question)
+        # and has no answer to be found through.
+        tip = path[-1].answer.id if path else None
+        pending = [
+            question
+            for question in questions
+            if question.parent_answer_id == tip and not by_question.get(question.id)
+        ]
+        if pending:
+            latest = max(pending, key=lambda question: (question.created_at, question.id))
+            path.append(HistoryTurn(latest, None, ()))
+        return path
 
     # ── what the relational shape buys ────────────────────────────────────────
 
@@ -246,7 +391,8 @@ class ChatRepository:
         return (
             select(ChatCitationChunk.source_id)
             .join(ChatCitation, ChatCitation.id == ChatCitationChunk.citation_id)
-            .join(ChatMessage, ChatMessage.id == ChatCitation.message_id)
+            .join(ChatAnswer, ChatAnswer.id == ChatCitation.answer_id)
+            .join(ChatMessage, ChatMessage.id == ChatAnswer.message_id)
             .join(ChatSession, ChatSession.id == ChatMessage.session_id)
             .where(
                 ChatSession.notebook_id == notebook_id,
@@ -258,9 +404,7 @@ class ChatRepository:
         """How many distinct sources the notebook's answers cite — `total` for the
         paged ranking, which the page's own length cannot stand in for."""
         query = select(func.count()).select_from(
-            self._cited_in_notebook(notebook_id)
-            .group_by(ChatCitationChunk.source_id)
-            .subquery()
+            self._cited_in_notebook(notebook_id).group_by(ChatCitationChunk.source_id).subquery()
         )
         return (await self.db_session.execute(query)).scalar_one()
 
@@ -271,11 +415,14 @@ class ChatRepository:
 
         This is the query `citations_json` could not answer (D34): counting over a
         JSON array means reading every message of every session and parsing it in
-        Python, and no index can help. Here it is a GROUP BY over an indexed column.
+        Python, and no index can help. Here it is a GROUP BY over an indexed column —
+        one join longer since answers moved to their own table, and no more expensive.
 
-        Chunks whose source has been deleted carry a null `source_id` and drop out —
-        the citation row stays, but a ranking of documents cannot name one that is
-        gone.
+        Every attempt counts, retries included: the ranking answers "which documents
+        is this notebook leaning on", and a source the model reached for three times
+        was reached for three times. Chunks whose source has been deleted carry a
+        null `source_id` and drop out — the citation row stays, but a ranking of
+        documents cannot name one that is gone.
         """
         query = (
             self._cited_in_notebook(notebook_id)
