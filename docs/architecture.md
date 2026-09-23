@@ -6,6 +6,8 @@
 > **Parent Document:** WorkbookLM Project Proposal v1.1
 > **Status:** Living Document
 
+> **Changelog v1.17** — The `/admin/*` routes exist (§6.1–6.2): `GET /admin/users`, `PATCH /admin/users/{id}`, `GET /admin/notebooks`, `GET /admin/usage`, `GET /admin/audit`, in `api/routes/admin.py` over `repo/admin.py`. `PATCH` goes through `api.auth.change_user`, which refuses self-modification and the last active admin's removal and writes one `admin_actions` row per changed field. `/admin/usage` nests its totals under `totals` like the other usage reports, and its groups carry `label` rather than `email`. `LlmUsageReader` gains `by_user` and `by_model`. The web UI adds an `/admin` area and a User ⇄ Admin switch between two `dev:` tokens (real sign-in is still to come). `cost_tracking_enabled` remains unimplemented.
+
 > **Changelog v1.16** — Embedding calls are in the `llm_calls` ledger (§4.1, §8.3, D42). Three new operations — `embed_query` (retrieval), `embed_verify` (the citation verifier) and `embed_documents` (ingest) — are recorded by `MeteredEmbeddingService` in `services/llm/embeddings.py`, a wrapper built per answer or per ingest attempt around the shared `EmbeddingService`, with input tokens counted locally. The ingestion worker now writes the ledger too: one row per attempt's embedding, under the attempt's `job_id` and the notebook owner's `user_id`, retried and failed attempts included. `IngestionService.ingest` takes an optional per-call `embedding_service`. The default embedding models are priced at a provisional $0. Reranking remains untracked.
 
 > **Changelog v1.15** — `POST /notebooks/{id}/chat` accepts an optional `source_ids` subset, passed through `build_producer` to `RetrievalPipeline.aretrieve` (§6.2, D29); an empty list is `422`. The web UI ticks sources in the sources panel and sends the selection with each question.
@@ -1692,15 +1694,20 @@ The same aggregation as `GET /notebooks/{id}/usage`, unscoped and with a `group_
 {
   "window": {"since": "2026-08-01T00:00:00Z", "until": "2026-09-01T00:00:00Z"},
   "group_by": "user",
-  "total_calls": 4182,
-  "total_cost_usd": "14.882100",
-  "unpriced_calls": 12,
+  "totals": {"calls": 4182, "input_tokens": 9120400, "output_tokens": 611020,
+             "cost_usd": "14.882100", "unpriced_calls": 12},
   "groups": [
-    {"key": "uuid", "email": "thao@example.com", "calls": 3011, "cost_usd": "11.204400"},
-    {"key": null,   "email": null,               "calls":  388, "cost_usd": "1.093200"}
+    {"key": "uuid", "label": "thao@example.com", "calls": 3011, "input_tokens": 6810000,
+     "output_tokens": 450200, "cost_usd": "11.204400", "unpriced_calls": 0},
+    {"key": null,   "label": null, "calls": 388, "input_tokens": 790100,
+     "output_tokens": 40100, "cost_usd": "1.093200", "unpriced_calls": 12}
   ]
 }
 ```
+
+`key` is the user id, the model name or the operation, as `group_by` says; `label` is the
+account's email under `group_by=user` and `null` otherwise. An omitted `since` is labelled
+with the first account's `created_at`.
 
 The `null` group is real and is not a bug: `llm_calls.user_id` is `ON DELETE SET NULL`, so spend by deleted accounts survives them, and eval and CLI calls never had a user. Folding that into another row would misreport what each remaining user cost.
 

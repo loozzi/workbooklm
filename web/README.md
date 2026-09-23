@@ -14,6 +14,23 @@ make web                  # this UI on http://localhost:3000 (terminal 4)
 `WORKBOOKLM_API_URL` (in `web/.env.local`, default `http://localhost:8000`)
 points the proxy at the backend. The browser only ever calls `/api/...`.
 
+## Identity switch (User ⇄ Admin)
+
+Real sign-in is not built yet. The **User | Admin** switch in the header swaps the
+bearer token between two presets, `dev:user@local.dev` and `dev:admin@local.dev`
+(editable at the bottom of the key menu). It only has an effect when the backend runs
+the dev verifier and knows the admin email — in `src/.env`:
+
+```bash
+WORKBOOKLM_AUTH__ENABLED=true
+WORKBOOKLM_AUTH__PROVIDER=dev
+WORKBOOKLM_AUTH__BOOTSTRAP_ADMIN_EMAILS=admin@local.dev
+```
+
+With `AUTH__ENABLED=false` every request is the local admin whatever the switch says.
+The **Admin** link appears when `/me` reports `role: admin`, not when the switch is on
+Admin — the backend decides.
+
 ## Mocktest checklist
 
 1. Key menu (top right): empty → Test /me shows `local@workbooklm.dev · admin`; bogus token → red `AUTH_INVALID_TOKEN`.
@@ -24,3 +41,4 @@ points the proxy at the backend. The browser only ever calls `/api/...`.
 6. Citations: every `[n]` renders as a chip (accent = verified, grey = unverified, faded = citation event not arrived yet). Clicking one opens a card with the claim, the cited passage(s) from `GET /notebooks/{id}/chunks` (page and section path, "Show more" for long ones), the verified badge and support score; the source name highlights and scrolls to it in the left panel. A passage whose source was re-ingested or deleted since shows a "no longer exists" note instead.
 7. Usage (header → Usage for the account; inside a notebook, Usage at the bottom of the chat sidebar — or the chart icon in the chat header on small screens — opens that notebook's report in a modal, where a chat row opens the chat): cost, calls and tokens for 7 days / 30 days / all time; by notebook (`GET /me/usage`) with deleted notebooks in one "Other" row, and per notebook by chat (`GET /notebooks/{id}/usage`) with deleted chats and calls that predate the ledger's chat link in "Other"; both also by pipeline step. A cost prefixed `≥` includes calls on a model missing from the price table. Chats that made no LLM call in the period are not listed. A chat row opens that chat (`/notebooks/{id}?session=…`).
 8. Dark mode follows the OS; below the `lg` breakpoint Sources and Chat become tabs and the chat list moves into a dropdown on the chat name.
+9. Admin (dev auth as above): switch to **User** → no Admin link, `/admin/users` shows the "not an administrator" hint; switch to **Admin** → Admin link. Users: change a role or toggle Active (your own row is locked; the other identity must have made one request to exist). A disabled user's next request is `AUTH_ACCOUNT_DISABLED`. Notebooks lists every owner's; opening another user's writes an audit row. Usage groups the whole ledger by account / model / step, with deleted accounts and eval/CLI calls in "Other". Audit shows role and status changes and cross-account reads, newest first, filterable by target.
