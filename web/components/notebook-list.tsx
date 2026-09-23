@@ -5,7 +5,7 @@ import { BookOpen, Pencil, Plus, Trash } from "lucide-react";
 import { useToken } from "@/lib/token-store";
 import { apiFetch, describeError } from "@/lib/api";
 import { timeAgo } from "@/lib/format";
-import type { Notebook } from "@/lib/types";
+import type { Notebook, NotebookListItem } from "@/lib/types";
 import { ConfirmPopover } from "@/components/ui/confirm-popover";
 
 export function NotebookList({
@@ -15,7 +15,7 @@ export function NotebookList({
   onDeleted,
   onError,
 }: {
-  items: Notebook[] | undefined;
+  items: NotebookListItem[] | undefined;
   onCreate: () => void;
   onEdit: (nb: Notebook) => void;
   onDeleted: (id: string) => void;
@@ -70,7 +70,8 @@ export function NotebookList({
             </div>
           </div>
           <p className="mt-2 line-clamp-2 text-sm text-muted">{nb.description || "No description"}</p>
-          <p className="mt-auto text-xs text-muted">Updated {timeAgo(nb.updated_at)}</p>
+          {/* The time the list is sorted by, so the order explains itself. */}
+          <p className="mt-auto text-xs text-muted">Last active {timeAgo(nb.last_active_at)}</p>
           <div className="absolute top-3 right-3 z-10 flex opacity-0 transition group-focus-within:opacity-100 group-hover:opacity-100">
             <button
               type="button"

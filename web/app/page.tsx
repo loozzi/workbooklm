@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import { useApi } from "@/lib/use-api";
-import type { Notebook, Page } from "@/lib/types";
+import type { Notebook, NotebookListItem, Page } from "@/lib/types";
 import { NotebookDialog } from "@/components/notebook-dialog";
 import { NotebookList } from "@/components/notebook-list";
 import { Button } from "@/components/ui/button";
@@ -16,7 +16,7 @@ export default function Home() {
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<Notebook | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const notebooks = useApi<Page<Notebook>>(`/notebooks?page=${page}&page_size=${PAGE_SIZE}`);
+  const notebooks = useApi<Page<NotebookListItem>>(`/notebooks?page=${page}&page_size=${PAGE_SIZE}`);
   const data = notebooks.data;
   const pages = data ? Math.max(1, Math.ceil(data.total / data.page_size)) : 1;
   const error = actionError ?? notebooks.error;
@@ -84,7 +84,9 @@ export default function Home() {
         onClose={() => setEditing(null)}
         onSaved={(nb) => {
           setEditing(null);
-          notebooks.mutate((d) => ({ ...d, items: d.items.map((n) => (n.id === nb.id ? nb : n)) }));
+          // Merged, not replaced: the PATCH reply is a plain Notebook, without the
+          // list's last_active_at. An edit is not activity, so the order stays put.
+          notebooks.mutate((d) => ({ ...d, items: d.items.map((n) => (n.id === nb.id ? { ...n, ...nb } : n)) }));
         }}
       />
     </main>

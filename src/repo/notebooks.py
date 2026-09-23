@@ -13,14 +13,27 @@ Two responsibilities are deliberately *not* here:
 
 import uuid
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Annotated, Any
 
 from fastapi import Depends
-from sqlalchemy import Select, func, select
+from sqlalchemy import ColumnElement, Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import SessionDep
+from models.chat import ChatSession
 from models.notebook import Notebook
+
+
+def _last_active() -> ColumnElement[datetime]:
+    """When the notebook was last chatted in, else when it was created."""
+    last_session = (
+        select(func.max(ChatSession.updated_at))
+        .where(ChatSession.notebook_id == Notebook.id)
+        .correlate(Notebook)
+        .scalar_subquery()
+    )
+    return func.coalesce(last_session, Notebook.created_at)
 
 
 class NotebookRepository:
@@ -31,21 +44,35 @@ class NotebookRepository:
 
     async def list_page(
         self, scope: Select[tuple[Notebook]], *, limit: int, offset: int
-    ) -> Sequence[Notebook]:
-        """One page of `scope`, newest first.
+    ) -> Sequence[tuple[Notebook, datetime]]:
+        """One page of `scope`, most recently used first, each with its last activity.
 
-        The id is a tiebreak, not decoration: `updated_at` alone leaves rows written
-        in the same clock tick in an undefined order, and LIMIT/OFFSET over an
-        unstable sort returns some rows twice and skips others entirely. The sort
-        also matches ix_notebooks_user_id_updated_at, so this stays an index scan.
+        "Used" means chatted in: the newest `chat_sessions.updated_at`, which every
+        question and answer bumps (`ChatRepository.append_question`). Not the
+        notebook's own `updated_at` — that moves only on a rename, so ordering by it
+        kept a notebook asked in a minute ago under one renamed last week. A notebook
+        with no chat yet falls back to `created_at`, not `updated_at`, for the same
+        reason: editing a description is not using the notebook.
+
+        A correlated subquery rather than a join + GROUP BY: it leaves `scope` —
+        which auth.py builds — untouched, and each lookup is one probe of
+        ix_chat_sessions_notebook_id_updated_at. The sort itself is computed, so it
+        no longer rides ix_notebooks_user_id_updated_at; one user's notebooks are a
+        few dozen rows, and sorting them is cheaper than a column to keep in sync.
+
+        The id is a tiebreak, not decoration: rows with the same timestamp come back
+        in an undefined order otherwise, and LIMIT/OFFSET over an unstable sort
+        returns some rows twice and skips others entirely.
         """
+        last_active = _last_active().label("last_active_at")
         query = (
-            scope.order_by(Notebook.updated_at.desc(), Notebook.id.desc())
+            scope.add_columns(last_active)
+            .order_by(last_active.desc(), Notebook.id.desc())
             .limit(limit)
             .offset(offset)
         )
         result = await self.db_session.execute(query)
-        return result.scalars().all()
+        return [(notebook, active) for notebook, active in result.all()]
 
     async def count(self, scope: Select[tuple[Notebook]]) -> int:
         """How many rows `scope` matches, ignoring paging.

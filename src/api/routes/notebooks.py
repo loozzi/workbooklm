@@ -56,6 +56,13 @@ class NotebookUpdateRequest(BaseModel):
     description: str | None = Field(None, description="The new description of the notebook.")
 
 
+class NotebookListItem(NotebookResponse):
+    # When the notebook was last chatted in (its newest session's activity), or when
+    # it was created if it has no chat yet — the key the list is sorted by, sent so
+    # the card can show the same time the order is based on.
+    last_active_at: datetime
+
+
 class NotebookDetailResponse(NotebookResponse):
     # Placeholder for future fields, e.g., list of sources, chat sessions, etc.
     pass
@@ -87,7 +94,7 @@ async def create_notebook(
 
 @router.get(
     "/notebooks",
-    response_model=Page[NotebookResponse],
+    response_model=Page[NotebookListItem],
     responses={
         status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
         status.HTTP_403_FORBIDDEN: {"model": ErrorResponse}
@@ -96,8 +103,8 @@ async def list_notebooks(
     current_user: CurrentUser,
     page_params: PageParamsDep,
     notebook_repo: NotebookDep,
-) -> Page[NotebookResponse]:
-    """List the notebooks the current user may see."""
+) -> Page[NotebookListItem]:
+    """List the notebooks the current user may see, most recently chatted in first."""
     # The scope comes from auth.py, not from a filter written here: this handler must
     # not become a second place that decides what "mine" means.
     scope = visible_notebooks(current_user)
@@ -108,8 +115,13 @@ async def list_notebooks(
         offset=(page_params.page - 1) * page_params.page_size,
     )
     total = await notebook_repo.count(scope)
-    return Page[NotebookResponse](
-        items=[NotebookResponse.model_validate(nb) for nb in notebooks],
+    return Page[NotebookListItem](
+        items=[
+            NotebookListItem.model_validate(
+                {**NotebookResponse.model_validate(nb).model_dump(), "last_active_at": active}
+            )
+            for nb, active in notebooks
+        ],
         total=total,
         page=page_params.page,
         page_size=page_params.page_size,

@@ -15,6 +15,12 @@ export interface Notebook {
   updated_at: string;
 }
 
+/** A row of `GET /notebooks`, which is ordered by `last_active_at`: the newest chat
+ *  activity in the notebook, or its creation time if it has no chat yet. */
+export interface NotebookListItem extends Notebook {
+  last_active_at: string;
+}
+
 export interface NotebookCreate {
   name: string;
   description?: string | null;
