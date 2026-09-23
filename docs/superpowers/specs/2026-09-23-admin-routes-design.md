@@ -67,8 +67,10 @@ field nào → 422. Target không tồn tại → 404 `USER_NOT_FOUND`. Quy tắ
 | Demote hoặc deactivate admin active cuối cùng | 409 `ADMIN_LAST_ACTIVE` |
 
 Hai check này so sánh `user_id`/`role` nên sống trong `api/auth.py` (rule 6) — một hàm
-`guard_user_change(session, admin, target, *, role, is_active)` raise `ApiError`. Handler
-chỉ gọi nó rồi gán field.
+`change_user(session, settings, *, admin, target, role, is_active)` kiểm tra, ghi audit và
+gán field; handler chỉ gọi nó rồi commit. Qua HTTP, `ADMIN_LAST_ACTIVE` không thể xảy ra
+(người gọi luôn là một admin active khác target), nên nó được test trực tiếp ở hàm — giữ
+làm phòng thủ cho caller khác sau này.
 
 Mỗi field thực sự đổi ghi một row `admin_actions` qua `record_admin_action`
 (`target_type=user`, `target_owner_id=target.id`):
@@ -115,7 +117,7 @@ Chạy trên SQLite in-memory như các test API khác, dùng helper `dev:<email
 - PATCH: đổi role ghi `change_role` với detail; deactivate/reactivate ghi đúng action;
   PATCH không đổi gì → không ghi row; body rỗng → 422; id lạ → 404.
 - Tự sửa mình → 409 `ADMIN_SELF_MODIFICATION`; demote admin active cuối → 409
-  `ADMIN_LAST_ACTIVE` (dựng tình huống hai admin, một bị deactivate).
+  `ADMIN_LAST_ACTIVE` (gọi `change_user` trực tiếp).
 - User bị deactivate → request kế tiếp 403 `AUTH_ACCOUNT_DISABLED`.
 - `/admin/notebooks` thấy notebook của mọi user kèm owner.
 - `/admin/usage` ba kiểu `group_by`, group `null`, tổng groups = totals.
