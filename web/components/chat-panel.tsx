@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowUp, ChartColumn, ChevronDown, CircleAlert, Library, LoaderCircle, MessageSquare, Pencil, Plus, RotateCw, Sparkles, Square, Trash } from "lucide-react";
 import { useToken } from "@/lib/token-store";
+import { AnswerActions } from "@/components/answer-actions";
 import { apiFetch, describeError } from "@/lib/api";
 import { useApi } from "@/lib/use-api";
 import { useChatThread } from "@/lib/use-chat-thread";
@@ -35,7 +36,10 @@ async function fetchAllMessages(path: string, token: string): Promise<ChatMessag
     out.push(...res.items);
     if (!res.has_next) break;
   }
-  return out.sort((a, b) => a.position - b.position);
+  // No sort: the server returns the active branch in order, and `depth` is not an
+  // ordering key — two branches both have a depth 3, and a question and its answer
+  // share one.
+  return out;
 }
 
 const NO_MESSAGES: ChatMessage[] = [];
@@ -88,7 +92,7 @@ export function ChatPanel({
     activeId && !unverified ? `/chat/sessions/${activeId}/messages` : null,
     fetchAllMessages,
   );
-  const messages = activeId ? history.data : NO_MESSAGES;
+  const all = activeId ? history.data : NO_MESSAGES;
 
   // The open chat mirrors into `?session=`, so a reload or a shared link lands on
   // it. replaceState rather than a router push: switching chats is not a
@@ -109,6 +113,11 @@ export function ChatPanel({
   const storedThread = useStoredThread(activeId);
   const threadId = askedThread ?? storedThread;
   const [pending, setPending] = useState<{ text: string; afterCount: number } | null>(null);
+  // The question a retry is running on, while it runs. Retrying part-way up the
+  // conversation is about to replace that answer and everything after it, so the
+  // transcript is cut there and the new attempt streams in its place — otherwise
+  // the old answer sits on screen above a second one being written at the bottom.
+  const [retryingAt, setRetryingAt] = useState<string | null>(null);
   const [asking, setAsking] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -130,6 +139,25 @@ export function ChatPanel({
     },
   );
 
+  // Keep the live answer on screen until history has the persisted copy — hiding it
+  // on `done` left a blank beat before the reload landed. Read from `all` rather than
+  // from the cut list below: the new attempt lands past the cut, so looking for it
+  // there would never find it.
+  const persisted = !!stream.answerId && !!all?.some((m) => m.id === stream.answerId);
+
+  // Everything from the retried question onwards belongs to a branch being left; it
+  // comes back from the server as soon as the new attempt lands. Derived rather than
+  // cleared in an effect: the cut ends exactly when `persisted` turns true, which is
+  // the same render `showLive` stops on, so the live bubble and the saved answer
+  // swap with no blank beat in between. An `error` ends it too — nothing is going to
+  // replace that branch, and hiding it would only lose what the user already had.
+  const cutting = !!retryingAt && !persisted && stream.phase !== "error";
+  const messages = useMemo(() => {
+    if (!cutting || !all) return all;
+    const at = all.findIndex((m) => m.id === retryingAt);
+    return at < 0 ? all : all.slice(0, at + 1);
+  }, [all, cutting, retryingAt]);
+
   const sourceMap = useMemo(() => new Map((sources ?? []).map((s) => [s.id, s])), [sources]);
   const readyCount = sources?.filter((s) => s.status === "processed").length ?? 0;
   const noneSelected = selection.total > 0 && selection.selectedCount === 0;
@@ -139,9 +167,6 @@ export function ChatPanel({
   const streaming = stream.phase === "streaming";
   const finishing = stream.phase === "finishing";
 
-  // Keep the live answer on screen until history has the persisted copy —
-  // hiding it on `done` left a blank beat before the reload landed.
-  const persisted = !!stream.messageId && !!messages?.some((m) => m.id === stream.messageId);
   const showLive = stream.phase !== "idle" && !persisted;
 
   // Finished and in history: nothing left to reopen. Not at `answered` — the
@@ -149,6 +174,7 @@ export function ChatPanel({
   useEffect(() => {
     if (persisted && stream.phase === "done" && activeId && threadId) forgetThread(activeId, threadId);
   }, [persisted, stream.phase, activeId, threadId]);
+
   const showPending = !!pending && (asking || (messages?.length ?? 0) <= pending.afterCount);
 
   const liveCitations = useMemo(() => stream.citations.map(fromWire), [stream.citations]);
@@ -157,6 +183,7 @@ export function ChatPanel({
     setPicked(id);
     setThreadId(null);
     setPending(null);
+    setRetryingAt(null);
     setError(null);
   }
 
@@ -172,6 +199,9 @@ export function ChatPanel({
     setAsking(true);
     setPending({ text: q, afterCount: messages?.length ?? 0 });
     setThreadId(null);
+    // A new question ends any retry framing: what is on screen is the branch this
+    // question was asked from.
+    setRetryingAt(null);
     try {
       const res = await apiFetch<AskResponse>(`/notebooks/${notebookId}/chat`, {
         token,
@@ -193,6 +223,55 @@ export function ChatPanel({
       return false;
     } finally {
       setAsking(false);
+    }
+  }
+
+  /** Answer a question again. The new attempt becomes the one on screen. */
+  async function retry(messageId: string) {
+    if (asking || streaming) return;
+    setError(null);
+    setAsking(true);
+    setThreadId(null);
+    setRetryingAt(messageId);
+    try {
+      const res = await apiFetch<AskResponse>(`/chat/messages/${messageId}/retry`, {
+        token,
+        method: "POST",
+        json: { ...(selection.sourceIds && { source_ids: selection.sourceIds }) },
+      });
+      rememberThread(res.session_id, res.thread_id);
+      setThreadId(res.thread_id);
+      history.reload();
+    } catch (e) {
+      setError(describeError(e));
+    } finally {
+      setAsking(false);
+    }
+  }
+
+  /** Continue from another attempt. Everything after it changes too, so refetch. */
+  async function switchAnswer(answerId: string) {
+    if (!activeId || asking || streaming) return;
+    setError(null);
+    try {
+      await apiFetch<ChatSession>(`/chat/sessions/${activeId}/active-answer`, {
+        token,
+        method: "PATCH",
+        json: { answer_id: answerId },
+      });
+      // Let go of the run that just finished. Its answer is on the branch being
+      // left, so once the transcript comes back `persisted` would read false again
+      // — which is how `cutting` used to switch itself back on and hide the very
+      // answer the user had just switched to, bringing the live bubble back with
+      // it. What is on screen after this is history, nothing live.
+      setRetryingAt(null);
+      setThreadId(null);
+      // The stored thread too, or `threadId` falls back to it and the run keeps
+      // streaming a branch nobody is looking at any more.
+      if (threadId) forgetThread(activeId, threadId);
+      history.reload();
+    } catch (e) {
+      setError(describeError(e));
     }
   }
 
@@ -342,6 +421,14 @@ export function ChatPanel({
                       {m.model_name && <span>{m.model_name}</span>}
                       <span>{timeAgo(m.created_at)}</span>
                       {m.stopped && <Badge tone="warn">stopped early</Badge>}
+                      <AnswerActions
+                        variantIndex={m.variant_index}
+                        variants={m.variants}
+                        busy={asking || streaming}
+                        onSwitch={switchAnswer}
+                        // The question this answer replies to — the turn above it.
+                        onRetry={() => retry(messages[i - 1].id)}
+                      />
                     </>
                   }
                   onShowSource={onShowSource}

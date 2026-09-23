@@ -10,6 +10,7 @@ Protocols in this codebase are structural (`typing.Protocol`), so these fakes ar
 real interface check: if a signature drifts, these calls stop matching.
 """
 
+import asyncio
 import uuid
 
 import pytest
@@ -250,6 +251,22 @@ async def test_timings_are_recorded_in_milliseconds():
     # Stages that did not run stay at zero rather than being absent.
     assert result.timings.rerank_ms == 0.0
     assert result.timings.total_ms >= result.timings.search_ms
+
+
+class SlowEmbeddingService(FakeEmbeddingService):
+    async def abatch_embed(self, texts: list[str], dimension: int) -> list[list[float]]:
+        await asyncio.sleep(0.05)
+        return await super().abatch_embed(texts, dimension)
+
+
+async def test_query_embedding_is_timed_apart_from_the_qdrant_search():
+    """A slow hosted embedder must show up as embed_ms, not as a slow Qdrant."""
+    pipeline, _ = build(embedding_service=SlowEmbeddingService())
+    result = await pipeline.aretrieve(uuid.uuid4(), "cache miss", config=DENSE_ONLY)
+
+    assert result.timings.embed_ms >= 50
+    assert result.timings.search_ms < 50
+    assert result.timings.total_ms >= result.timings.embed_ms + result.timings.search_ms
 
 
 HISTORY = [

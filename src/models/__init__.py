@@ -9,10 +9,10 @@ as "drop this table" in the generated migration.
 from models.admin_action import AdminAction, AdminActionTarget, AdminActionType
 from models.base import Base, TimestampMixin
 from models.chat import (
+    ChatAnswer,
     ChatCitation,
     ChatCitationChunk,
     ChatMessage,
-    ChatRole,
     ChatSession,
 )
 from models.ingestion_job import IngestionJob
@@ -26,10 +26,10 @@ __all__ = [
     "AdminActionTarget",
     "AdminActionType",
     "Base",
+    "ChatAnswer",
     "ChatCitation",
     "ChatCitationChunk",
     "ChatMessage",
-    "ChatRole",
     "ChatSession",
     "IngestionJob",
     "LlmCall",

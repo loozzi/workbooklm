@@ -3,7 +3,7 @@
 
 The records arrive as `LLMUsage` objects from `services/llm/` — the shape `rag/` can
 produce without knowing a database exists (D14). The linkage only the caller knows at
-write time (`user_id`, `message_id`, `job_id`) is passed alongside, not stamped on the
+write time (`user_id`, `answer_id`, `job_id`) is passed alongside, not stamped on the
 records, because the same batch goes to one message or one job as a whole.
 """
 
@@ -33,7 +33,7 @@ class LlmCallRepository:
         records: Iterable[LLMUsage],
         *,
         user_id: uuid.UUID | None = None,
-        message_id: uuid.UUID | None = None,
+        answer_id: uuid.UUID | None = None,
         session_id: uuid.UUID | None = None,
         job_id: uuid.UUID | None = None,
     ) -> list[LlmCall]:
@@ -43,7 +43,7 @@ class LlmCallRepository:
             LlmCall(
                 user_id=user_id,
                 notebook_id=record.notebook_id,
-                message_id=message_id,
+                answer_id=answer_id,
                 session_id=session_id,
                 job_id=job_id,
                 operation=record.operation,

@@ -11,6 +11,7 @@ the payload architecture.md §7.2 documents, and that the retrieval snapshot rea
 the producer without being published to every reader.
 """
 
+import asyncio
 import uuid
 
 import pytest
@@ -291,3 +292,41 @@ async def test_every_model_call_is_recorded_into_the_run_s_usage():
         (u.operation, u.notebook_id, u.input_tokens, u.output_tokens) for u in run.usage.records
     ]
     assert recorded == [("generate", NOTEBOOK, 10, 5)]
+
+
+# ── the latency budget ───────────────────────────────────────────────────────
+
+
+class SlowChatModel(FakeChatModel):
+    """A first token after 30 ms, the rest after another 30."""
+
+    async def astream(self, messages, **_):
+        self.prompts.append(list(messages))
+        await asyncio.sleep(0.03)
+        yield AIMessageChunk(content="Grounded ")
+        await asyncio.sleep(0.03)
+        yield AIMessageChunk(content="[1].")
+
+
+async def test_retrieval_and_generation_stages_land_in_the_run_s_timings():
+    run = AnswerRun()
+    await collect(
+        engine(SlowChatModel("unused"), FakeVectorStore([scored(0)])), "why?", run=run
+    )
+
+    timings = run.timings
+    assert timings.retrieve_ms > 0
+    assert timings.retrieve_ms >= timings.embed_ms + timings.search_ms
+    assert timings.first_token_ms is not None and timings.first_token_ms >= 30
+    assert timings.generate_ms >= 60
+    # Verification is on by default and the answer cites [1], so there was a
+    # verifying stage to time.
+    assert timings.verify_ms > 0
+
+
+async def test_an_abstention_has_a_first_token_and_no_verification():
+    run = AnswerRun()
+    await collect(engine(FakeChatModel("unused"), FakeVectorStore([])), "why?", run=run)
+
+    assert run.timings.first_token_ms is not None
+    assert run.timings.verify_ms == 0.0

@@ -389,7 +389,12 @@ def render(comparison: Comparison) -> str:
             )
 
     lines.append("\n[operational]  (§8.1 rule 5: quality is never read without these)")
-    for key in ("p50_total_ms", "p95_total_ms", "p95_search_ms", "p95_rewrite_ms"):
+    # p95_embed_ms is absent from runs written before the stage was split out of
+    # search; `.get` below skips it there, and p95_search_ms is then not comparable
+    # across the two (the older one includes the embedding).
+    for key in (
+        "p50_total_ms", "p95_total_ms", "p95_embed_ms", "p95_search_ms", "p95_rewrite_ms"
+    ):
         values = comparison.operational.get(key)
         if values:
             base, cand = values["baseline"], values["candidate"]

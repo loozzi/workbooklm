@@ -25,13 +25,14 @@ from openinference.semconv.trace import SpanAttributes
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from common.tracing import current_span
-from models.chat import ChatRole, ChatSession
+from common.tracing import SpanHandle, current_span
+from models.chat import ChatMessage, ChatSession
 from models.source import Source
 from rag.generation.titler import fallback_title
 from rag.schemas import ChatTurn, StatusStage
 from repo.chat import ChatRepository, CitationDraft
 from repo.llm_calls import LlmCallRepository
+from services.answer_timings import AnswerTimings, elapsed_ms
 from services.chat_runner import AnswerProducer, StopSignal
 from services.chat_stream import (
     EVENT_ANSWERED,
@@ -72,10 +73,14 @@ class AnswerRun:
     it to the `LLMClient`s it builds, the titler records into it too — so that
     `build_producer` can write the whole answer's bill to `llm_calls` in one batch,
     linked to the message it produced (§8.3).
+
+    `timings` is the answer's latency breakdown: the engine records retrieval and
+    generation into it, `build_producer` the rest, and logs it once per answer.
     """
 
     retrieved_chunks: list[dict] | None = None
     usage: ListUsageSink = field(default_factory=ListUsageSink)
+    timings: AnswerTimings = field(default_factory=AnswerTimings)
 
 
 class AnswerEngineProtocol(Protocol):
@@ -140,6 +145,7 @@ def build_producer(
     engine: AnswerEngineProtocol,
     session_factory: SessionFactory,
     session_id: uuid.UUID,
+    message_id: uuid.UUID,
     question: str,
     notebook_id: uuid.UUID | None = None,
     source_ids: Sequence[uuid.UUID] | None = None,
@@ -149,7 +155,12 @@ def build_producer(
 ) -> AnswerProducer:
     """Wrap an engine so the finished answer is persisted and `done` carries its id.
 
-    The message is written *after* the last token and before `done`, so the id in
+    `message_id` is the question being answered — committed by the route before the
+    run starts. A retry passes the id of a question that already has answers, and
+    everything below is the same code path: the answer becomes another variant of
+    that question and the session's pointer moves to it.
+
+    The answer is written *after* the last token and before `done`, so the id in
     `done` always names a row a client can immediately fetch. A client that reloads
     mid-answer sees the question and no answer yet, which is the truth.
 
@@ -165,16 +176,18 @@ def build_producer(
 
     The conversation is read here too, in the run's own session, rather than handed
     over by the route: the route's session is closed by the time the first token is
-    generated, and reading the history inside the run is also what makes it *current*
-    — it includes the question this run is answering, which the route has committed.
+    generated. What is read is the branch *up to this question* — not the session's
+    active branch, which on a retry still ends in the answer being retried, and
+    handing the model its own previous attempt turns a retry into an edit.
 
     With a `titler` (the route passes one only until a session has an answer), the
     title is generated concurrently with the answer, written in the same commit as
     the answer, and sent as a `title` event right after `answered` (D37).
 
     Every LLM call the run makes is written to the `llm_calls` ledger once the
-    answer is committed, linked to its message and to `user_id` (§8.3). A run that
-    fails still writes the calls it made — they were billed — without a message.
+    answer is committed, linked to that answer and to `user_id` (§8.3) — so a retry
+    is its own line in the bill. A run that fails still writes the calls it made —
+    they were billed — without an answer.
     """
 
     async def produce(stop: StopSignal) -> AsyncIterator[tuple[str, dict]]:
@@ -203,13 +216,14 @@ def build_producer(
             if titler is not None
             else None
         )
-        message_id: uuid.UUID | None = None
+        answer_id: uuid.UUID | None = None
         title: str | None = None
         stopped = False
 
         async def persist() -> list[tuple[str, dict]]:
             """Save the answer as it stands; return the events that announce it."""
-            nonlocal message_id, title, stopped
+            nonlocal answer_id, title, stopped
+            persist_started = time.perf_counter()
             root_span.set(**{SpanAttributes.OUTPUT_VALUE: "".join(text_parts).strip()})
             settled = await _settle_title(title_task, question) if title_task else None
             # Read once, here: Stop pressed while citations are being scored ends
@@ -220,8 +234,10 @@ def build_producer(
                 repo = ChatRepository(session)
                 drafts = await _drop_unknown_sources(session, citations)
                 chat_session = await session.get(ChatSession, session_id)
-                message = await repo.append_assistant_message(
+                message = await session.get(ChatMessage, message_id)
+                answer = await repo.append_answer(
                     chat_session,
+                    message,
                     "".join(text_parts).strip(),
                     model_name=model_name,
                     citations=drafts,
@@ -234,10 +250,12 @@ def build_producer(
                     chat_session.title = settled
                     title = settled
                 await session.commit()
-                message_id = message.id
+                answer_id = answer.id
+            # Title wait included: an unsettled title holds up `answered` too.
+            run.timings.persist_ms = elapsed_ms(persist_started)
 
             announced = [
-                (EVENT_ANSWERED, {"session_id": str(session_id), "message_id": str(message_id)})
+                (EVENT_ANSWERED, {"session_id": str(session_id), "answer_id": str(answer_id)})
             ]
             if title is not None:
                 announced.append(
@@ -246,8 +264,10 @@ def build_producer(
             return announced
 
         try:
+            history_started = time.perf_counter()
             async with session_factory() as session:
-                history = await _history(session, session_id)
+                history = await _history(session, session_id, message_id)
+            run.timings.history_ms = elapsed_ms(history_started)
 
             async for event, data in engine.answer(
                 question,
@@ -258,6 +278,8 @@ def build_producer(
             ):
                 if event == EVENT_TOKEN:
                     text_parts.append(str(data.get("text", "")))
+                    if run.timings.ttft_ms is None:
+                        run.timings.ttft_ms = elapsed_ms(started)
                 elif event == EVENT_CITATION:
                     citations.append(_to_draft(data))
                 elif event == EVENT_CITATION_VERIFIED:
@@ -266,7 +288,7 @@ def build_producer(
                 elif (
                     event == EVENT_STATUS
                     and data.get("stage") == StatusStage.VERIFYING
-                    and message_id is None
+                    and answer_id is None
                 ):
                     # The engine's promise that text and citations are final.
                     for announcement in await persist():
@@ -279,11 +301,11 @@ def build_producer(
                 if stop.requested:
                     break
 
-            if message_id is None:
+            if answer_id is None:
                 for announcement in await persist():
                     yield announcement
         except Exception:
-            if message_id is None:
+            if answer_id is None:
                 # The title call is part of this answer's bill; let it land in the
                 # sink (a cancelled call is recorded too) before the partial bill is
                 # written.
@@ -292,6 +314,16 @@ def build_producer(
                     await asyncio.gather(title_task, return_exceptions=True)
                 await _record_usage(
                     session_factory, run.usage.records, user_id=user_id, session_id=session_id
+                )
+                # Failures belong in the budget too: a p95 computed over the
+                # answers that finished hides the ones that timed out.
+                _report_timings(
+                    run.timings,
+                    started,
+                    root_span,
+                    outcome="failed",
+                    session_id=session_id,
+                    notebook_id=notebook_id,
                 )
                 raise
             # The answer is saved and the client was told so. Whatever failed after
@@ -303,7 +335,7 @@ def build_producer(
             if title_task is not None and not title_task.done():
                 title_task.cancel()
 
-        await _record_verdicts(session_factory, message_id, verdicts)
+        await _record_verdicts(session_factory, answer_id, verdicts)
         # After the answer's own commit, in a transaction of its own: accounting that
         # fails must cost one ledger batch, never the answer the user already read.
         await _record_usage(
@@ -311,13 +343,21 @@ def build_producer(
             run.usage.records,
             user_id=user_id,
             session_id=session_id,
-            message_id=message_id,
+            answer_id=answer_id,
         )
 
+        _report_timings(
+            run.timings,
+            started,
+            root_span,
+            outcome="stopped" if stopped else "answered",
+            session_id=session_id,
+            notebook_id=notebook_id,
+        )
         yield EVENT_DONE, {
             "session_id": str(session_id),
-            "message_id": str(message_id),
-            "generation_time_ms": int((time.perf_counter() - started) * 1000),
+            "answer_id": str(answer_id),
+            "generation_time_ms": int(run.timings.total_ms),
             "model_name": model_name,
             # What generation actually read, not how many chunks got cited: the
             # number answers "how much evidence was behind this?", and an answer
@@ -331,9 +371,39 @@ def build_producer(
     return produce
 
 
+def _report_timings(
+    timings: AnswerTimings,
+    started: float,
+    span: SpanHandle,
+    *,
+    outcome: str,
+    session_id: uuid.UUID,
+    notebook_id: uuid.UUID | None,
+) -> None:
+    """Close the clock and publish the breakdown: one log line, and the root span.
+
+    One line per answer carrying every stage, rather than a line per stage: p50 and
+    p95 of any stage are then one query over one event name, and the stages of an
+    answer can never be split across log shipping batches.
+
+    On the root span as well, so Phoenix can sort traces by any stage (`SpanHandle`
+    drops the `None`s, which an OpenTelemetry attribute cannot hold).
+    """
+    timings.total_ms = elapsed_ms(started)
+    fields = timings.fields()
+    log.info(
+        "chat.answer.timings",
+        outcome=outcome,
+        session_id=str(session_id),
+        notebook_id=str(notebook_id) if notebook_id is not None else None,
+        **fields,
+    )
+    span.set(**{f"workbooklm.latency.{name}": value for name, value in fields.items()})
+
+
 async def _record_verdicts(
     session_factory: SessionFactory,
-    message_id: uuid.UUID,
+    answer_id: uuid.UUID,
     verdicts: dict[int, tuple[float, bool]],
 ) -> None:
     """Write the citation scores that arrived after the answer was saved. Never raises.
@@ -346,14 +416,14 @@ async def _record_verdicts(
         return
     try:
         async with session_factory() as session:
-            await ChatRepository(session).record_verdicts(message_id, verdicts)
+            await ChatRepository(session).record_verdicts(answer_id, verdicts)
             await session.commit()
     except Exception as exc:  # noqa: BLE001 - see above
         log.warning(
             "chat.citation.verdicts_write_failed",
             error_type=type(exc).__name__,
             citations=len(verdicts),
-            message_id=str(message_id),
+            answer_id=str(answer_id),
         )
 
 
@@ -363,11 +433,11 @@ async def _record_usage(
     *,
     user_id: uuid.UUID | None,
     session_id: uuid.UUID,
-    message_id: uuid.UUID | None = None,
+    answer_id: uuid.UUID | None = None,
 ) -> None:
     """Batch-insert one answer's usage into `llm_calls`. Never raises (§8.3).
 
-    `session_id` is always known, even when `message_id` is not (a failed run), so
+    `session_id` is always known, even when `answer_id` is not (a failed run), so
     per-chat usage covers every call the chat made.
     """
     if not records:
@@ -375,7 +445,7 @@ async def _record_usage(
     try:
         async with session_factory() as session:
             await LlmCallRepository(session).add_many(
-                list(records), user_id=user_id, session_id=session_id, message_id=message_id
+                list(records), user_id=user_id, session_id=session_id, answer_id=answer_id
             )
             await session.commit()
     except Exception as exc:  # noqa: BLE001 - a lost ledger batch must not fail the run
@@ -383,7 +453,7 @@ async def _record_usage(
             "llm_calls.write_failed",
             error_type=type(exc).__name__,
             calls=len(records),
-            message_id=str(message_id) if message_id else None,
+            answer_id=str(answer_id) if answer_id else None,
         )
 
 
@@ -401,32 +471,37 @@ async def _settle_title(task: "asyncio.Task[str]", question: str) -> str:
     return title.strip() or fallback_title(question)
 
 
-async def _history(session: AsyncSession, session_id: uuid.UUID) -> list[ChatTurn]:
-    """The conversation so far as `rag/` types, newest turn last — answered turns only.
+async def _history(
+    session: AsyncSession, session_id: uuid.UUID, message_id: uuid.UUID
+) -> list[ChatTurn]:
+    """The conversation leading up to this question, as `rag/` types, newest turn last.
 
     The mapping from ORM rows to `ChatTurn` happens here because it has to happen
     somewhere outside `rag/` (constraint 5: no ORM object crosses the boundary), and
     this is the caller that owns the session the rows came from.
 
-    A question is kept only together with its answer. The route commits a question
-    before the run starts, so two kinds of question have none: the one being answered
-    now, and one whose run failed — its row stays, because the user did ask it, but
-    handed to the model it reads as two questions in a row, and the condenser folds
-    the dead one into the live one. An answer stopped before its first token is
-    dropped with its question for the same reason: an empty assistant line is noise.
+    The branch is taken from the question's own parent, not from the session's
+    pointer. On a first answer the two agree. On a **retry** they do not: the pointer
+    still names the answer being retried, and feeding the model its own previous
+    attempt makes the retry an edit of it rather than a fresh attempt at the
+    question. Everything hanging off the answer being retried is likewise out of
+    scope — it belongs to the other branch.
+
+    An answer stopped before its first token is dropped with its question: an empty
+    assistant line is noise, and the condenser reads it as a question nobody answered.
     """
     repo = ChatRepository(session)
-    messages = await repo.load_history(session_id)
+    message = await session.get(ChatMessage, message_id)
+    if message is None:  # pragma: no cover - the route committed it
+        return []
     turns: list[ChatTurn] = []
-    question: ChatTurn | None = None
-    for message in messages:
-        if message.role == ChatRole.USER:
-            # A later question replaces an earlier one that never got an answer.
-            question = ChatTurn(role="user", content=message.content)
-        elif message.role == ChatRole.ASSISTANT and question is not None:
-            if message.content.strip():
-                turns += [question, ChatTurn(role="assistant", content=message.content)]
-            question = None
+    for turn in await repo.branch_to(session_id, message.parent_answer_id):
+        if turn.answer is None or not turn.answer.content.strip():
+            continue
+        turns += [
+            ChatTurn(role="user", content=turn.question.content),
+            ChatTurn(role="assistant", content=turn.answer.content),
+        ]
     return turns
 
 

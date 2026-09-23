@@ -100,7 +100,7 @@ RESULTS_DIR = Path(__file__).resolve().parent / "results"
 EVAL_NOTEBOOK_NAMESPACE = uuid.UUID("5d0f2c8e-7a41-4b8e-9c3e-2f6a1d9b7e54")
 
 # The per-stage timings every row records (§4.4), in the order a reader expects them.
-STAGES = ("condense_ms", "rewrite_ms", "search_ms", "rerank_ms", "total_ms")
+STAGES = ("condense_ms", "rewrite_ms", "embed_ms", "search_ms", "rerank_ms", "total_ms")
 
 # ---------------------------------------------------------------------------
 # Config
@@ -157,6 +157,21 @@ class EvalConfig(BaseModel):
         return "sha256:" + hashlib.sha256(
             json.dumps(body, sort_keys=True).encode()
         ).hexdigest()
+
+
+def index_encoders(settings: Settings) -> dict[str, object]:
+    """The encoders an eval index was built with — part of its notebook id.
+
+    A function rather than inline in `run`, so `scripts/latency_cli.py` derives the
+    same id and times answers against the very index this harness built.
+    """
+    return {
+        "embedding": f"{settings.embedding.provider}/{settings.embedding.model}",
+        "embedding_dimension": settings.embedding.dimensions,
+        "sparse": settings.sparse_embedding.model,
+        "sparse_language": settings.sparse_embedding.language,
+        "sparse_disable_stemmer": settings.sparse_embedding.disable_stemmer,
+    }
 
 
 def index_notebook_id(
@@ -240,6 +255,7 @@ def score_question(entry: QAPair, result: RetrievalResult, config: EvalConfig) -
         timings_ms={
             "condense_ms": timings.condense_ms,
             "rewrite_ms": timings.rewrite_ms,
+            "embed_ms": timings.embed_ms,
             "search_ms": timings.search_ms,
             "rerank_ms": timings.rerank_ms,
             "total_ms": timings.total_ms,
@@ -537,15 +553,8 @@ async def run(args: argparse.Namespace) -> int:
         disable_stemmer=settings.sparse_embedding.disable_stemmer,
         cache_dir=settings.sparse_embedding.cache_dir,
     )
-    index_models: dict[str, object] = {
-        "embedding": f"{settings.embedding.provider}/{settings.embedding.model}",
-        "embedding_dimension": settings.embedding.dimensions,
-        "sparse": settings.sparse_embedding.model,
-        "sparse_language": settings.sparse_embedding.language,
-        "sparse_disable_stemmer": settings.sparse_embedding.disable_stemmer,
-    }
     notebook_id = index_notebook_id(
-        dataset_notebook, manifest.corpus_version, config, index_models
+        dataset_notebook, manifest.corpus_version, config, index_encoders(settings)
     )
 
     uses_llm = config.retrieval.rewrite_strategy != "none"
