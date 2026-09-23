@@ -61,15 +61,29 @@ export interface HistoryCitation {
   chunks: { chunk_id: string; source_id: string | null }[];
 }
 
-export interface ChatMessage {
+/** One attempt at a question, as the `‹ 2 / 3 ›` switcher needs it. Text is not
+ *  carried: switching variant switches branch, so the transcript is refetched. */
+export interface AnswerVariant {
   id: string;
-  position: number;
+  variant_index: number;
+}
+
+export interface ChatMessage {
+  /** The answer's id on an assistant turn — what a retry and a variant switch name. */
+  id: string;
+  /** How deep in the conversation this turn sits. For display only: two branches
+   *  both have a depth 3, so it is not an ordering key. The server returns the
+   *  active branch already in order. */
+  depth: number;
   role: string;
   content: string;
   model_name: string | null;
   stopped: boolean;
   citations: HistoryCitation[];
   created_at: string;
+  // Assistant turns only.
+  variant_index?: number | null;
+  variants?: AnswerVariant[];
 }
 
 export interface AskResponse {

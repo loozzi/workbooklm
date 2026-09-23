@@ -17,12 +17,12 @@ export interface WireCitation {
 
 export interface AnsweredPayload {
   session_id: string;
-  message_id: string;
+  answer_id: string;
 }
 
 export interface DonePayload {
   session_id: string;
-  message_id: string;
+  answer_id: string;
   generation_time_ms: number;
   model_name: string;
   chunks_used_count: number;
@@ -44,13 +44,15 @@ interface ThreadView {
   stage: string;
   text: string;
   citations: WireCitation[];
-  // The saved message, known from `answered` — before `done`.
-  messageId: string | null;
+  // The saved answer, known from `answered` — before `done`. An answer, not a
+  // message: a retry writes another attempt at the same question, and this names
+  // the attempt.
+  answerId: string | null;
   done: DonePayload | null;
   error: string | null;
 }
 
-const IDLE: ThreadView = { phase: "idle", stage: "", text: "", citations: [], messageId: null, done: null, error: null };
+const IDLE: ThreadView = { phase: "idle", stage: "", text: "", citations: [], answerId: null, done: null, error: null };
 const STARTING: ThreadView = { ...IDLE, phase: "streaming" };
 
 function parseFrames(buffer: string): { frames: { id: string; event: string; data: string }[]; rest: string } {
@@ -141,12 +143,12 @@ export function useChatThread(
               const c = data as WireCitation;
               patch((s) => ({ citations: [...s.citations.filter((x) => x.index !== c.index), c] }));
             } else if (f.event === "answered") {
-              patch(() => ({ phase: "finishing", messageId: (data as AnsweredPayload).message_id }));
+              patch(() => ({ phase: "finishing", answerId: (data as AnsweredPayload).answer_id }));
             } else if (f.event === "title") {
               // Once per session, just before `done` on its first question (D37).
               fireTitle(data as TitlePayload);
             } else if (f.event === "done") {
-              patch(() => ({ done: data as DonePayload, messageId: (data as DonePayload).message_id, phase: "done" }));
+              patch(() => ({ done: data as DonePayload, answerId: (data as DonePayload).answer_id, phase: "done" }));
               fireDone(data as DonePayload);
               return;
             } else if (f.event === "error") {

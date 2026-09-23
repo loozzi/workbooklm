@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowUp, ChartColumn, ChevronDown, CircleAlert, Library, LoaderCircle, MessageSquare, Pencil, Plus, RotateCw, Sparkles, Square, Trash } from "lucide-react";
 import { useToken } from "@/lib/token-store";
+import { AnswerActions } from "@/components/answer-actions";
 import { apiFetch, describeError } from "@/lib/api";
 import { useApi } from "@/lib/use-api";
 import { useChatThread } from "@/lib/use-chat-thread";
@@ -35,7 +36,10 @@ async function fetchAllMessages(path: string, token: string): Promise<ChatMessag
     out.push(...res.items);
     if (!res.has_next) break;
   }
-  return out.sort((a, b) => a.position - b.position);
+  // No sort: the server returns the active branch in order, and `depth` is not an
+  // ordering key — two branches both have a depth 3, and a question and its answer
+  // share one.
+  return out;
 }
 
 const NO_MESSAGES: ChatMessage[] = [];
@@ -141,7 +145,7 @@ export function ChatPanel({
 
   // Keep the live answer on screen until history has the persisted copy —
   // hiding it on `done` left a blank beat before the reload landed.
-  const persisted = !!stream.messageId && !!messages?.some((m) => m.id === stream.messageId);
+  const persisted = !!stream.answerId && !!messages?.some((m) => m.id === stream.answerId);
   const showLive = stream.phase !== "idle" && !persisted;
 
   // Finished and in history: nothing left to reopen. Not at `answered` — the
@@ -193,6 +197,44 @@ export function ChatPanel({
       return false;
     } finally {
       setAsking(false);
+    }
+  }
+
+  /** Answer a question again. The new attempt becomes the one on screen. */
+  async function retry(messageId: string) {
+    if (asking || streaming) return;
+    setError(null);
+    setAsking(true);
+    setThreadId(null);
+    try {
+      const res = await apiFetch<AskResponse>(`/chat/messages/${messageId}/retry`, {
+        token,
+        method: "POST",
+        json: { ...(selection.sourceIds && { source_ids: selection.sourceIds }) },
+      });
+      rememberThread(res.session_id, res.thread_id);
+      setThreadId(res.thread_id);
+      history.reload();
+    } catch (e) {
+      setError(describeError(e));
+    } finally {
+      setAsking(false);
+    }
+  }
+
+  /** Continue from another attempt. Everything after it changes too, so refetch. */
+  async function switchAnswer(answerId: string) {
+    if (!activeId || asking || streaming) return;
+    setError(null);
+    try {
+      await apiFetch<ChatSession>(`/chat/sessions/${activeId}/active-answer`, {
+        token,
+        method: "PATCH",
+        json: { answer_id: answerId },
+      });
+      history.reload();
+    } catch (e) {
+      setError(describeError(e));
     }
   }
 
@@ -342,6 +384,14 @@ export function ChatPanel({
                       {m.model_name && <span>{m.model_name}</span>}
                       <span>{timeAgo(m.created_at)}</span>
                       {m.stopped && <Badge tone="warn">stopped early</Badge>}
+                      <AnswerActions
+                        variantIndex={m.variant_index}
+                        variants={m.variants}
+                        busy={asking || streaming}
+                        onSwitch={switchAnswer}
+                        // The question this answer replies to — the turn above it.
+                        onRetry={() => retry(messages[i - 1].id)}
+                      />
                     </>
                   }
                   onShowSource={onShowSource}
