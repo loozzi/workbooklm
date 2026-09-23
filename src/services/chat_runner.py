@@ -61,6 +61,11 @@ class ChatRunner:
         self._stream = stream
         self._running: dict[uuid.UUID, asyncio.Task] = {}
         self._stops: dict[uuid.UUID, StopSignal] = {}
+        # Which chat session each in-flight thread belongs to. The route refuses a
+        # second run on a session that already has one: two runs would race to move
+        # `active_answer_id`, and the branch the user ends up on would depend on
+        # which answer finished last.
+        self._sessions: dict[uuid.UUID, uuid.UUID] = {}
 
     @property
     def active(self) -> int:
@@ -82,15 +87,17 @@ class ChatRunner:
         would interleave their tokens into a single unreadable answer, and the reader
         has no way to tell them apart.
 
-        `session_id` and `user_id` are for tracing only — they group this answer's
-        trace with the rest of its chat session in Phoenix (`trace_session`). The
-        runner does nothing else with them.
+        `user_id` is for tracing only. `session_id` is that too — it groups this
+        answer's trace with the rest of its chat session in Phoenix
+        (`trace_session`) — and is additionally what `session_is_busy` answers from.
         """
         if thread_id in self._running:
             raise ValueError(f"thread {thread_id} is already running")
 
         stop = StopSignal()
         self._stops[thread_id] = stop
+        if session_id is not None:
+            self._sessions[thread_id] = session_id
         task = asyncio.create_task(
             self._run(thread_id, produce, stop, session_id=session_id, user_id=user_id),
             name=f"chat-run-{thread_id}",
@@ -135,9 +142,20 @@ class ChatRunner:
         stop = self._stops.get(thread_id)
         return stop is not None and stop.requested
 
+    def session_is_busy(self, session_id: uuid.UUID) -> bool:
+        """Whether a run is in flight on this chat session.
+
+        Asked by the route before it starts another one. Racy by nature — the run it
+        finds may end a microsecond later — but the window it closes is the one that
+        matters: a user clicking Retry twice, or asking while an answer is still
+        streaming.
+        """
+        return session_id in self._sessions.values()
+
     def _forget(self, thread_id: uuid.UUID) -> None:
         self._running.pop(thread_id, None)
         self._stops.pop(thread_id, None)
+        self._sessions.pop(thread_id, None)
 
     async def wait_for(self, thread_id: uuid.UUID) -> None:
         """Await one run if it is still in flight. For tests and for shutdown."""
@@ -179,6 +197,7 @@ class ChatRunner:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._running.clear()
         self._stops.clear()
+        self._sessions.clear()
 
     async def _run(
         self,

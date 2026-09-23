@@ -316,6 +316,47 @@ class ChatRepository:
     async def load_history(self, chat_session: ChatSession) -> list[HistoryTurn]:
         """The active branch, oldest turn first, citations and chunks already loaded.
 
+        This is what a client re-renders: the branch the pointer names, plus the
+        question that has been asked but not yet answered, if there is one.
+        """
+        path = await self.branch_to(chat_session, chat_session.active_answer_id)
+
+        # The unanswered tail: the route commits a question before the run starts, so
+        # a client that reloads mid-answer must still see what it just asked. It hangs
+        # off the tip of the branch (or off nothing, on a session's first question)
+        # and has no answer to be found through.
+        tip = path[-1].answer.id if path and path[-1].answer else None
+        questions = (
+            (
+                await self.db_session.execute(
+                    select(ChatMessage).where(
+                        ChatMessage.session_id == chat_session.id,
+                        ChatMessage.parent_answer_id == tip
+                        if tip is not None
+                        else ChatMessage.parent_answer_id.is_(None),
+                        ~ChatMessage.answers.any(),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if questions:
+            latest = max(questions, key=lambda question: (question.created_at, question.id))
+            path.append(HistoryTurn(latest, None, ()))
+        return path
+
+    async def branch_to(
+        self, chat_session: ChatSession, answer_id: uuid.UUID | None
+    ) -> list[HistoryTurn]:
+        """The answered turns from the root down to `answer_id`, oldest first.
+
+        Takes the end of the branch rather than reading the session's pointer,
+        because the two differ in exactly the case that matters: a retry answers a
+        question part-way up the tree, and the history it must be given is the path
+        *to that question* — not the path to whatever is active, which includes the
+        answer being retried and would have the model editing its own work.
+
         The whole session is read in two queries and the branch is assembled here
         rather than walked with a recursive CTE: a session is tens of turns, so
         loading all of them and following the parent links in Python is both cheaper
@@ -326,6 +367,8 @@ class ChatRepository:
         an N+1: history is read on every page refresh, and the cost of forgetting it
         grows with the length of the conversation.
         """
+        if answer_id is None:
+            return []
         questions = (
             (
                 await self.db_session.execute(
@@ -356,10 +399,10 @@ class ChatRepository:
             by_id[answer.id] = answer
         questions_by_id = {question.id: question for question in questions}
 
-        # Up from the pointer to the root, then reversed — the path is discovered
-        # backwards because a node knows its parent and not its children.
+        # Up from the end of the branch to the root, then reversed — the path is
+        # discovered backwards because a node knows its parent and not its children.
         path: list[HistoryTurn] = []
-        answer = by_id.get(chat_session.active_answer_id) if chat_session.active_answer_id else None
+        answer = by_id.get(answer_id)
         while answer is not None:
             question = questions_by_id.get(answer.message_id)
             if question is None:  # pragma: no cover - a FK makes this unreachable
@@ -367,20 +410,6 @@ class ChatRepository:
             path.append(HistoryTurn(question, answer, by_question.get(question.id, [])))
             answer = by_id.get(question.parent_answer_id) if question.parent_answer_id else None
         path.reverse()
-
-        # The unanswered tail: the route commits a question before the run starts, so
-        # a client that reloads mid-answer must still see what it just asked. It hangs
-        # off the tip of the branch (or off nothing, on a session's first question)
-        # and has no answer to be found through.
-        tip = path[-1].answer.id if path else None
-        pending = [
-            question
-            for question in questions
-            if question.parent_answer_id == tip and not by_question.get(question.id)
-        ]
-        if pending:
-            latest = max(pending, key=lambda question: (question.created_at, question.id))
-            path.append(HistoryTurn(latest, None, ()))
         return path
 
     # ── what the relational shape buys ────────────────────────────────────────

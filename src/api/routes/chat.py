@@ -20,14 +20,17 @@ from api.dependencies import (
     SettingsDep,
 )
 from api.errors import (
+    CHAT_ANSWER_NOT_FOUND,
+    CHAT_MESSAGE_NOT_FOUND,
+    CHAT_SESSION_BUSY,
     CHAT_SESSION_NOT_FOUND,
     CHAT_THREAD_NOT_FOUND,
     ApiError,
     ErrorResponse,
 )
 from common.pagination import Page
-from models.chat import ChatRole, ChatSession
-from repo.chat import ChatDep
+from models.chat import ChatMessage, ChatSession
+from repo.chat import ChatDep, HistoryTurn
 from services.chat_answers import build_producer
 from services.chat_stream import ChatStream
 
@@ -83,8 +86,28 @@ class CitationResponse(BaseModel):
     chunks: list[CitationChunkResponse]
 
 
+class AnswerVariantResponse(BaseModel):
+    """One attempt at a question, as the `‹ 2 / 3 ›` switcher needs it.
+
+    Id and number only. The text is not here on purpose: switching variant also
+    switches branch, so the client re-fetches the transcript anyway, and carrying
+    every attempt's full text in every history response would grow the payload with
+    every retry anyone ever made.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    variant_index: int
+
+
 class ChatMessageResponse(BaseModel):
     """One turn as the client re-renders it.
+
+    Still flat, and still carrying `role`, although the storage underneath is a tree
+    of questions and answers (D40): a client reading a transcript has no use for the
+    tree, and the two rows of a turn are what it draws. `id` is the *answer's* id for
+    an assistant turn, which is what `answered`/`done` name and what a retry needs.
 
     Citations are nested rather than returned as a separate collection: the client
     draws them inside the message bubble, and a second request to assemble one
@@ -94,13 +117,17 @@ class ChatMessageResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
-    position: int
-    role: ChatRole
+    depth: int
+    role: str
     content: str
     model_name: str | None
     stopped: bool
     citations: list[CitationResponse]
     created_at: datetime
+    # Assistant turns only: which attempt this is, and what else there is to switch
+    # to. A question has one text, so both stay empty on a user turn.
+    variant_index: int | None = None
+    variants: list[AnswerVariantResponse] = []
 
 
 class AskRequest(BaseModel):
@@ -128,6 +155,22 @@ class AskResponse(BaseModel):
 
     thread_id: uuid.UUID
     session_id: uuid.UUID
+
+
+class RetryRequest(BaseModel):
+    """Answer this question again. No text: the question is the one already asked."""
+
+    source_ids: list[uuid.UUID] | None = Field(
+        default=None,
+        min_length=1,
+        description="Answer from these sources only. Omitted or null searches all of them.",
+    )
+
+
+class ActiveAnswerRequest(BaseModel):
+    """Which attempt the conversation should continue from."""
+
+    answer_id: uuid.UUID
 
 
 class CitedSourceResponse(BaseModel):
@@ -204,14 +247,59 @@ async def list_chat_messages(
     everywhere else. Ordering is `position`, the conversation's own sequence, because
     `created_at` is identical for turns written in one transaction.
     """
-    await _owned_session(chat_repo, current_user, session_id)
-    messages = await chat_repo.load_history(session_id)
+    chat_session = await _owned_session(chat_repo, current_user, session_id)
+    messages = _flatten(await chat_repo.load_history(chat_session))
     return Page[ChatMessageResponse](
-        items=[ChatMessageResponse.model_validate(message) for message in messages],
+        items=messages,
         total=len(messages),
         page=1,
         page_size=max(len(messages), 1),
     )
+
+
+def _flatten(history: list[HistoryTurn]) -> list[ChatMessageResponse]:
+    """The active branch as the flat user/assistant transcript a client draws.
+
+    The tree is a storage shape, not a wire shape. A turn whose answer has not been
+    written yet contributes its question alone — that is the state a client sees when
+    it reloads while an answer is still streaming.
+    """
+    rows: list[ChatMessageResponse] = []
+    for turn in history:
+        rows.append(
+            ChatMessageResponse(
+                id=turn.question.id,
+                depth=turn.question.depth,
+                role="user",
+                content=turn.question.content,
+                model_name=None,
+                stopped=False,
+                citations=[],
+                created_at=turn.question.created_at,
+            )
+        )
+        if turn.answer is None:
+            continue
+        rows.append(
+            ChatMessageResponse(
+                id=turn.answer.id,
+                depth=turn.question.depth,
+                role="assistant",
+                content=turn.answer.content,
+                model_name=turn.answer.model_name,
+                stopped=turn.answer.stopped,
+                citations=[
+                    CitationResponse.model_validate(citation)
+                    for citation in turn.answer.citations
+                ],
+                created_at=turn.answer.created_at,
+                variant_index=turn.answer.variant_index,
+                variants=[
+                    AnswerVariantResponse.model_validate(variant) for variant in turn.variants
+                ],
+            )
+        )
+    return rows
 
 
 @router.patch(
@@ -342,36 +430,125 @@ async def ask(
     `GET /chat/threads/{id}/events` for how it is read.
     """
     chat_session = await _resolve_session(chat_repo, current_user, notebook, body.session_id)
+    _refuse_if_busy(chat_runner, chat_session.id)
     # Titled once, from the first question that gets answered (D37) — "no answer
     # yet" rather than "title is None": a user who cleared the title with PATCH asked
     # for an untitled session, and the next question must not undo that. Nor
-    # `position == 1`: the title is written with the answer, so a first question
-    # whose run failed would have left the session untitled for good.
+    # "the question at the root": the title is written with the answer, so a first
+    # question whose run failed would have left the session untitled for good.
     needs_title = chat_session.title is None and not await chat_repo.has_answer(chat_session.id)
-    await chat_repo.append_user_message(chat_session, body.message)
+    # Hung off whatever is active, which is what makes asking on a branch the user
+    # switched back to continue *that* branch rather than the newest one.
+    message = await chat_repo.append_question(
+        chat_session, body.message, parent_answer_id=chat_session.active_answer_id
+    )
     await session.commit()
 
-    thread_id = uuid.uuid4()
-    await chat_stream.set_meta(
-        thread_id, {"session_id": str(chat_session.id), "notebook_id": str(notebook.id)}
-    )
-    await chat_runner.start(
-        thread_id,
-        build_producer(
-            engine=engine,
-            session_factory=session_factory,
-            session_id=chat_session.id,
-            question=body.message,
-            notebook_id=notebook.id,
-            source_ids=body.source_ids,
-            model_name=settings.llm.model,
-            titler=titler if needs_title else None,
-            user_id=current_user.id,
-        ),
-        session_id=chat_session.id,
+    return await _start_run(
+        chat_stream=chat_stream,
+        chat_runner=chat_runner,
+        engine=engine,
+        session_factory=session_factory,
+        settings=settings,
+        notebook_id=notebook.id,
+        chat_session_id=chat_session.id,
+        message_id=message.id,
+        question=body.message,
+        source_ids=body.source_ids,
+        titler=titler if needs_title else None,
         user_id=current_user.id,
     )
-    return AskResponse(thread_id=thread_id, session_id=chat_session.id)
+
+
+@router.post(
+    "/chat/messages/{message_id}/retry",
+    response_model=AskResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+        status.HTTP_409_CONFLICT: {"model": ErrorResponse},
+    },
+)
+async def retry_answer(
+    message_id: uuid.UUID,
+    body: RetryRequest,
+    current_user: CurrentUser,
+    chat_repo: ChatDep,
+    chat_stream: ChatStreamDep,
+    chat_runner: ChatRunnerDep,
+    engine: AnswerEngineDep,
+    session_factory: ChatSessionFactoryDep,
+    settings: SettingsDep,
+) -> AskResponse:
+    """Answer an existing question again, as a new variant of it.
+
+    The whole pipeline runs again, retrieval included: a retry after adding a source
+    has to be able to reach the new document, and re-running generation over the
+    chunks the first attempt happened to find would answer from a corpus the user has
+    already changed.
+
+    No titler is passed. A session that has a question to retry has an answer, so
+    D37's "titled once" is already spent — and a retry must not be the thing that
+    renames a conversation under the user.
+    """
+    message, chat_session = await _owned_message(chat_repo, current_user, message_id)
+    _refuse_if_busy(chat_runner, chat_session.id)
+    return await _start_run(
+        chat_stream=chat_stream,
+        chat_runner=chat_runner,
+        engine=engine,
+        session_factory=session_factory,
+        settings=settings,
+        notebook_id=chat_session.notebook_id,
+        chat_session_id=chat_session.id,
+        message_id=message.id,
+        question=message.content,
+        source_ids=body.source_ids,
+        titler=None,
+        user_id=current_user.id,
+    )
+
+
+@router.patch(
+    "/chat/sessions/{session_id}/active-answer",
+    response_model=ChatSessionResponse,
+    responses={
+        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+    },
+)
+async def set_active_answer(
+    session_id: uuid.UUID,
+    body: ActiveAnswerRequest,
+    current_user: CurrentUser,
+    chat_repo: ChatDep,
+    session: SessionDep,
+) -> ChatSessionResponse:
+    """Switch the conversation to another attempt — the `‹ 2 / 3 ›` control.
+
+    Nothing is written but the pointer, and nothing is lost: the branch being left
+    keeps its turns, and switching back descends to where it was. The client
+    re-fetches the transcript afterwards, because changing variant also changes
+    everything that follows it.
+    """
+    chat_session = await _owned_session(chat_repo, current_user, session_id)
+    answer = await chat_repo.get_answer(body.answer_id)
+    owning_question = (
+        await chat_repo.get_message(answer.message_id) if answer is not None else None
+    )
+    # An answer in someone else's session, or in another session of this user's, is
+    # the same 404 as one that does not exist — the id is not this session's to name.
+    if owning_question is None or owning_question.session_id != chat_session.id:
+        raise ApiError(
+            status.HTTP_404_NOT_FOUND,
+            CHAT_ANSWER_NOT_FOUND,
+            "The requested answer could not be found.",
+        )
+    await chat_repo.set_active_answer(chat_session, answer)
+    await session.commit()
+    await session.refresh(chat_session)
+    return ChatSessionResponse.model_validate(chat_session)
 
 
 @router.get(
@@ -430,6 +607,89 @@ async def _events(
             yield f"id: {event.id}\nevent: {event.event}\ndata: {event.data}\n\n"
             if ChatStream.is_terminal(event.event):
                 return
+
+
+async def _start_run(
+    *,
+    chat_stream: ChatStream,
+    chat_runner,
+    engine,
+    session_factory,
+    settings,
+    notebook_id: uuid.UUID,
+    chat_session_id: uuid.UUID,
+    message_id: uuid.UUID,
+    question: str,
+    source_ids: list[uuid.UUID] | None,
+    titler,
+    user_id: uuid.UUID,
+) -> AskResponse:
+    """Open a thread and start answering `message_id` on it.
+
+    Shared by asking and retrying because past this point the two are the same
+    operation: a question that exists, and a run that will write one more answer to
+    it. The only thing asking does that retrying does not is create the question.
+
+    The run belongs to the process, not to this request — see `ChatRunner` for what
+    owns it and `GET /chat/threads/{id}/events` for how it is read.
+    """
+    thread_id = uuid.uuid4()
+    await chat_stream.set_meta(
+        thread_id, {"session_id": str(chat_session_id), "notebook_id": str(notebook_id)}
+    )
+    await chat_runner.start(
+        thread_id,
+        build_producer(
+            engine=engine,
+            session_factory=session_factory,
+            session_id=chat_session_id,
+            message_id=message_id,
+            question=question,
+            notebook_id=notebook_id,
+            source_ids=source_ids,
+            model_name=settings.llm.model,
+            titler=titler,
+            user_id=user_id,
+        ),
+        session_id=chat_session_id,
+        user_id=user_id,
+    )
+    return AskResponse(thread_id=thread_id, session_id=chat_session_id)
+
+
+def _refuse_if_busy(chat_runner, session_id: uuid.UUID) -> None:
+    """Refuse a second run on a session that already has one.
+
+    Two runs on one session would both finish by moving `active_answer_id`, and which
+    branch the user is left on would be decided by whichever answer happened to land
+    last. 409 rather than queueing: the client is already reading a thread, and the
+    honest thing is to say so rather than to accept work it cannot see.
+    """
+    if chat_runner.session_is_busy(session_id):
+        raise ApiError(
+            status.HTTP_409_CONFLICT,
+            CHAT_SESSION_BUSY,
+            "This conversation is already generating an answer.",
+        )
+
+
+async def _owned_message(
+    chat_repo: ChatDep, user: CurrentUser, message_id: uuid.UUID
+) -> tuple[ChatMessage, ChatSession]:
+    """Load a question the user may see, with its session, or 404.
+
+    The ownership question is asked of the *session*, never of the message: that is
+    what keeps every permission decision in `api/auth.py` (constraint 6). A question
+    in a session the user cannot see is a 404, same as one that does not exist.
+    """
+    message = await chat_repo.get_message(message_id)
+    if message is None:
+        raise ApiError(
+            status.HTTP_404_NOT_FOUND,
+            CHAT_MESSAGE_NOT_FOUND,
+            "The requested message could not be found.",
+        )
+    return message, await _owned_session(chat_repo, user, message.session_id)
 
 
 async def _resolve_session(
