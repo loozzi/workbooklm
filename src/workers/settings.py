@@ -84,10 +84,14 @@ async def startup(ctx):
     # is pure overhead for an object that holds no per-job state.
     # The wrappers put the embedding batch and the upsert inside `ingest.source` as
     # spans of their own, so a slow ingest says which half was slow.
+    traced_embedding_service = TracedEmbeddingService(
+        embedding_service, model_name=settings.embedding.model
+    )
+    # Also on the context by itself: each job wraps it in a `MeteredEmbeddingService`
+    # carrying that job's usage sink and hands the wrapper to `ingest()`.
+    ctx["embedding_service"] = traced_embedding_service
     ctx["ingestion_service"] = IngestionService(
-        embedding_service=TracedEmbeddingService(
-            embedding_service, model_name=settings.embedding.model
-        ),
+        embedding_service=traced_embedding_service,
         vector_store=TracedVectorStore(vector_store),
         embedding_dimension=settings.embedding.dimensions,
         sparse_encoder=sparse_encoder,

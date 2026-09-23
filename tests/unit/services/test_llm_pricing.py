@@ -7,6 +7,8 @@ the table: a test that multiplies `PRICING[...]` itself agrees with any typo in 
 
 from decimal import Decimal
 
+import pytest
+
 from services.llm.pricing import price
 
 
@@ -28,6 +30,15 @@ def test_a_local_model_is_priced_at_zero_explicitly() -> None:
     cost = price("llama3.1:8b", 1_000, 1_000, 0)
     assert cost is not None
     assert cost == Decimal("0")
+
+
+@pytest.mark.parametrize(
+    "model", ["qwen3-embedding:0.6b", "text-embedding-3-small", "@cf/baai/bge-m3"]
+)
+def test_the_default_embedding_models_are_priced_at_provisional_zero(model: str) -> None:
+    """Priced, not absent: a zero here records the call with a cost, while a missing
+    row would put every embedding call under `unpriced_calls`."""
+    assert price(model, 1_000_000, 0, 0) == Decimal("0")
 
 
 def test_the_gateway_model_is_priced_at_its_provisional_rates() -> None:

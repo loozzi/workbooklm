@@ -11,6 +11,10 @@ source has nothing behind its `storage_key` yet and gets fetched, archived, and 
 read back from the archive (D24, architecture.md §9.1). From `ingest()` onward the
 three are byte-for-byte the same code path, which is why `_materialize` returns a
 path and metadata rather than each branch running its own pipeline.
+
+Each attempt's embedding calls are metered into a sink of its own and written to the
+`llm_calls` ledger under the attempt's `ingestion_jobs` row, whatever the outcome — a
+failed attempt still spent what it embedded.
 """
 
 import asyncio
@@ -27,6 +31,7 @@ from openinference.semconv.trace import SpanAttributes
 from common.tracing import current_span, operation_span
 from config import Settings
 from models.ingestion_job import IngestionJob, IngestionJobStatus
+from models.notebook import Notebook
 from models.source import Source, SourceStatus, SourceType
 from rag.ingestion.loaders.web_loader import WebLoader
 from rag.schemas import (
@@ -38,7 +43,11 @@ from rag.schemas import (
     WebLoaderMethod,
 )
 from repo.ingestion_job import IngestionJobRepository
+from repo.llm_calls import LlmCallRepository
 from repo.sources import SourceRepository
+from services.llm.embeddings import MeteredEmbeddingService
+from services.llm.schemas import LLMUsage
+from services.llm.usage import ListUsageSink
 from services.storage import ObjectStorage
 
 log = structlog.get_logger(__name__)
@@ -71,11 +80,12 @@ async def ingest_source(ctx, source_id: str) -> None:
     database = ctx.get("database")
     storage = ctx.get("storage")
     ingestion_service = ctx.get("ingestion_service")
+    embedding_service = ctx.get("embedding_service")
     settings: Settings | None = ctx.get("settings")
 
     if any(
         component is None
-        for component in [database, storage, ingestion_service, settings]
+        for component in [database, storage, ingestion_service, embedding_service, settings]
     ):
         log.error("ingest.context_incomplete")
         raise ValueError("One or more required components are not available in the context.")
@@ -127,6 +137,21 @@ async def ingest_source(ctx, source_id: str) -> None:
         await source_repo.set_status(source, status=SourceStatus.PROCESSING)
         await db_session.commit()
 
+        # The notebook's owner is who the ledger bills: an account's usage report
+        # reads rows by `user_id` (`api.auth.visible_llm_calls`), and an ingest has no
+        # request user to take it from. Read now, while the session is known good.
+        notebook = await db_session.get(Notebook, source.notebook_id)
+        owner_id = notebook.user_id if notebook is not None else None
+        usage = ListUsageSink()
+        metered_embedder = MeteredEmbeddingService(
+            embedding_service,
+            operation="embed_documents",
+            provider=settings.embedding.provider,
+            model_name=settings.embedding.model,
+            sink=usage,
+            notebook_id=source.notebook_id,
+        )
+
         deadline = _deadline_seconds(settings)
         try:
             # A directory, not a NamedTemporaryFile: the leaf name carries the
@@ -156,6 +181,7 @@ async def ingest_source(ctx, source_id: str) -> None:
                             metadata,
                             _chunk_config(settings),
                             notebook_id=source.notebook_id,
+                            embedding_service=metered_embedder,
                         )
                 except TimeoutError as e:
                     # str(TimeoutError()) is "", and that is what error_message would
@@ -230,6 +256,13 @@ async def ingest_source(ctx, source_id: str) -> None:
                 exc_info=True,
             )
             raise Retry(defer=settings.queue.retry_delay_seconds * job_try) from e
+        finally:
+            # In `finally`, after whichever branch ran has committed the job's state:
+            # a retried or dead attempt was billed for what it embedded before it
+            # failed, and leaving it out would make failures look free.
+            await _record_usage(
+                database, usage.records, job_id=ingestion_job.id, user_id=owner_id
+            )
 
 
 async def _materialize(
@@ -316,6 +349,31 @@ async def _materialize(
             # LoaderError: a source type with no branch here is a bug in this file,
             # not content that failed to parse.
             raise ValueError(f"Unsupported source type: {unsupported}")
+
+
+async def _record_usage(
+    database,
+    records: list[LLMUsage],
+    *,
+    job_id: uuid.UUID,
+    user_id: uuid.UUID | None,
+) -> None:
+    """Batch-insert one attempt's usage into `llm_calls`. Never raises (§8.3).
+
+    Its own session and transaction, for the reason `services.chat_answers` gives
+    for its twin: the job's outcome is already committed, and a lost ledger batch
+    must not turn a processed source into a failed job or swallow a `Retry`.
+    """
+    if not records:
+        return
+    try:
+        async with database.session() as session:
+            await LlmCallRepository(session).add_many(records, user_id=user_id, job_id=job_id)
+            await session.commit()
+    except Exception as exc:  # noqa: BLE001 - a lost ledger batch must not fail the job
+        log.warning(
+            "llm_calls.write_failed", error_type=type(exc).__name__, calls=len(records)
+        )
 
 
 def _deadline_seconds(settings: Settings) -> float:

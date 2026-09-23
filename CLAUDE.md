@@ -140,6 +140,12 @@ These are rules, not preferences (`docs/software-architecture.md` §10):
   `notebook_<id>__<embedding_fingerprint>`, so a new embedding starts on an empty collection
   (re-embed with `scripts/reembed_cli.py`) instead of searching another model's vectors (D38).
   Deletes reach every embedding's collection; reads and writes only the live one.
+- `src/services/llm/embeddings.py` — `MeteredEmbeddingService`, the embedding twin of
+  `LLMClient` (D42): one `LLMUsage` per `aembed`/`abatch_embed` under `embed_query` /
+  `embed_verify` / `embed_documents`, input tokens counted locally. Never give
+  `EmbeddingService` a sink — it is shared per process; wrap it per answer
+  (`RagAnswerEngine`) or per ingest attempt (the worker passes the wrapper to
+  `IngestionService.ingest(embedding_service=...)`), and the worker writes the rows.
 - `src/common/tracing.py` — the only module that turns tracing on, and the twin of
   `common/logging.py`: the entry point calls `configure_tracing`, `rag/` never imports it.
   OpenInference instruments `langchain_core` globally, so every LLM and embedding call is

@@ -23,16 +23,19 @@ from pathlib import Path
 
 import pytest
 from arq import Retry
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import Settings
 from models.ingestion_job import IngestionJobStatus
+from models.llm_call import LlmCall
 from models.notebook import Notebook
 from models.source import Source, SourceStatus, SourceType
 from models.user import User
 from rag.ingestion.loaders.web_loader import WebLoader
 from rag.schemas import Chunk, FetchedPage, LoaderError, WebLoaderMethod
 from repo.ingestion_job import IngestionJobRepository
+from repo.llm_calls import LlmCallRepository
 from repo.sources import SourceRepository
 from services.storage import ObjectStorage
 from workers.ingestion_worker import ingest_source
@@ -125,13 +128,33 @@ class FakeIngestionService:
     worker hands over a real local path and a SourceMetadata that matches the row.
     """
 
-    def __init__(self, chunks: list[Chunk] | None = None) -> None:
+    def __init__(self, chunks: list[Chunk] | None = None, error: Exception | None = None):
         self.chunks = chunks or []
+        self.error = error
         self.calls: list[tuple] = []
 
-    async def ingest(self, file_path, source_metadata, chunk_config, notebook_id, chunker=None):
+    async def ingest(
+        self,
+        file_path,
+        source_metadata,
+        chunk_config,
+        notebook_id,
+        chunker=None,
+        embedding_service=None,
+    ):
         self.calls.append((Path(file_path), file_path.read_bytes(), source_metadata, notebook_id))
+        # Embeds through what the worker handed in, as the real service does — that
+        # call is what the ledger is meant to see.
+        if embedding_service is not None and self.chunks:
+            await embedding_service.abatch_embed([chunk.text for chunk in self.chunks], 4)
+        if self.error is not None:
+            raise self.error
         return self.chunks
+
+
+class FakeEmbeddingService:
+    async def abatch_embed(self, texts, dimension):
+        return [[0.0] * dimension for _ in texts]
 
 
 def worker_settings() -> Settings:
@@ -150,6 +173,7 @@ def ctx_for(
         "database": FakeDatabase(session),
         "storage": storage or FakeStorage(),
         "ingestion_service": ingestion_service or FakeIngestionService(),
+        "embedding_service": FakeEmbeddingService(),
         "settings": worker_settings(),
         "job_try": job_try,
         "job_id": "job-1",
@@ -409,3 +433,82 @@ async def test_the_temp_file_is_gone_once_the_job_returns(session):
     # failure lands on an unrelated job hours later.
     (path, _, _, _) = service.calls[0]
     assert not path.exists()
+
+
+# ── the usage ledger ─────────────────────────────────────────────────────────
+
+
+def body_chunks(source: Source, count: int = 3) -> list[Chunk]:
+    return [
+        Chunk(
+            source_id=source.id,
+            source_type="text",
+            chunk_index=index,
+            text="body text",
+            section_path=[],
+        )
+        for index in range(count)
+    ]
+
+
+async def ledger_rows(session: AsyncSession) -> list[LlmCall]:
+    return list((await session.scalars(select(LlmCall))).all())
+
+
+async def test_an_ingest_s_embedding_is_one_ledger_row_under_its_job_and_owner(session):
+    source = await make_source(session)
+    service = FakeIngestionService(body_chunks(source))
+
+    await ingest_source(ctx_for(session, job_try=1, ingestion_service=service), str(source.id))
+
+    [row] = await ledger_rows(session)
+    job = await IngestionJobRepository(session).latest_for_source(source.id)
+    notebook = await session.get(Notebook, source.notebook_id)
+    assert row.operation == "embed_documents"
+    assert row.job_id == job.id
+    assert row.notebook_id == source.notebook_id
+    assert row.user_id == notebook.user_id
+    assert row.session_id is None
+    assert row.input_tokens > 0
+    assert (row.provider, row.model) == (
+        worker_settings().embedding.provider,
+        worker_settings().embedding.model,
+    )
+
+
+async def test_a_retried_attempt_still_records_what_it_embedded(session):
+    source = await make_source(session)
+    service = FakeIngestionService(body_chunks(source), error=RuntimeError("qdrant down"))
+
+    with pytest.raises(Retry):
+        await ingest_source(
+            ctx_for(session, job_try=1, ingestion_service=service), str(source.id)
+        )
+
+    [row] = await ledger_rows(session)
+    job = await IngestionJobRepository(session).latest_for_source(source.id)
+    assert job.status == IngestionJobStatus.FAILED
+    assert row.job_id == job.id
+
+
+async def test_an_ingest_that_embedded_nothing_writes_no_ledger_row(session):
+    source = await make_source(session)
+
+    await ingest_source(ctx_for(session, job_try=1), str(source.id))
+
+    assert await ledger_rows(session) == []
+
+
+async def test_a_ledger_that_cannot_be_written_does_not_fail_the_job(session, monkeypatch):
+    source = await make_source(session)
+    service = FakeIngestionService(body_chunks(source))
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("ledger is down")
+
+    monkeypatch.setattr(LlmCallRepository, "add_many", broken)
+
+    await ingest_source(ctx_for(session, job_try=1, ingestion_service=service), str(source.id))
+
+    await session.refresh(source)
+    assert source.status == SourceStatus.PROCESSED

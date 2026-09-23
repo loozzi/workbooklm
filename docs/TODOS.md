@@ -58,11 +58,12 @@ Các file dưới đây đang là file 0 byte. Theo CLAUDE.md, đó là module �
 - [ ] **Provider LLM `gemini`**. Giá trị này có trong `Literal` của config nhưng
   [factory.py](../src/services/llm/factory.py) không có nhánh xử lý, nên chọn nó sẽ lỗi lúc boot.
   - Cần làm: thêm nhánh cho gemini, hoặc bỏ giá trị khỏi `Literal`.
-- [ ] **Ghi chi phí embedding** (các `TODO(usage)` ở [embeddings.py](../src/rag/retrieval/embeddings.py),
-  [cloudflare_embeddings.py](../src/rag/retrieval/cloudflare_embeddings.py) và
-  [reembed_cli.py](../scripts/reembed_cli.py)).
-  - Hiện chỉ lời gọi chat được ghi vào `llm_calls`.
-  - Re-embed trên provider trả phí là khoản chi lớn nhất có thể phát sinh, mà hiện không được ghi lại.
+- [x] **Ghi chi phí embedding** (D42): `MeteredEmbeddingService` ghi `embed_query`, `embed_verify`
+  và `embed_documents` vào `llm_calls`; giá các model mặc định tạm để $0.
+- [ ] **Ước tính chi phí trước khi re-embed** (`TODO(usage)` ở [reembed_cli.py](../scripts/reembed_cli.py)).
+  - Chi phí đã được ghi sau khi chạy, nhưng chưa có ước tính trước khi enqueue.
+- [ ] **Giá thật cho model embedding** trong [pricing.py](../src/services/llm/pricing.py): OpenAI và
+  Workers AI đang để $0 tạm thời.
 
 ### P3
 

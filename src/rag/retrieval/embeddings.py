@@ -48,14 +48,10 @@ class EmbeddingService:
     `config.EmbeddingProvider`, and rows in `config.EMBEDDING_DIMENSIONS` — no call
     site changes, since every entry point maps `settings.embedding` the same way.
 
-    TODO(usage): embedding calls are not recorded anywhere. Chat calls go through
-    `services/llm/LLMClient`, which prices each one into a `UsageSink` (D27); an
-    embedding call has no equivalent, so a paid provider (OpenAI, Workers AI) spends
-    money the usage ledger never sees. Wanted: an optional `UsageSink` constructor
-    argument, one record per `aembed`/`abatch_embed` with an input-token count
-    (neither Ollama nor Workers AI returns one, so tokenize locally), and embedding
-    rows in `services/llm/pricing.py`. Until then, a model missing from pricing is
-    the honest state — see the "unpriced, not free" rule there.
+    Records no usage itself, deliberately: it is built once per process and shared
+    by every concurrent answer and job, and a usage sink is per-request state. The
+    entry point wraps it per answer or per ingest in `services/llm/embeddings.py`'s
+    `MeteredEmbeddingService`, which records each call into the ledger (D42).
     """
 
     def __init__(

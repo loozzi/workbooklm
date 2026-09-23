@@ -79,8 +79,8 @@ class CloudflareWorkersAIEmbeddings(Embeddings):
         return self.embed_documents([text])[0]
 
     async def aembed_documents(self, texts: list[str]) -> list[list[float]]:
-        # TODO(usage): the reply carries no token count, so billing these calls needs a
-        # local estimate — see the TODO on `EmbeddingService`.
+        # The reply carries no token count; `MeteredEmbeddingService` counts the
+        # input locally to bill these calls (D42).
         async with httpx.AsyncClient(
             timeout=self._timeout, headers=self._headers, transport=self._transport
         ) as client:

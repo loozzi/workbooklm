@@ -15,6 +15,10 @@ startup and shared. `LLMClient` is the opposite: it carries the notebook id and 
 usage sink for *this* answer, and is cheap (§8.3). One long-lived model, one wrapper
 per run — and because condenser, rewriter and generation all take that same wrapper,
 every provider call an answer makes lands in one sink under one notebook id.
+
+Embeddings follow the same recipe: the `EmbeddingService` is long-lived and shared,
+and each answer wraps it in a `MeteredEmbeddingService` carrying the answer's sink —
+one for retrieval (`embed_query`) and one for the citation verifier (`embed_verify`).
 """
 
 import time
@@ -62,6 +66,8 @@ from services.chat_stream import (
     EVENT_TOKEN,
 )
 from services.llm.client import LLMClient
+from services.llm.embeddings import MeteredEmbeddingService
+from services.llm.schemas import Operation
 from services.llm.usage import ListUsageSink, UsageSink
 
 log = structlog.get_logger(__name__)
@@ -109,9 +115,9 @@ class RagAnswerEngine:
     """Retrieval + generation behind the `AnswerEngineProtocol` the gateway reads.
 
     Holds only long-lived collaborators. Everything per-answer — the LLM client, the
-    pipeline, the generation service — is built inside `answer`, which costs a few
-    object allocations and buys the property that two concurrent answers in two
-    notebooks never share a usage sink or a notebook id.
+    metered embedders, the pipeline, the verifier, the generation service — is built
+    inside `answer`, which costs a few object allocations and buys the property that
+    two concurrent answers in two notebooks never share a usage sink or a notebook id.
     """
 
     def __init__(
@@ -135,17 +141,13 @@ class RagAnswerEngine:
         self._settings = settings
         self._chat_model = chat_model
         self._embedding_service = embedding_service
+        self._verification_embedding_service = (
+            verification_embedding_service or embedding_service
+        )
         self._vector_store = vector_store
         self._sparse_encoder = sparse_encoder
         self._retrieval_config = retrieval_config(settings)
         self._generation_config = generation_config(settings)
-        # Built once: it holds the embedding service and two numbers, and nothing
-        # about it is per-answer.
-        self._verifier = CitationVerifier(
-            verification_embedding_service or embedding_service,
-            embedding_dimension=settings.embedding.dimensions,
-            similarity_threshold=settings.inference.verification_threshold,
-        )
         if self._retrieval_config.sparse_enabled and sparse_encoder is None:
             # The pipeline would raise this on the first question instead, which is
             # a 500 per user rather than one line at startup.
@@ -173,7 +175,8 @@ class RagAnswerEngine:
         if notebook_id is None:
             raise ValueError("RagAnswerEngine.answer requires a notebook_id")
 
-        llm = self._client(notebook_id, run.usage if run is not None else None)
+        usage = run.usage if run is not None else None
+        llm = self._client(notebook_id, usage)
         turns = list(history)
         # Into the run's when there is one, so the producer can log it; a throwaway
         # otherwise, so the timing code below has one shape either way.
@@ -181,12 +184,29 @@ class RagAnswerEngine:
 
         yield EVENT_STATUS, {"stage": "retrieving"}
         started = time.perf_counter()
-        result = await self._retrieve(llm, notebook_id, question, turns, source_ids)
+        result = await self._retrieve(
+            llm,
+            self._embedder(self._embedding_service, "embed_query", notebook_id, usage),
+            notebook_id,
+            question,
+            turns,
+            source_ids,
+        )
         timings.record_retrieval(result.timings, elapsed_ms(started))
         if run is not None:
             run.retrieved_chunks = _snapshot(result)
 
-        generation = GenerationService(llm, self._verifier, self._generation_config)
+        # Per answer rather than once at startup, as it used to be: the verifier's
+        # embeddings are part of this answer's bill, so it must hold this answer's
+        # sink. Construction is two assignments; nothing is lost by rebuilding it.
+        verifier = CitationVerifier(
+            self._embedder(
+                self._verification_embedding_service, "embed_verify", notebook_id, usage
+            ),
+            embedding_dimension=self._settings.embedding.dimensions,
+            similarity_threshold=self._settings.inference.verification_threshold,
+        )
+        generation = GenerationService(llm, verifier, self._generation_config)
         async for event in _timed_generation(
             generation.astream_answer(question, result.chunks, turns), timings
         ):
@@ -222,16 +242,39 @@ class RagAnswerEngine:
             notebook_id=notebook_id,
         )
 
+    def _embedder(
+        self,
+        inner: EmbeddingService,
+        operation: Operation,
+        notebook_id: uuid.UUID | None,
+        usage: UsageSink | None,
+    ) -> EmbeddingService:
+        """The shared embedding service, metered into this answer's sink.
+
+        Wraps whatever the entry point handed in — in production that is a
+        `TracedEmbeddingService`, so the span and the ledger row describe the same
+        call. A throwaway sink when the caller gave none, as `_client` does.
+        """
+        return MeteredEmbeddingService(
+            inner,
+            operation=operation,
+            provider=self._settings.embedding.provider,
+            model_name=self._settings.embedding.model,
+            sink=usage if usage is not None else ListUsageSink(),
+            notebook_id=notebook_id,
+        )
+
     async def _retrieve(
         self,
         llm: LLMClient,
+        embedding_service: EmbeddingService,
         notebook_id: uuid.UUID,
         question: str,
         history: list[ChatTurn],
         source_ids: Sequence[uuid.UUID] | None,
     ) -> RetrievalResult:
         pipeline = RetrievalPipeline(
-            embedding_service=self._embedding_service,
+            embedding_service=embedding_service,
             vector_store=self._vector_store,
             embedding_dimension=self._settings.embedding.dimensions,
             sparse_encoder=self._sparse_encoder,

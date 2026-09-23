@@ -18,10 +18,11 @@ is then instant. Deleting a notebook or a source removes every embedding's copy
 (`VectorStore._notebook_collections`); anything else stale can be dropped from the
 Qdrant dashboard.
 
+Each re-ingest's embedding lands in the `llm_calls` ledger as an `embed_documents`
+row, written by the worker (D42), so the bill is recorded after the fact.
 TODO(usage): re-embedding a large corpus on a paid provider is the single biggest
-embedding bill this project can run up, and nothing records it yet (see the TODO on
-`EmbeddingService`). An estimate before enqueueing — total chunk count × tokens per
-chunk × price — would belong here.
+embedding bill this project can run up; an estimate *before* enqueueing — total
+chunk count × tokens per chunk × price — would belong here.
 """
 
 import argparse
