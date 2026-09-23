@@ -238,16 +238,27 @@ class ObjectStorage:
         key: str,
         expires_in: int | None = None,
         method: Literal["get_object", "put_object"] = "get_object",
+        inline_as: str | None = None,
     ) -> str:
         """A presigned URL letting a browser download (get) or upload (put) directly.
 
         No network call — boto3 signs locally — but it stays async for consistency
         with the rest of this class, and because signing reads credentials.
+
+        `inline_as` signs response overrides (`response-content-type`,
+        `response-content-disposition: inline`) into a GET, so the browser displays
+        the object as that type instead of saving it. Overrides rather than the
+        stored `ContentType`: an upload's is whatever the client claimed, and a
+        `.md` saved as `application/octet-stream` would download rather than show.
         """
+        params: dict[str, Any] = {"Bucket": self._settings.bucket, "Key": key}
+        if inline_as is not None:
+            params["ResponseContentType"] = inline_as
+            params["ResponseContentDisposition"] = "inline"
         return await asyncio.to_thread(
             self.client.generate_presigned_url,
             ClientMethod=method,
-            Params={"Bucket": self._settings.bucket, "Key": key},
+            Params=params,
             ExpiresIn=expires_in if expires_in is not None else self._settings.presign_expires,
         )
 

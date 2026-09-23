@@ -1272,7 +1272,7 @@ All routes are prefixed with `/api/v1`. Every route requires `Authorization: Bea
 | GET | `/notebooks/{id}/sources` | owner | List sources with status | 200 + Page[Source] |
 | GET | `/notebooks/{id}/sources/status` | owner | Every source's ingest state in one unpaged, narrow response — the polling endpoint. `in_progress` is the stop condition | 200 + NotebookIngestStatus |
 | GET | `/sources/{id}` | owner | Get source detail + status | 200 + Source |
-| GET | `/sources/{id}/download` | owner | Redirect to a short-lived presigned URL for the stored bytes — the fetched page for a web source | 307 |
+| GET | `/sources/{id}/download` | owner | Redirect to a short-lived presigned URL for the stored bytes — the fetched page for a web source. `?inline=true` (the source viewer) signs the same object with `response-content-disposition: inline` and a `response-content-type` chosen from the stored suffix (`.pdf` → PDF, `.html` → HTML, `.md` → Markdown, else plain text, all UTF-8); the API still never carries the bytes. The viewer reads non-PDF objects with `fetch`, so the bucket must allow CORS GETs from the web origin — MinIO does by default, S3 needs a bucket CORS rule | 307 |
 | DELETE | `/sources/{id}` | owner | Delete source + its chunks from Qdrant + its object-storage prefix, external stores first (D33) | 204 |
 | POST | `/sources/{id}/reingest` | owner | Re-enqueue ingestion from any terminal state — `failed` (retry) or `processed` (re-chunk, D32). `pending`/`processing` → 409 `SOURCE_IN_PROGRESS` | 202 + `{source_id, status}` |
 | POST | `/notebooks/{id}/chat` | owner | Ask a question; starts a run and returns the thread to read (D35) | 202 + `{thread_id, session_id}` |

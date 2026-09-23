@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Download, FileText, Globe, Link2, LoaderCircle, RotateCw, Trash, Upload } from "lucide-react";
+import { Download, Eye, FileText, Globe, Link2, LoaderCircle, RotateCw, Trash, Upload } from "lucide-react";
 import { useToken } from "@/lib/token-store";
 import { apiFetch, describeError, downloadSource } from "@/lib/api";
 import { displayName, formatBytes } from "@/lib/format";
@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
 import { Badge, type Tone } from "@/components/ui/badge";
 import { ConfirmPopover } from "@/components/ui/confirm-popover";
+import { SourceViewer, usePreviewable } from "@/components/source-viewer";
 
 // Mirrors EXTENSION_TO_SOURCE_TYPE in src/models/source.py. Only a hint for the
 // file picker: the backend is what actually refuses an unsupported type.
@@ -46,6 +47,8 @@ export function SourcesPanel({
   const [uploading, setUploading] = useState<string[]>([]);
   const [showUrl, setShowUrl] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [viewing, setViewing] = useState<Source | null>(null);
+  const previewable = usePreviewable();
   const fileRef = useRef<HTMLInputElement>(null);
 
   async function upload(files: File[]) {
@@ -202,6 +205,7 @@ export function SourcesPanel({
               selected={selection.isSelected(s.id)}
               onToggle={() => selection.toggle(s.id)}
               focusNonce={focus?.id === s.id ? focus.nonce : null}
+              onView={previewable(s) ? () => setViewing(s) : undefined}
               onReingest={() => act(() => apiFetch(`/sources/${s.id}/reingest`, { token, method: "POST" }))}
               onDownload={() => downloadSource(s.id, token).catch((e) => setError(describeError(e)))}
               onDelete={() => act(() => apiFetch(`/sources/${s.id}`, { token, method: "DELETE" }))}
@@ -215,6 +219,8 @@ export function SourcesPanel({
           </p>
         )}
       </div>
+
+      <SourceViewer source={viewing} onClose={() => setViewing(null)} />
 
       {dragging && (
         <div className="pointer-events-none absolute inset-2 flex items-center justify-center rounded-xl border-2 border-dashed border-accent bg-accent-soft/90 text-sm font-medium text-accent">
@@ -230,6 +236,7 @@ function SourceItem({
   selected,
   onToggle,
   focusNonce,
+  onView,
   onReingest,
   onDownload,
   onDelete,
@@ -238,6 +245,7 @@ function SourceItem({
   selected: boolean;
   onToggle: () => void;
   focusNonce: number | null;
+  onView: (() => void) | undefined; // undefined: not previewable, so the name downloads
   onReingest: () => void;
   onDownload: () => void;
   onDelete: () => void;
@@ -254,6 +262,8 @@ function SourceItem({
   const Icon = s.source_type === "web" ? Globe : FileText;
   const st = STATUS[s.status] ?? { tone: "default" as Tone, label: s.status };
   const busy = s.status === "pending" || s.status === "processing";
+  // A web page has nothing to show or download until the worker has fetched it.
+  const hasFile = !(s.source_type === "web" && s.file_size_bytes === 0);
 
   return (
     <li
@@ -263,9 +273,20 @@ function SourceItem({
       <div className="flex items-start gap-2.5">
         <Icon className={`mt-0.5 size-4 shrink-0 ${focused ? "text-accent" : "text-muted"}`} />
         <div className="min-w-0 flex-1">
-          <p className={`truncate text-sm font-medium ${selected ? "" : "text-muted"}`} title={s.filename}>
-            {displayName(s)}
-          </p>
+          {hasFile ? (
+            <button
+              type="button"
+              onClick={onView ?? onDownload}
+              className={`block max-w-full truncate text-left text-sm font-medium hover:text-accent hover:underline ${selected ? "" : "text-muted"}`}
+              title={`${onView ? "Preview" : "Download"} ${s.filename}`}
+            >
+              {displayName(s)}
+            </button>
+          ) : (
+            <p className={`truncate text-sm font-medium ${selected ? "" : "text-muted"}`} title={s.filename}>
+              {displayName(s)}
+            </p>
+          )}
           <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted">
             <Badge tone={st.tone}>
               {busy && <LoaderCircle className="size-3 animate-spin" />}
@@ -280,8 +301,12 @@ function SourceItem({
             still in the flow, the actions kept ~90px of every row empty and pushed
             the size onto a third line. */}
         <div className="pointer-events-none absolute top-1 right-8 flex items-center rounded-md bg-surface-2 opacity-0 shadow-sm transition group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
-          {/* A web page has nothing to download until the worker has fetched it. */}
-          {!(s.source_type === "web" && s.file_size_bytes === 0) && (
+          {onView && (
+            <button type="button" onClick={onView} className="rounded-md p-1.5 text-muted hover:bg-surface hover:text-text" title="Preview">
+              <Eye className="size-3.5" />
+            </button>
+          )}
+          {hasFile && (
             <button type="button" onClick={onDownload} className="rounded-md p-1.5 text-muted hover:bg-surface hover:text-text" title="Download">
               <Download className="size-3.5" />
             </button>

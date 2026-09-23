@@ -54,6 +54,20 @@ export function describeError(e: unknown): string {
   return e instanceof Error ? e.message : "Unknown error";
 }
 
+/** The presigned URL behind `/sources/{id}/download`, read from the proxy as JSON
+ *  (see the redirect note in app/api). `inline` signs it to be displayed — the
+ *  viewer's — rather than saved. */
+export async function sourceUrl(sourceId: string, token: string, { inline = false } = {}): Promise<string> {
+  const headers: Record<string, string> = { "x-workbooklm-resolve-redirect": "1" };
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+  const res = await fetch(`/api/sources/${sourceId}/download${inline ? "?inline=true" : ""}`, { headers });
+  const body = await res.json().catch(() => null);
+  if (!res.ok || !body?.url) {
+    throw new ApiError(res.status, body?.error?.code ?? "UNKNOWN", body?.error?.message ?? `Download failed with status ${res.status}`);
+  }
+  return body.url;
+}
+
 /**
  * Download a source's original file with the bearer token attached.
  *
@@ -69,15 +83,9 @@ export async function downloadSource(sourceId: string, token: string): Promise<v
   // and the tab is needed to navigate it once the URL is known.
   if (tab) tab.opener = null;
   try {
-    const headers: Record<string, string> = { "x-workbooklm-resolve-redirect": "1" };
-    if (token) headers["Authorization"] = `Bearer ${token}`;
-    const res = await fetch(`/api/sources/${sourceId}/download`, { headers });
-    const body = await res.json().catch(() => null);
-    if (!res.ok || !body?.url) {
-      throw new ApiError(res.status, body?.error?.code ?? "UNKNOWN", body?.error?.message ?? `Download failed with status ${res.status}`);
-    }
-    if (tab) tab.location.href = body.url;
-    else window.location.assign(body.url); // popups blocked outright: use this tab
+    const url = await sourceUrl(sourceId, token);
+    if (tab) tab.location.href = url;
+    else window.location.assign(url); // popups blocked outright: use this tab
   } catch (e) {
     tab?.close();
     throw e;

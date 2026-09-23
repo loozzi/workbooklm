@@ -144,6 +144,21 @@ async def test_presigned_url_serves_the_content(storage: ObjectStorage) -> None:
         assert response.read() == b"fetched through a presigned url"
 
 
+async def test_an_inline_url_is_served_as_the_type_it_was_signed_with(
+    storage: ObjectStorage,
+) -> None:
+    """The viewer depends on the store honouring the signed response overrides."""
+    key = storage.key_for(uuid.uuid4(), uuid.uuid4(), "notes.md")
+    await storage.put(key, "# Tiêu đề".encode(), content_type="application/octet-stream")
+
+    url = await storage.presigned_url(key, expires_in=60, inline_as="text/markdown; charset=utf-8")
+
+    with urlopen(url, timeout=5) as response:  # noqa: S310 — URL built by this test
+        assert response.headers["Content-Type"] == "text/markdown; charset=utf-8"
+        assert response.headers["Content-Disposition"] == "inline"
+        assert response.read().decode() == "# Tiêu đề"
+
+
 async def test_using_client_before_connect_raises(settings: StorageSettings) -> None:
     store = ObjectStorage(settings)
     with pytest.raises(RuntimeError, match="connect()"):

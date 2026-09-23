@@ -3,6 +3,12 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { X } from "lucide-react";
 
+const WIDTH = {
+  sm: "w-[min(28rem,calc(100vw-2rem))]",
+  lg: "w-[min(56rem,calc(100vw-2rem))]",
+  xl: "w-[min(72rem,calc(100vw-2rem))]",
+};
+
 // Native <dialog>: focus trapping, Escape and the backdrop come from the
 // browser instead of a dependency.
 export function Dialog({
@@ -10,12 +16,14 @@ export function Dialog({
   onClose,
   title,
   size = "sm",
+  bodyClassName = "overflow-y-auto overscroll-contain p-5",
   children,
 }: {
   open: boolean;
   onClose: () => void;
   title: ReactNode;
-  size?: "sm" | "lg"; // lg: a report rather than a form
+  size?: "sm" | "lg" | "xl"; // lg: a report rather than a form; xl: a document to read
+  bodyClassName?: string; // replaces the padded, scrolling default — a viewer scrolls inside itself
   children: ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -34,7 +42,7 @@ export function Dialog({
       onClick={(e) => {
         if (e.target === ref.current) onClose(); // click on the backdrop
       }}
-      className={`m-auto ${size === "lg" ? "w-[min(56rem,calc(100vw-2rem))]" : "w-[min(28rem,calc(100vw-2rem))]"} max-h-[calc(100dvh-2rem)] flex-col rounded-2xl border border-line bg-surface p-0 text-text shadow-2xl backdrop:bg-black/40 backdrop:backdrop-blur-[2px] open:flex`}
+      className={`m-auto ${WIDTH[size]} max-h-[calc(100dvh-2rem)] flex-col rounded-2xl border border-line bg-surface p-0 text-text shadow-2xl backdrop:bg-black/40 backdrop:backdrop-blur-[2px] open:flex`}
     >
       <div className="flex shrink-0 items-center justify-between gap-3 border-b border-line px-5 py-3.5">
         <h2 className="min-w-0 truncate text-base font-semibold">{title}</h2>
@@ -43,7 +51,7 @@ export function Dialog({
         </button>
       </div>
       {/* The body scrolls, the title bar stays: a long report must not push Close away. */}
-      <div className="min-h-0 overflow-y-auto overscroll-contain p-5">{children}</div>
+      <div className={`min-h-0 ${bodyClassName}`}>{children}</div>
     </dialog>
   );
 }

@@ -3,6 +3,7 @@
 import uuid
 from collections.abc import Sequence
 from datetime import datetime
+from pathlib import PurePosixPath
 from typing import Any
 
 from fastapi import APIRouter, UploadFile, status
@@ -29,6 +30,24 @@ from models.source import SourceStatus, SourceType
 from repo.sources import SourceDep
 from services.sources import SourceIntakeDep
 from services.storage import ObjectStorage
+
+# What a source is shown as when opened in the viewer rather than downloaded. By the
+# stored object's suffix, not by `source_type`: a web source is archived as `.html` or
+# as `.md` depending on how it was fetched (D25), and the two render differently.
+# Anything unlisted is plain text — the uploadable formats are PDF, TXT and Markdown,
+# and a text type is the one that can never make the browser run something.
+_INLINE_TYPES = {
+    ".pdf": "application/pdf",
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".markdown": "text/markdown; charset=utf-8",
+}
+
+
+def _inline_type(storage_key: str) -> str:
+    return _INLINE_TYPES.get(PurePosixPath(storage_key).suffix.lower(), "text/plain; charset=utf-8")
+
 
 router = APIRouter(tags=["sources"])
 
@@ -280,11 +299,17 @@ async def download_source(
     current_user: CurrentUser,
     source_repo: SourceDep,
     storage: StorageDep,
+    inline: bool = False,
 ):
     """Redirect to a short-lived presigned URL for the source's original file.
 
     The API never buffers the bytes: boto3 signs the URL locally (no network call),
     and the client's browser talks to S3/MinIO directly for the transfer itself.
+
+    `?inline=true` is the viewer's variant: the same object, signed to be displayed
+    rather than saved, with a content type chosen here from the stored suffix (see
+    `_INLINE_TYPES`). Still no bytes through the API — a PDF of any size previews
+    exactly as it downloads.
     """
     source = await source_repo.get_by_id(visible_sources(current_user), source_id)
     if not source:
@@ -303,7 +328,9 @@ async def download_source(
             "This web page has not been fetched yet.",
         )
 
-    url = await storage.presigned_url(source.storage_key)
+    url = await storage.presigned_url(
+        source.storage_key, inline_as=_inline_type(source.storage_key) if inline else None
+    )
     return RedirectResponse(url)
 
 
