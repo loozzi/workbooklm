@@ -146,3 +146,70 @@ export interface AccountUsageReport {
   by_notebook: (UsageFigures & { notebook_id: string | null; name: string | null })[];
   by_operation: OperationUsage[];
 }
+
+// GET /me — who the current token is, read from `users` (role is never taken
+// from the token itself, D17).
+export interface Me {
+  id: string;
+  email: string;
+  display_name: string | null;
+  role: "user" | "admin";
+  is_active: boolean;
+}
+
+// ── /admin/* ──────────────────────────────────────────────────────────────────
+
+export interface UserRef {
+  id: string;
+  email: string;
+}
+
+export interface AdminUser {
+  id: string;
+  email: string;
+  display_name: string | null;
+  role: "user" | "admin";
+  is_active: boolean;
+  created_at: string;
+  last_seen_at: string | null;
+  notebook_count: number;
+  cost_usd: string; // all time
+}
+
+export interface AdminNotebook {
+  id: string;
+  name: string;
+  description: string | null;
+  created_at: string;
+  updated_at: string;
+  owner: UserRef;
+  source_count: number;
+}
+
+export type AdminGroupBy = "user" | "model" | "operation";
+
+export interface AdminUsageReport {
+  window: UsageWindow;
+  group_by: AdminGroupBy;
+  totals: UsageFigures;
+  // key null under group_by=user = deleted accounts and calls no account made (eval, CLI)
+  groups: (UsageFigures & { key: string | null; label: string | null })[];
+}
+
+export type AuditTarget = "user" | "notebook" | "source" | "chat_session";
+
+export interface AdminAction {
+  id: string;
+  admin: UserRef;
+  action: string;
+  target_type: AuditTarget;
+  target_id: string;
+  target_owner: UserRef | null;
+  detail: Record<string, unknown> | null;
+  created_at: string;
+}
+
+export interface AuditLog {
+  total: number;
+  actions: AdminAction[];
+}

@@ -1,10 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { useRef, useState } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { usePathname } from "next/navigation";
-import { BookOpen, ChartColumn, KeyRound } from "lucide-react";
-import { useToken } from "@/lib/token-store";
+import { BookOpen, ChartColumn, KeyRound, ShieldCheck } from "lucide-react";
+import { DEFAULT_PRESETS, useToken, type Identity } from "@/lib/token-store";
+import { useMe } from "@/lib/use-me";
 import { useDismiss } from "@/lib/use-dismiss";
 import { apiFetch, describeError } from "@/lib/api";
 import { Button } from "@/components/ui/button";
@@ -21,24 +22,70 @@ export function AppHeader() {
         WorkbookLM
       </Link>
       <div className="flex items-center gap-2">
+        <AdminLink />
         <UsageLink />
+        <IdentitySwitch />
         <AuthMenu />
       </div>
     </header>
   );
 }
 
-function UsageLink() {
-  const active = usePathname().startsWith("/usage");
+function NavLink({ href, icon, label }: { href: string; icon: ReactNode; label: string }) {
+  const active = usePathname().startsWith(href);
   return (
     <Link
-      href="/usage"
+      href={href}
       aria-current={active ? "page" : undefined}
       className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-sm font-medium transition ${active ? "bg-accent-soft text-accent" : "text-muted hover:bg-surface-2 hover:text-text"}`}
     >
-      <ChartColumn className="size-4" />
-      <span className="hidden sm:inline">Usage</span>
+      {icon}
+      <span className="hidden sm:inline">{label}</span>
     </Link>
+  );
+}
+
+function UsageLink() {
+  return <NavLink href="/usage" icon={<ChartColumn className="size-4" />} label="Usage" />;
+}
+
+// Shown from what /me says, not from which side the switch is on: the backend's
+// `users.role` is the authority (D17), and with auth disabled every request is
+// the local admin whatever the switch shows.
+function AdminLink() {
+  const { data: me } = useMe();
+  if (me?.role !== "admin") return null;
+  return <NavLink href="/admin" icon={<ShieldCheck className="size-4" />} label="Admin" />;
+}
+
+const IDENTITIES: { id: Identity; label: string }[] = [
+  { id: "user", label: "User" },
+  { id: "admin", label: "Admin" },
+];
+
+/**
+ * Flip between the two preset dev identities — a stand-in for signing in as
+ * someone else until real sign-in exists. It only swaps the bearer token; what
+ * that token may do is still decided by the backend.
+ */
+function IdentitySwitch() {
+  const { presets, identity, setToken } = useToken();
+  return (
+    <div className="flex rounded-lg bg-surface-2 p-0.5" role="radiogroup" aria-label="Identity">
+      {IDENTITIES.map(({ id, label }) => (
+        <button
+          key={id}
+          type="button"
+          role="radio"
+          aria-checked={identity === id}
+          title={presets[id]}
+          onClick={() => setToken(presets[id])}
+          className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${identity === id ? "bg-surface text-text shadow-sm" : "text-muted hover:text-text"}`}
+        >
+          {label}
+        </button>
+      ))}
+    </div>
   );
 }
 
@@ -111,8 +158,37 @@ function AuthMenu() {
               </Badge>
             </div>
           )}
+          <PresetFields />
         </div>
       )}
+    </div>
+  );
+}
+
+// The tokens behind the User | Admin switch. Saved on blur/Enter rather than per
+// keystroke: editing the active preset re-signs in as it, and every keystroke
+// would refetch every open view.
+function PresetFields() {
+  const { presets, setPreset } = useToken();
+  return (
+    <div className="mt-4 border-t border-line pt-3">
+      <p className="text-sm font-medium">Switch presets</p>
+      <p className="mt-0.5 text-xs text-muted">
+        Needs the backend on <code className="font-mono">AUTH__PROVIDER=dev</code> with the admin email in{" "}
+        <code className="font-mono">AUTH__BOOTSTRAP_ADMIN_EMAILS</code>.
+      </p>
+      {IDENTITIES.map(({ id, label }) => (
+        <label key={`${id}:${presets[id]}`} className="mt-2 flex items-center gap-2 text-xs">
+          <span className="w-12 shrink-0 text-muted">{label}</span>
+          <Input
+            className="h-8 w-full font-mono text-xs"
+            defaultValue={presets[id]}
+            placeholder={DEFAULT_PRESETS[id]}
+            onBlur={(e) => e.target.value.trim() !== presets[id] && setPreset(id, e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+          />
+        </label>
+      ))}
     </div>
   );
 }
