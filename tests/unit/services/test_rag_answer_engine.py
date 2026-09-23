@@ -282,16 +282,46 @@ def test_retrieved_chunks_are_reported_under_the_openinference_document_conventi
 
 async def test_every_model_call_is_recorded_into_the_run_s_usage():
     """The sink `build_producer` writes to `llm_calls` (§8.3). No history, so no
-    condense call; rewrite is off by default — generation is the one call."""
+    condense call; rewrite is off by default — the query embedding, generation and
+    the verifier's embedding are the three calls, in that order."""
     run = AnswerRun()
     await collect(
         engine(FakeChatModel("Grounded [1]."), FakeVectorStore([scored(0)])), "why?", run=run
     )
 
-    recorded = [
-        (u.operation, u.notebook_id, u.input_tokens, u.output_tokens) for u in run.usage.records
+    recorded = [(u.operation, u.notebook_id, u.output_tokens) for u in run.usage.records]
+    assert recorded == [
+        ("embed_query", NOTEBOOK, 0),
+        ("generate", NOTEBOOK, 5),
+        ("embed_verify", NOTEBOOK, 0),
     ]
-    assert recorded == [("generate", NOTEBOOK, 10, 5)]
+
+
+async def test_embedding_calls_are_recorded_under_the_configured_embedder():
+    """Provider and model come from `settings.embedding`, not from the chat model —
+    the ledger must not price an embedding at the chat model's rate."""
+    run = AnswerRun()
+    await collect(
+        engine(FakeChatModel("Grounded [1]."), FakeVectorStore([scored(0)])), "why?", run=run
+    )
+
+    embedding = settings().embedding
+    embeds = [u for u in run.usage.records if u.operation.startswith("embed_")]
+    assert {(u.provider, u.model) for u in embeds} == {(embedding.provider, embedding.model)}
+    assert all(u.input_tokens > 0 and u.status == "ok" for u in embeds)
+
+
+async def test_concurrent_answers_never_share_an_embedding_sink():
+    """The embedding service is shared across answers; the sink must not be."""
+    shared = engine(FakeChatModel("Grounded [1]."), FakeVectorStore([scored(0)]))
+    first, second = AnswerRun(), AnswerRun()
+
+    await asyncio.gather(
+        collect(shared, "why?", run=first), collect(shared, "how?", run=second)
+    )
+
+    for run in (first, second):
+        assert [u.operation for u in run.usage.records].count("embed_query") == 1
 
 
 # ── the latency budget ───────────────────────────────────────────────────────
