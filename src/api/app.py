@@ -12,7 +12,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from api.dependencies import managed_clients
 from api.errors import register_error_handlers
-from api.routes import chat, chunks, health, me, notebooks, sources, usage
+from api.routes import admin, chat, chunks, health, me, notebooks, sources, usage
 from common.logging import configure_logging
 from common.tracing import TracedEmbeddingService, TracedVectorStore, configure_tracing
 from config import Settings, get_settings
@@ -268,6 +268,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # socket, and constructing it is where a missing Firebase project id turns into
     # a refusal to boot instead of a 401 on every request.
     app.state.identity_verifier = build_identity_verifier(resolved)
+    app.include_router(admin.router)
     app.include_router(chat.router)
     app.include_router(chunks.router)
     app.include_router(health.router)

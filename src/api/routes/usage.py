@@ -96,7 +96,7 @@ SinceQuery = Annotated[
 UntilQuery = Annotated[datetime | None, Query(description="ISO 8601, exclusive. Default: now.")]
 
 
-def _aware(value: datetime | None) -> datetime | None:
+def aware(value: datetime | None) -> datetime | None:
     """A timestamp without an offset is read as UTC rather than refused: the ledger is
     stored in UTC, and a date typed into a query string rarely carries a zone."""
     if value is None or value.tzinfo is not None:
@@ -104,7 +104,7 @@ def _aware(value: datetime | None) -> datetime | None:
     return value.replace(tzinfo=UTC)
 
 
-def _window(since: datetime | None, until: datetime | None, start: datetime) -> UsageWindow:
+def usage_window(since: datetime | None, until: datetime | None, start: datetime) -> UsageWindow:
     """The window to label the figures with.
 
     Only a bound the caller sent filters the rows (`LlmUsageReader`); an omitted one
@@ -114,7 +114,7 @@ def _window(since: datetime | None, until: datetime | None, start: datetime) -> 
     not the same clock.
     """
     window = UsageWindow(
-        since=_aware(since) or _aware(start), until=_aware(until) or datetime.now(UTC)
+        since=aware(since) or aware(start), until=aware(until) or datetime.now(UTC)
     )
     if window.since >= window.until:
         raise ApiError(
@@ -145,12 +145,12 @@ async def notebook_usage(
     until: UntilQuery = None,
 ) -> NotebookUsageReport:
     """Every LLM call made in this notebook, by pipeline step and by chat."""
-    window = _window(since, until, notebook.created_at)
+    window = usage_window(since, until, notebook.created_at)
     reader = LlmUsageReader(
         session,
         select(LlmCall).where(LlmCall.notebook_id == notebook.id),
-        since=_aware(since),
-        until=_aware(until),
+        since=aware(since),
+        until=aware(until),
     )
     return NotebookUsageReport(
         notebook_id=notebook.id,
@@ -179,9 +179,9 @@ async def account_usage(
     until: UntilQuery = None,
 ) -> AccountUsageReport:
     """Every LLM call the caller made, by notebook and by pipeline step."""
-    window = _window(since, until, current_user.created_at)
+    window = usage_window(since, until, current_user.created_at)
     reader = LlmUsageReader(
-        session, visible_llm_calls(current_user), since=_aware(since), until=_aware(until)
+        session, visible_llm_calls(current_user), since=aware(since), until=aware(until)
     )
     return AccountUsageReport(
         window=window,
