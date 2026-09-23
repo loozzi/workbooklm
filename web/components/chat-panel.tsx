@@ -1,16 +1,16 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowUp, ChartColumn, ChevronDown, CircleAlert, Library, LoaderCircle, MessageSquare, Pencil, Plus, RotateCw, Sparkles, Square, Trash } from "lucide-react";
+import { ArrowUp, ChartColumn, Check, ChevronDown, CircleAlert, Copy, Library, LoaderCircle, MessageSquare, Pencil, Plus, RotateCw, Sparkles, Square, Trash } from "lucide-react";
 import { useToken } from "@/lib/token-store";
-import { AnswerActions } from "@/components/answer-actions";
+import { AnswerActions, VariantSwitcher } from "@/components/answer-actions";
 import { apiFetch, describeError } from "@/lib/api";
 import { useApi } from "@/lib/use-api";
 import { useChatThread } from "@/lib/use-chat-thread";
 import { forgetThread, rememberThread, useStoredThread } from "@/lib/thread-store";
 import { useDismiss } from "@/lib/use-dismiss";
 import { fromHistory, fromWire, type CitationView } from "@/lib/citations";
-import { displayName, timeAgo } from "@/lib/format";
+import { displayName, formatDateTime, timeAgo } from "@/lib/format";
 import type { AskResponse, ChatMessage, ChatSession, Page, Source } from "@/lib/types";
 import type { SourceSelection } from "@/lib/source-selection";
 import { AnswerMarkdown } from "@/components/answer-markdown";
@@ -115,11 +115,13 @@ export function ChatPanel({
   const storedThread = useStoredThread(activeId);
   const threadId = askedThread ?? storedThread;
   const [pending, setPending] = useState<{ text: string; afterCount: number } | null>(null);
-  // The question a retry is running on, while it runs. Retrying part-way up the
-  // conversation is about to replace that answer and everything after it, so the
-  // transcript is cut there and the new attempt streams in its place — otherwise
-  // the old answer sits on screen above a second one being written at the bottom.
-  const [retryingAt, setRetryingAt] = useState<string | null>(null);
+  // Where the transcript is cut while a retry or an edit runs. Either one part-way
+  // up the conversation is about to replace everything after that point, so it is
+  // cut there and the new attempt streams in its place — otherwise the old turns sit
+  // on screen above a second answer being written at the bottom. A retry keeps its
+  // question (`keep`); an edit cuts the question too, and its new text shows as the
+  // pending bubble in its place.
+  const [cut, setCut] = useState<{ at: string; keep: boolean } | null>(null);
   const [asking, setAsking] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -147,18 +149,20 @@ export function ChatPanel({
   // there would never find it.
   const persisted = !!stream.answerId && !!all?.some((m) => m.id === stream.answerId);
 
-  // Everything from the retried question onwards belongs to a branch being left; it
-  // comes back from the server as soon as the new attempt lands. Derived rather than
+  // Everything after the cut belongs to a branch being left; it comes back from the
+  // server as soon as the new attempt lands. Derived rather than
   // cleared in an effect: the cut ends exactly when `persisted` turns true, which is
   // the same render `showLive` stops on, so the live bubble and the saved answer
   // swap with no blank beat in between. An `error` ends it too — nothing is going to
   // replace that branch, and hiding it would only lose what the user already had.
-  const cutting = !!retryingAt && !persisted && stream.phase !== "error";
+  // An edit's cut also ends by itself once history reloads: the server moved the
+  // branch to the edit at once, so the edited question is no longer in `all`.
+  const cutting = !!cut && !persisted && stream.phase !== "error";
   const messages = useMemo(() => {
-    if (!cutting || !all) return all;
-    const at = all.findIndex((m) => m.id === retryingAt);
-    return at < 0 ? all : all.slice(0, at + 1);
-  }, [all, cutting, retryingAt]);
+    if (!cutting || !all || !cut) return all;
+    const at = all.findIndex((m) => m.id === cut.at);
+    return at < 0 ? all : all.slice(0, cut.keep ? at + 1 : at);
+  }, [all, cutting, cut]);
 
   const sourceMap = useMemo(() => new Map((sources ?? []).map((s) => [s.id, s])), [sources]);
   const readyCount = sources?.filter((s) => s.status === "processed").length ?? 0;
@@ -185,7 +189,7 @@ export function ChatPanel({
     setPicked(id);
     setThreadId(null);
     setPending(null);
-    setRetryingAt(null);
+    setCut(null);
     setError(null);
   }
 
@@ -203,7 +207,7 @@ export function ChatPanel({
     setThreadId(null);
     // A new question ends any retry framing: what is on screen is the branch this
     // question was asked from.
-    setRetryingAt(null);
+    setCut(null);
     try {
       const res = await apiFetch<AskResponse>(`/notebooks/${notebookId}/chat`, {
         token,
@@ -234,7 +238,7 @@ export function ChatPanel({
     setError(null);
     setAsking(true);
     setThreadId(null);
-    setRetryingAt(messageId);
+    setCut({ at: messageId, keep: true });
     try {
       const res = await apiFetch<AskResponse>(`/chat/messages/${messageId}/retry`, {
         token,
@@ -251,22 +255,59 @@ export function ChatPanel({
     }
   }
 
-  /** Continue from another attempt. Everything after it changes too, so refetch. */
-  async function switchAnswer(answerId: string) {
+  /**
+   * Ask a question again with new text (D41). The old question is not rewritten: the
+   * edit is a sibling of it, and the `‹ 1 / 2 ›` on the bubble switches back.
+   */
+  async function editQuestion(messageId: string, text: string) {
+    const q = text.trim();
+    if (!q || asking || streaming) return false;
+    if (noneSelected) {
+      setError("Tick at least one source to ask about.");
+      return false;
+    }
+    const at = messages?.findIndex((m) => m.id === messageId) ?? -1;
+    if (at < 0) return false;
+    setError(null);
+    setAsking(true);
+    setThreadId(null);
+    setCut({ at: messageId, keep: false });
+    setPending({ text: q, afterCount: at });
+    try {
+      const res = await apiFetch<AskResponse>(`/chat/messages/${messageId}/edit`, {
+        token,
+        method: "POST",
+        json: { message: q, ...(selection.sourceIds && { source_ids: selection.sourceIds }) },
+      });
+      rememberThread(res.session_id, res.thread_id);
+      setThreadId(res.thread_id);
+      history.reload();
+      sessions.reload();
+      return true;
+    } catch (e) {
+      setError(describeError(e));
+      setCut(null);
+      setPending(null);
+      return false;
+    } finally {
+      setAsking(false);
+    }
+  }
+
+  /** Continue from another answer attempt, or another edit of a question. Everything
+   *  after it changes too, so refetch. */
+  async function switchBranch(path: "active-answer" | "active-question", json: Record<string, string>) {
     if (!activeId || asking || streaming) return;
     setError(null);
     try {
-      await apiFetch<ChatSession>(`/chat/sessions/${activeId}/active-answer`, {
-        token,
-        method: "PATCH",
-        json: { answer_id: answerId },
-      });
+      await apiFetch<ChatSession>(`/chat/sessions/${activeId}/${path}`, { token, method: "PATCH", json });
       // Let go of the run that just finished. Its answer is on the branch being
       // left, so once the transcript comes back `persisted` would read false again
       // — which is how `cutting` used to switch itself back on and hide the very
       // answer the user had just switched to, bringing the live bubble back with
       // it. What is on screen after this is history, nothing live.
-      setRetryingAt(null);
+      setCut(null);
+      setPending(null);
       setThreadId(null);
       // The stored thread too, or `threadId` falls back to it and the run keeps
       // streaming a branch nobody is looking at any more.
@@ -401,6 +442,13 @@ export function ChatPanel({
                 <UserBubble
                   key={m.id}
                   text={m.content}
+                  createdAt={m.created_at}
+                  onRetry={() => retry(m.id)}
+                  variantIndex={m.variant_index}
+                  variants={m.variants}
+                  onSwitch={(id) => switchBranch("active-question", { message_id: id })}
+                  onEdit={(text) => editQuestion(m.id, text)}
+                  canSend={!noneSelected}
                   // The question is committed before its run starts, so a run that
                   // failed leaves it with no answer after it. The newest question is
                   // exempt while this tab holds its thread: that run is still going,
@@ -428,7 +476,7 @@ export function ChatPanel({
                         variantIndex={m.variant_index}
                         variants={m.variants}
                         busy={asking || streaming}
-                        onSwitch={switchAnswer}
+                        onSwitch={(id) => switchBranch("active-answer", { answer_id: id })}
                         // The question this answer replies to — the turn above it.
                         onRetry={() => retry(messages[i - 1].id)}
                       />
@@ -528,12 +576,74 @@ export function ChatPanel({
   );
 }
 
-function UserBubble({ text, onAskAgain, busy = false }: { text: string; onAskAgain?: () => void; busy?: boolean }) {
+function UserBubble({
+  text,
+  createdAt,
+  onRetry,
+  onAskAgain,
+  busy = false,
+  variantIndex,
+  variants,
+  onSwitch,
+  onEdit,
+  canSend = true,
+}: {
+  text: string;
+  onAskAgain?: () => void;
+  busy?: boolean;
+  // The rest is for a saved question; the pending bubble has none of it.
+  createdAt?: string;
+  onRetry?: () => void;
+  variantIndex?: number | null;
+  variants?: ChatMessage["variants"];
+  onSwitch?: (messageId: string) => void;
+  onEdit?: (text: string) => Promise<boolean>;
+  canSend?: boolean; // no source ticked: the edit would have nothing to search
+}) {
+  const [editing, setEditing] = useState(false);
+
+  if (editing && onEdit) {
+    return (
+      <QuestionEditor
+        initial={text}
+        busy={busy}
+        canSend={canSend}
+        onCancel={() => setEditing(false)}
+        onSave={async (next) => {
+          if (await onEdit(next)) setEditing(false);
+        }}
+      />
+    );
+  }
+
+  const saved = !!(createdAt && onRetry && onEdit);
+
   return (
-    <div className="flex flex-col items-end gap-1">
+    <div className="group flex flex-col items-end gap-1">
       <div className="max-w-[85%] rounded-2xl rounded-br-md bg-accent-soft px-3.5 py-2 text-[0.9375rem] whitespace-pre-wrap text-text">
         {text}
       </div>
+      {saved && (
+        <div className="flex items-center gap-1 text-xs text-muted">
+          {/* The actions show on hover — a transcript of questions each carrying four
+              controls reads as a toolbar, not a conversation. The switcher stays:
+              which version is showing is state, not an action. On a touch screen
+              there is no hover, so everything shows. */}
+          <span className="flex items-center gap-0.5 opacity-0 transition group-focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
+            <span className="mr-1 cursor-default" title={formatDateTime(createdAt)}>
+              {timeAgo(createdAt)}
+            </span>
+            <IconAction label="Answer again" onClick={onRetry} disabled={busy}>
+              <RotateCw className="size-3.5" />
+            </IconAction>
+            <IconAction label="Edit question" onClick={() => setEditing(true)} disabled={busy}>
+              <Pencil className="size-3.5" />
+            </IconAction>
+            <CopyAction text={text} />
+          </span>
+          {onSwitch && <VariantSwitcher variantIndex={variantIndex} variants={variants} busy={busy} onSwitch={onSwitch} noun="version" />}
+        </div>
+      )}
       {onAskAgain && (
         <div className="flex items-center gap-2 text-xs text-muted">
           <CircleAlert className="size-3.5 text-warn" />
@@ -543,6 +653,119 @@ function UserBubble({ text, onAskAgain, busy = false }: { text: string; onAskAga
           </button>
         </div>
       )}
+    </div>
+  );
+}
+
+function IconAction({
+  label,
+  onClick,
+  disabled = false,
+  children,
+}: {
+  label: string;
+  onClick: () => void;
+  disabled?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      aria-label={label}
+      title={label}
+      className="rounded-md p-1.5 transition hover:bg-surface-2 hover:text-text disabled:opacity-40 disabled:hover:bg-transparent"
+    >
+      {children}
+    </button>
+  );
+}
+
+// Copies the question as typed. The tick is the only confirmation: a toast for a
+// clipboard write would be louder than the action.
+function CopyAction({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const t = setTimeout(() => setCopied(false), 1500);
+    return () => clearTimeout(t);
+  }, [copied]);
+  return (
+    <IconAction
+      label={copied ? "Copied" : "Copy"}
+      onClick={() => {
+        navigator.clipboard.writeText(text).then(
+          () => setCopied(true),
+          () => {}, // no clipboard permission: nothing useful to say about it
+        );
+      }}
+    >
+      {copied ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
+    </IconAction>
+  );
+}
+
+// The question's bubble, turned into a text field where it stands: the caret lands
+// at the end of the text rather than in the composer below. Enter sends, Shift+Enter
+// breaks the line, Escape cancels.
+function QuestionEditor({
+  initial,
+  busy,
+  canSend,
+  onSave,
+  onCancel,
+}: {
+  initial: string;
+  busy: boolean;
+  canSend: boolean;
+  onSave: (text: string) => void;
+  onCancel: () => void;
+}) {
+  const [value, setValue] = useState(initial);
+  const ref = useRef<HTMLTextAreaElement>(null);
+  const rows = Math.min(8, Math.max(2, value.split("\n").length));
+  const changed = value.trim() !== "" && value.trim() !== initial.trim();
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+  }, []);
+
+  const save = () => {
+    if (changed && canSend && !busy) onSave(value);
+  };
+
+  return (
+    <div className="ml-auto flex w-full max-w-[85%] flex-col gap-2 rounded-2xl border border-accent bg-surface p-2 ring-2 ring-accent/20">
+      <textarea
+        ref={ref}
+        rows={rows}
+        value={value}
+        aria-label="Edit question"
+        onChange={(e) => setValue(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            save();
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            onCancel();
+          }
+        }}
+        className="max-h-48 min-h-0 w-full resize-none bg-transparent px-1.5 py-1 text-[0.9375rem] text-text outline-none"
+      />
+      <div className="flex items-center justify-end gap-2">
+        {!canSend && <span className="mr-auto px-1.5 text-xs text-bad">Tick at least one source.</span>}
+        <Button size="sm" variant="ghost" onClick={onCancel}>
+          Cancel
+        </Button>
+        <Button size="sm" onClick={save} disabled={!changed || !canSend || busy}>
+          {busy ? <LoaderCircle className="size-3.5 animate-spin" /> : null} Send
+        </Button>
+      </div>
     </div>
   );
 }

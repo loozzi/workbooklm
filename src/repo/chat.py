@@ -8,7 +8,8 @@ land apart. Ownership is not decided here: the scope arrives as a Select from
 
 A conversation is a tree (D40). A question hangs off the answer it was asked after
 (`ChatMessage.parent_answer_id`), a question has one answer per attempt
-(`ChatAnswer.variant_index`), and `ChatSession.active_answer_id` is the one pointer
+(`ChatAnswer.variant_index`), an edited question is a sibling of the one it replaces
+(same parent, D41), and `ChatSession.active_answer_id` is the one pointer
 saying which branch of that tree is the conversation right now. Everything in the
 "turns" section below is either walking that tree or moving that pointer.
 """
@@ -55,11 +56,17 @@ class HistoryTurn:
     failed — the row stays, because the user did ask it. `variants` is every attempt
     at this question including the one showing, so a caller can render "2 / 3" and
     switch between them without a second query.
+
+    `question_variants` is the same for the question: every edit of it (the questions
+    sharing its parent, D41), oldest first, itself included. Only answered ones, plus
+    `question` itself when it is not — an unanswered sibling has no answer for the
+    pointer to name, so a switcher offering it would offer a branch it cannot open.
     """
 
     question: ChatMessage
     answer: ChatAnswer | None
     variants: Sequence[ChatAnswer]
+    question_variants: Sequence[ChatMessage] = ()
 
 
 class ChatRepository:
@@ -244,6 +251,50 @@ class ChatRepository:
         await self.db_session.flush()
         return chat_session
 
+    async def edit_question(
+        self, chat_session: ChatSession, message: ChatMessage, content: str
+    ) -> ChatMessage:
+        """Ask `message` again with new text, as a sibling of it. Caller commits.
+
+        The original is never rewritten (D41): the edit hangs off the same parent, so
+        the old question keeps its answers and everything asked after them, and the
+        `‹ 1 / 2 ›` switcher on the question can bring them back.
+
+        The pointer moves to the parent *now*, unlike a retry, whose pointer moves only
+        when its answer lands. A retry's question is on the active branch already; an
+        edit's is not, and `load_history` shows an unanswered question only at the tip
+        of the active branch. Left where it was, the pointer would hide the edit from
+        a reload mid-answer — and for good if the run failed.
+        """
+        edited = await self.append_question(
+            chat_session, content, parent_answer_id=message.parent_answer_id
+        )
+        chat_session.active_answer_id = message.parent_answer_id
+        await self.db_session.flush()
+        return edited
+
+    async def set_active_question(
+        self, chat_session: ChatSession, message: ChatMessage
+    ) -> ChatSession:
+        """Switch the conversation to the branch of one edit of a question. Caller commits.
+
+        Its most recent answer, then down to the tip as `set_active_answer` does, so
+        switching between edits is as lossless as switching between answers. A
+        question with no answer leaves the pointer on its parent, which is where
+        `load_history` looks for an unanswered question.
+        """
+        latest = await self.db_session.scalar(
+            select(ChatAnswer)
+            .where(ChatAnswer.message_id == message.id)
+            .order_by(ChatAnswer.created_at.desc(), ChatAnswer.id.desc())
+            .limit(1)
+        )
+        chat_session.active_answer_id = (
+            (await self._deepest_answer(latest)).id if latest else message.parent_answer_id
+        )
+        await self.db_session.flush()
+        return chat_session
+
     async def _deepest_answer(self, answer: ChatAnswer) -> ChatAnswer:
         """Follow a branch down to its tip, taking the most recent answer each step.
 
@@ -358,8 +409,30 @@ class ChatRepository:
         )
         if questions:
             latest = max(questions, key=lambda question: (question.created_at, question.id))
-            path.append(HistoryTurn(latest, None, ()))
+            path.append(
+                HistoryTurn(latest, None, (), await self._question_variants(session_id, latest))
+            )
         return path
+
+    async def _question_variants(
+        self, session_id: uuid.UUID, question: ChatMessage
+    ) -> list[ChatMessage]:
+        """The answered siblings of an unanswered `question`, and itself, oldest first."""
+        parent = (
+            ChatMessage.parent_answer_id == question.parent_answer_id
+            if question.parent_answer_id is not None
+            else ChatMessage.parent_answer_id.is_(None)
+        )
+        siblings = (
+            await self.db_session.execute(
+                select(ChatMessage).where(
+                    ChatMessage.session_id == session_id,
+                    parent,
+                    ChatMessage.answers.any() | (ChatMessage.id == question.id),
+                )
+            )
+        ).scalars()
+        return sorted(siblings, key=lambda sibling: (sibling.created_at, sibling.id))
 
     async def branch_to(
         self, session_id: uuid.UUID, answer_id: uuid.UUID | None
@@ -413,6 +486,13 @@ class ChatRepository:
             by_question.setdefault(answer.message_id, []).append(answer)
             by_id[answer.id] = answer
         questions_by_id = {question.id: question for question in questions}
+        # Edits of one question are the questions sharing its parent. Answered ones
+        # only: every question on a branch is answered, and an unanswered sibling
+        # cannot be switched to (see HistoryTurn).
+        siblings: dict[uuid.UUID | None, list[ChatMessage]] = {}
+        for question in sorted(questions, key=lambda q: (q.created_at, q.id)):
+            if question.id in by_question:
+                siblings.setdefault(question.parent_answer_id, []).append(question)
 
         # Up from the end of the branch to the root, then reversed — the path is
         # discovered backwards because a node knows its parent and not its children.
@@ -422,7 +502,14 @@ class ChatRepository:
             question = questions_by_id.get(answer.message_id)
             if question is None:  # pragma: no cover - a FK makes this unreachable
                 break
-            path.append(HistoryTurn(question, answer, by_question.get(question.id, [])))
+            path.append(
+                HistoryTurn(
+                    question,
+                    answer,
+                    by_question.get(question.id, []),
+                    siblings.get(question.parent_answer_id, []),
+                )
+            )
             answer = by_id.get(question.parent_answer_id) if question.parent_answer_id else None
         path.reverse()
         return path

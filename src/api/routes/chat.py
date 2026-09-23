@@ -86,8 +86,11 @@ class CitationResponse(BaseModel):
     chunks: list[CitationChunkResponse]
 
 
-class AnswerVariantResponse(BaseModel):
-    """One attempt at a question, as the `‹ 2 / 3 ›` switcher needs it.
+class VariantResponse(BaseModel):
+    """One attempt at a question, or one edit of it, as the `‹ 2 / 3 ›` switcher needs it.
+
+    On an assistant row `id` is an answer's; on a user row it is a question's — the
+    one `PATCH …/active-question` takes (D41).
 
     Id and number only. The text is not here on purpose: switching variant also
     switches branch, so the client re-fetches the transcript anyway, and carrying
@@ -124,10 +127,10 @@ class ChatMessageResponse(BaseModel):
     stopped: bool
     citations: list[CitationResponse]
     created_at: datetime
-    # Assistant turns only: which attempt this is, and what else there is to switch
-    # to. A question has one text, so both stay empty on a user turn.
+    # Which attempt this is and what else there is to switch to — answers on an
+    # assistant row, edits of the question on a user row (D41).
     variant_index: int | None = None
-    variants: list[AnswerVariantResponse] = []
+    variants: list[VariantResponse] = []
 
 
 class AskRequest(BaseModel):
@@ -165,6 +168,23 @@ class RetryRequest(BaseModel):
         min_length=1,
         description="Answer from these sources only. Omitted or null searches all of them.",
     )
+
+
+class EditRequest(BaseModel):
+    """Ask this question again with new text, as a new branch beside the old one."""
+
+    message: str = Field(..., min_length=1, description="The edited question.")
+    source_ids: list[uuid.UUID] | None = Field(
+        default=None,
+        min_length=1,
+        description="Answer from these sources only. Omitted or null searches all of them.",
+    )
+
+
+class ActiveQuestionRequest(BaseModel):
+    """Which edit of a question the conversation should continue from."""
+
+    message_id: uuid.UUID
 
 
 class ActiveAnswerRequest(BaseModel):
@@ -266,6 +286,12 @@ def _flatten(history: list[HistoryTurn]) -> list[ChatMessageResponse]:
     """
     rows: list[ChatMessageResponse] = []
     for turn in history:
+        # Numbered by position rather than stored: an edit is a sibling question, and
+        # siblings are only ever added, so the order they were asked in is stable.
+        edits = [
+            VariantResponse(id=edit.id, variant_index=number)
+            for number, edit in enumerate(turn.question_variants, start=1)
+        ]
         rows.append(
             ChatMessageResponse(
                 id=turn.question.id,
@@ -276,6 +302,10 @@ def _flatten(history: list[HistoryTurn]) -> list[ChatMessageResponse]:
                 stopped=False,
                 citations=[],
                 created_at=turn.question.created_at,
+                variant_index=next(
+                    (edit.variant_index for edit in edits if edit.id == turn.question.id), None
+                ),
+                variants=edits,
             )
         )
         if turn.answer is None:
@@ -295,7 +325,7 @@ def _flatten(history: list[HistoryTurn]) -> list[ChatMessageResponse]:
                 created_at=turn.answer.created_at,
                 variant_index=turn.answer.variant_index,
                 variants=[
-                    AnswerVariantResponse.model_validate(variant) for variant in turn.variants
+                    VariantResponse.model_validate(variant) for variant in turn.variants
                 ],
             )
         )
@@ -508,6 +538,93 @@ async def retry_answer(
         titler=None,
         user_id=current_user.id,
     )
+
+
+@router.post(
+    "/chat/messages/{message_id}/edit",
+    response_model=AskResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+        status.HTTP_409_CONFLICT: {"model": ErrorResponse},
+    },
+)
+async def edit_question(
+    message_id: uuid.UUID,
+    body: EditRequest,
+    current_user: CurrentUser,
+    chat_repo: ChatDep,
+    session: SessionDep,
+    chat_stream: ChatStreamDep,
+    chat_runner: ChatRunnerDep,
+    engine: AnswerEngineDep,
+    session_factory: ChatSessionFactoryDep,
+    settings: SettingsDep,
+) -> AskResponse:
+    """Ask a question again with new text, and answer the edit (D41).
+
+    The edit is a new question beside the old one, not a rewrite of it: the old
+    question keeps its answers and follow-ups, reachable through the question's
+    `‹ 1 / 2 ›` switcher. Its history stops at the edited question's parent, which is
+    what `branch_to(parent_answer_id)` in the producer already gives any question.
+
+    No titler, as for a retry: editing the first question does not rename the
+    session. D37 titles a session once, and an edit is not what spends that.
+    """
+    message, chat_session = await _owned_message(chat_repo, current_user, message_id)
+    _refuse_if_busy(chat_runner, chat_session.id)
+    edited = await chat_repo.edit_question(chat_session, message, body.message)
+    await session.commit()
+    return await _start_run(
+        chat_stream=chat_stream,
+        chat_runner=chat_runner,
+        engine=engine,
+        session_factory=session_factory,
+        settings=settings,
+        notebook_id=chat_session.notebook_id,
+        chat_session_id=chat_session.id,
+        message_id=edited.id,
+        question=body.message,
+        source_ids=body.source_ids,
+        titler=None,
+        user_id=current_user.id,
+    )
+
+
+@router.patch(
+    "/chat/sessions/{session_id}/active-question",
+    response_model=ChatSessionResponse,
+    responses={
+        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+    },
+)
+async def set_active_question(
+    session_id: uuid.UUID,
+    body: ActiveQuestionRequest,
+    current_user: CurrentUser,
+    chat_repo: ChatDep,
+    session: SessionDep,
+) -> ChatSessionResponse:
+    """Switch the conversation to another edit of a question — the switcher on a user row.
+
+    A route of its own rather than a second field on `active-answer`: the two take ids
+    of different tables, and one body that accepted either would have to guess which.
+    """
+    chat_session = await _owned_session(chat_repo, current_user, session_id)
+    message = await chat_repo.get_message(body.message_id)
+    # Another session's question is the same 404 as one that does not exist.
+    if message is None or message.session_id != chat_session.id:
+        raise ApiError(
+            status.HTTP_404_NOT_FOUND,
+            CHAT_MESSAGE_NOT_FOUND,
+            "The requested message could not be found.",
+        )
+    await chat_repo.set_active_question(chat_session, message)
+    await session.commit()
+    await session.refresh(chat_session)
+    return ChatSessionResponse.model_validate(chat_session)
 
 
 @router.patch(

@@ -241,3 +241,43 @@ async def test_citation_counting_ignores_other_notebooks(
 
     assert await repo.most_cited_sources(notebook.id) == []
     assert await repo.count_cited_sources(notebook.id) == 0
+
+
+@pytest.mark.asyncio
+async def test_an_edit_awaiting_its_answer_shows_in_place_of_the_question_it_edits(
+    repo: ChatRepository, notebook: Notebook, session: AsyncSession
+) -> None:
+    """D41: the pointer moves to the edited question's parent at once, so the edit is
+    the unanswered tail — through a reload mid-answer, and after a run that failed."""
+    chat = await repo.create_session(notebook.id)
+    await a_turn(repo, chat, "Q1", "A1")
+    await a_turn(repo, chat, "Q2", "A2")
+    history = await repo.load_history(chat.id)
+    original = history[1].question
+
+    edited = await repo.edit_question(chat, original, "Q2 edited")
+    await session.commit()
+
+    history = await repo.load_history(chat.id)
+    assert [turn.question.content for turn in history] == ["Q1", "Q2 edited"]
+    assert history[1].answer is None
+    assert {q.id for q in history[1].question_variants} == {original.id, edited.id}
+
+
+@pytest.mark.asyncio
+async def test_an_unanswered_edit_is_not_offered_once_switched_away_from(
+    repo: ChatRepository, notebook: Notebook, session: AsyncSession
+) -> None:
+    """Its run failed and the user went back to the original: the pointer cannot name
+    a question without an answer, so the switcher must not offer one."""
+    chat = await repo.create_session(notebook.id)
+    await a_turn(repo, chat, "Q1", "A1")
+    original = (await repo.load_history(chat.id))[0].question
+    await repo.edit_question(chat, original, "Q1 edited")
+
+    await repo.set_active_question(chat, original)
+    await session.commit()
+
+    history = await repo.load_history(chat.id)
+    assert [turn.question.content for turn in history] == ["Q1"]
+    assert [q.id for q in history[0].question_variants] == [original.id]

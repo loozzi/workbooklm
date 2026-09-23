@@ -67,15 +67,17 @@ export interface HistoryCitation {
   chunks: { chunk_id: string; source_id: string | null }[];
 }
 
-/** One attempt at a question, as the `‹ 2 / 3 ›` switcher needs it. Text is not
- *  carried: switching variant switches branch, so the transcript is refetched. */
+/** One attempt at a question — or, on a user turn, one edit of it (D41) — as the
+ *  `‹ 2 / 3 ›` switcher needs it. Text is not carried: switching variant switches
+ *  branch, so the transcript is refetched. */
 export interface AnswerVariant {
   id: string;
   variant_index: number;
 }
 
 export interface ChatMessage {
-  /** The answer's id on an assistant turn — what a retry and a variant switch name. */
+  /** The answer's id on an assistant turn — what a retry and a variant switch name.
+   *  The question's id on a user turn — what an edit and an edit switch name. */
   id: string;
   /** How deep in the conversation this turn sits. For display only: two branches
    *  both have a depth 3, so it is not an ordering key. The server returns the
@@ -87,7 +89,7 @@ export interface ChatMessage {
   stopped: boolean;
   citations: HistoryCitation[];
   created_at: string;
-  // Assistant turns only.
+  // Answer attempts on an assistant turn, edits of the question on a user turn.
   variant_index?: number | null;
   variants?: AnswerVariant[];
 }

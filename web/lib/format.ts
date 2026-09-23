@@ -18,6 +18,13 @@ export function timeAgo(iso: string, now: number = Date.now()): string {
   return new Date(iso).toLocaleDateString();
 }
 
+const fullDate = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short" });
+
+/** "Sep 23, 2026, 9:49 AM" — the exact time behind a `timeAgo`, for its tooltip. */
+export function formatDateTime(iso: string): string {
+  return fullDate.format(new Date(iso));
+}
+
 // A web source is named by the page's own title once the worker has fetched it.
 // Until then (or for a page with no title) its filename is the URL; show the
 // host + path, not the scheme.
