@@ -32,7 +32,7 @@ class LlmCall(Base):
 
     Counts and money only — never prompt or completion text (§8.3). Every foreign key
     is ON DELETE SET NULL: spend history outlives the notebook, the account, the
-    message and the job it was spent on, and a cascade would quietly shrink last
+    answer and the job it was spent on, and a cascade would quietly shrink last
     month's bill whenever someone tidied up.
 
     No `TimestampMixin`: a ledger row is written once and never updated, so an
@@ -48,11 +48,14 @@ class LlmCall(Base):
     notebook_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("notebooks.id", ondelete="SET NULL"), nullable=True
     )
-    message_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("chat_messages.id", ondelete="SET NULL"), nullable=True
+    # The *answer*, not the question (D40): every retry is its own bill, and
+    # "what did retrying cost?" is exactly the question that becomes worth asking
+    # the moment retrying exists. Grouping by turn is still one join away.
+    answer_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("chat_answers.id", ondelete="SET NULL"), nullable=True
     )
-    # Its own column rather than reached through `message_id`: a run that fails has
-    # no message, yet its calls were spent in that chat, and per-chat usage is asked
+    # Its own column rather than reached through `answer_id`: a run that fails has
+    # no answer, yet its calls were spent in that chat, and per-chat usage is asked
     # of the ledger directly.
     session_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("chat_sessions.id", ondelete="SET NULL"), nullable=True
