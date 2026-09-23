@@ -18,6 +18,9 @@ const OPERATION_LABEL: Record<string, string> = {
   multi_query: "Multi-query rewrite",
   title: "Chat titles",
   summarize: "Summaries",
+  embed_query: "Query embedding",
+  embed_verify: "Citation check embedding",
+  embed_documents: "Source embedding",
 };
 
 export type Range = "7d" | "30d" | "all";

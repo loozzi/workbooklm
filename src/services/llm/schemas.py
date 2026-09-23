@@ -17,14 +17,24 @@ from pydantic import BaseModel
 # A closed set rather than `str` so a typo fails at the call site instead of appearing
 # as a new, one-row operation in the usage report. Adding a caller (a deep agent, say)
 # means adding a value here; the ledger column is a VARCHAR, so no migration follows.
+#
+# The `embed_*` values are embedding calls, one per step that embeds: the query side
+# of retrieval, the citation verifier's claims, and an ingest's chunks. Split three
+# ways because they scale with different things — questions, answers, documents —
+# and "why did embedding spend go up?" is answered by which of the three moved.
 Operation = Literal[
     "condense_query", "query_rewrite", "hyde", "generate", "summarize", "title",
     "deep_search", "graph_extract", "judge",
+    "embed_query", "embed_verify", "embed_documents",
 ]
 
 
 class LLMUsage(BaseModel):
-    """One attempted call to a text-generating model: counts and money, never text."""
+    """One attempted call to a model: counts and money, never text.
+
+    Mostly text-generating calls through `LLMClient`; embedding calls arrive through
+    `MeteredEmbeddingService` in the same shape, with `output_tokens` always 0.
+    """
 
     operation: Operation
     # None for calls made outside a notebook (eval, CLIs), matching the nullable column.

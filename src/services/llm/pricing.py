@@ -9,7 +9,7 @@ price change never rewrites what past rows cost. Bump the version with any edit.
 from dataclasses import dataclass
 from decimal import Decimal
 
-PRICING_VERSION = "2026-09-21"
+PRICING_VERSION = "2026-09-23"
 
 _PER_TOKENS = Decimal(1_000_000)
 # The ledger column is NUMERIC(12,6); rounding here keeps the value in memory, in the
@@ -40,6 +40,18 @@ PRICING: dict[str, ModelPrice] = {
     ),
     # Local: zero is a fact about the model, and a different fact from "unknown".
     "llama3.1:8b": ModelPrice(Decimal("0"), Decimal("0"), Decimal("0")),
+    # ── embeddings ── input only; `output` is never charged because an embedding
+    # call reports no output tokens. Keyed by model name like the chat rows, so the
+    # same name under two providers shares a row — true of none of these today.
+    #
+    # Provisional zeros, set by the operator for the default model of each provider
+    # (`config.DEFAULT_EMBEDDING_MODELS`) so the ledger records embedding calls now
+    # and the rates can follow. Only the Ollama row is a fact; the OpenAI and
+    # Workers AI rows are placeholders that under-report until real rates replace
+    # them — bump PRICING_VERSION when they do.
+    "qwen3-embedding:0.6b": ModelPrice(Decimal("0"), Decimal("0"), Decimal("0")),
+    "text-embedding-3-small": ModelPrice(Decimal("0"), Decimal("0"), Decimal("0")),
+    "@cf/baai/bge-m3": ModelPrice(Decimal("0"), Decimal("0"), Decimal("0")),
 }
 
 
