@@ -73,6 +73,7 @@ class IngestionService:
         chunk_config: ChunkConfig,
         notebook_id: uuid.UUID,
         chunker: ChunkerProtocol | None = None,
+        embedding_service: EmbeddingService | None = None,
     ) -> list[Chunk]:
         """load -> chunk -> validate -> embed -> store.
 
@@ -81,6 +82,11 @@ class IngestionService:
         over the identical pipeline, both need to override the selection, and that
         comparison is the entire reason the baseline chunker is deliberately dumb.
         Production passes nothing and gets the selector's answer.
+
+        `embedding_service` overrides the constructor's for this one call, the same
+        way. The service is built once per worker process, but the embedder that
+        records usage carries the job's sink, so it can only be built per job — the
+        worker passes that per-job wrapper here. eval/ and CLIs pass nothing.
 
         `notebook_id` is a separate parameter rather than a `SourceMetadata` field:
         `SourceMetadata` is what a loader needs to read the file, and a loader never
@@ -116,7 +122,8 @@ class IngestionService:
             validate_chunk(chunk)
 
         texts = [chunk.text for chunk in chunks]
-        vectors = await self._embedding_service.abatch_embed(
+        embedder = embedding_service or self._embedding_service
+        vectors = await embedder.abatch_embed(
             texts, dimension=self._embedding_dimension
         )
         sparse_vectors = await self._encode_sparse(texts)

@@ -125,6 +125,43 @@ async def test_ingest_returns_every_chunk_the_chunker_produces_once_validated(tm
     assert result == chunks
 
 
+class RecordingEmbeddingService(StubEmbeddingService):
+    def __init__(self) -> None:
+        self.batches: list[list[str]] = []
+
+    async def abatch_embed(self, texts: list[str], dimension: int) -> list[list[float]]:
+        self.batches.append(texts)
+        return await super().abatch_embed(texts, dimension)
+
+
+async def test_an_embedder_passed_to_ingest_is_used_instead_of_the_constructor_s(tmp_path):
+    """How the worker meters one job's embedding on a service built per process."""
+    source_id = uuid.uuid4()
+    path = write(tmp_path, "notes.txt", b"Body text.")
+    chunks = [
+        Chunk(source_id=source_id, source_type="text", chunk_index=0, text="a", section_path=[]),
+    ]
+    constructor_s = RecordingEmbeddingService()
+    per_call = RecordingEmbeddingService()
+    ingestion = IngestionService(
+        embedding_service=constructor_s,
+        vector_store=StubVectorStore(),
+        embedding_dimension=DIMENSION,
+    )
+
+    await ingestion.ingest(
+        path,
+        text_metadata(source_id),
+        ChunkConfig(),
+        chunker=StubChunker(chunks),
+        notebook_id=uuid.uuid4(),
+        embedding_service=per_call,
+    )
+
+    assert per_call.batches == [["a"]]
+    assert constructor_s.batches == []
+
+
 async def test_ingest_raises_chunker_error_on_the_first_invalid_chunk(tmp_path):
     source_id = uuid.uuid4()
     path = write(tmp_path, "notes.txt", b"Body text.")
