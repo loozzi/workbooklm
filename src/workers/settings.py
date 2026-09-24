@@ -11,9 +11,11 @@ from rag.retrieval.embeddings import EmbeddingService, embedding_fingerprint
 from rag.retrieval.sparse_encoder import SparseEncoder
 from rag.retrieval.vector_store import VectorStore
 from services.database import Database
+from services.llm.factory import build_chat_model
 from services.queue import QueueClient
 from services.storage import ObjectStorage
 from workers.ingestion_worker import ingest_source
+from workers.suggestion_worker import refresh_starter_questions
 
 settings = Settings()
 
@@ -97,6 +99,20 @@ async def startup(ctx):
         sparse_encoder=sparse_encoder,
     )
 
+    # The one chat-model call the worker makes: a notebook's starter questions. A
+    # model that cannot be built costs those chips, never ingestion — the same
+    # principle as the API's placeholder engine.
+    try:
+        ctx["chat_model"] = build_chat_model(settings)
+    except Exception:
+        ctx["chat_model"] = None
+        log.warning(
+            "worker.chat_model_unavailable",
+            provider=settings.llm.provider,
+            detail="starter questions will not be generated",
+            exc_info=True,
+        )
+
     log.info("worker.started")
 
 async def shutdown(ctx):
@@ -124,6 +140,9 @@ class WorkerSettings:
             max_tries=settings.queue.max_tries,
             timeout=settings.queue.job_timeout_seconds
         ),
+        # One try: the job is idempotent and best effort, and the next read of a
+        # stale notebook enqueues it again (services/suggestions.py).
+        func(refresh_starter_questions, name="refresh_starter_questions", max_tries=1, timeout=120),
     ]
     on_startup = startup
     on_shutdown = shutdown

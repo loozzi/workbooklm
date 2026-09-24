@@ -109,11 +109,12 @@ class ChatMessage(TimestampMixin, Base):
 class ChatAnswer(TimestampMixin, Base):
     """One attempt at answering one question. Retrying adds a row, never replaces one.
 
-    `retrieved_chunks_json` is deliberately the one JSON column here. It is the
-    diagnostic snapshot of everything retrieval returned, cited or not — read by a
-    human debugging a bad answer, never queried — whereas the citations below are
-    data the product asks questions of. The two are separate columns precisely
-    because they are separate kinds of thing.
+    `retrieved_chunks_json` is the diagnostic snapshot of everything retrieval
+    returned, cited or not — read by a human debugging a bad answer, never queried —
+    whereas the citations below are data the product asks questions of. The two are
+    separate columns precisely because they are separate kinds of thing.
+    `suggested_questions` is JSON for the same reason the snapshot is: it is read
+    back whole, with its answer, and nothing ever asks which answers suggested what.
     """
 
     __tablename__ = "chat_answers"
@@ -136,6 +137,11 @@ class ChatAnswer(TimestampMixin, Base):
     # transcript back, and when judging answer quality offline.
     stopped: Mapped[bool] = mapped_column(nullable=False, default=False)
     retrieved_chunks_json: Mapped[list | None] = mapped_column(JSON_LIST, nullable=True)
+    # The follow-up chips shown under this answer. On the answer, not the session, so
+    # each variant keeps the ones generated from its own text. NULL means none were
+    # generated (a stopped answer, suggestions off, a failed call); written after the
+    # answer, in the same late update as the citation scores.
+    suggested_questions: Mapped[list | None] = mapped_column(JSON_LIST, nullable=True)
     # Ordered by ordinal so [1] is first whatever order the rows come back in, and
     # cascaded in the ORM as well as in the database: a delete issued through the
     # session must not depend on the DB-side rule to leave the same end state.

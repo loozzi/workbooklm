@@ -49,6 +49,11 @@ from services.llm.embeddings import MeteredEmbeddingService
 from services.llm.schemas import LLMUsage
 from services.llm.usage import ListUsageSink
 from services.storage import ObjectStorage
+from services.suggestions import (
+    processed_source_ids,
+    request_starter_refresh,
+    starter_fingerprint,
+)
 
 log = structlog.get_logger(__name__)
 
@@ -204,6 +209,9 @@ async def ingest_source(ctx, source_id: str) -> None:
                 chunk_count=len(chunks),
                 duration_ms=round((time.perf_counter() - started) * 1000, 2),
             )
+            # The notebook's set of sources just changed, so its starter questions
+            # may be stale. Deferred, so a burst of uploads regenerates once.
+            await _request_starters(ctx, db_session, source.notebook_id, settings)
         except (LoaderError, ChunkerError) as e:
             # A parse failure that will fail identically on every retry — terminal
             # regardless of job_try, unlike the generic branch below (§4).
@@ -349,6 +357,25 @@ async def _materialize(
             # LoaderError: a source type with no branch here is a bug in this file,
             # not content that failed to parse.
             raise ValueError(f"Unsupported source type: {unsupported}")
+
+
+async def _request_starters(ctx, db_session, notebook_id: uuid.UUID, settings: Settings) -> None:
+    """Ask for the notebook's starter questions to be regenerated. Never raises: the
+    source is processed and committed, and chips must not undo that."""
+    redis = ctx.get("redis")
+    if redis is None or settings.suggestions.starter_count == 0:
+        return
+    try:
+        fingerprint = starter_fingerprint(await processed_source_ids(db_session, notebook_id))
+    except Exception as exc:  # noqa: BLE001 - see above
+        log.warning("starters.fingerprint_failed", error_type=type(exc).__name__)
+        return
+    await request_starter_refresh(
+        redis.enqueue_job,
+        notebook_id,
+        fingerprint,
+        defer_seconds=settings.suggestions.starter_debounce_seconds,
+    )
 
 
 async def _record_usage(

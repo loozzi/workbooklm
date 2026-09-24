@@ -5,7 +5,7 @@ import uuid
 from sqlalchemy import ForeignKey, Index, String, Text, desc
 from sqlalchemy.orm import Mapped, mapped_column
 
-from models.base import Base, TimestampMixin
+from models.base import JSON_LIST, Base, TimestampMixin
 
 
 class Notebook(TimestampMixin, Base):
@@ -24,6 +24,13 @@ class Notebook(TimestampMixin, Base):
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str | None] = mapped_column(Text)
+    # The opening questions an empty chat offers, written by the worker after an
+    # ingest (services/suggestions.py). `starter_fingerprint` names the set of
+    # processed sources they were generated from: when it no longer matches the
+    # notebook's current set they are stale, and a read enqueues a refresh. NULL
+    # questions and fingerprint mean nothing was ever generated.
+    starter_questions: Mapped[list | None] = mapped_column(JSON_LIST, nullable=True)
+    starter_fingerprint: Mapped[str | None] = mapped_column(String(64))
 
     __table_args__ = (
         Index("ix_notebooks_user_id_updated_at", user_id, desc("updated_at")),

@@ -40,6 +40,7 @@ from services.chat_stream import (
     EVENT_CITATION_VERIFIED,
     EVENT_DONE,
     EVENT_STATUS,
+    EVENT_SUGGESTIONS,
     EVENT_TITLE,
     EVENT_TOKEN,
 )
@@ -57,6 +58,10 @@ SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 # started with the answer and is a few output tokens, so it is almost always done by
 # now; a provider that is slow for this one call must not hold `done` hostage.
 TITLE_WAIT_SECONDS = 10.0
+# How long `done` waits for the follow-up chips. They start once the text is final
+# and run beside citation verification, so they are usually ready when it is; a
+# slow call loses the chips, never the `done`.
+SUGGESTIONS_WAIT_SECONDS = 15.0
 
 
 @dataclass
@@ -76,9 +81,14 @@ class AnswerRun:
 
     `timings` is the answer's latency breakdown: the engine records retrieval and
     generation into it, `build_producer` the rest, and logs it once per answer.
+
+    `passages` is the text of the chunks generation read — what the follow-up
+    suggester grounds its questions in. Held in memory only: the snapshot above
+    deliberately stores ids, not text (D34).
     """
 
     retrieved_chunks: list[dict] | None = None
+    passages: list[str] = field(default_factory=list)
     usage: ListUsageSink = field(default_factory=ListUsageSink)
     timings: AnswerTimings = field(default_factory=AnswerTimings)
 
@@ -111,6 +121,21 @@ class SessionTitlerProtocol(Protocol):
         notebook_id: uuid.UUID | None = None,
         usage: UsageSink | None = None,
     ) -> str: ...
+
+
+class FollowupSuggesterProtocol(Protocol):
+    """Offers questions to ask after an answer. Must not raise for a model failure —
+    return `[]`; `build_producer` still guards against it."""
+
+    async def suggest_followups(
+        self,
+        question: str,
+        answer: str,
+        passages: Sequence[str],
+        *,
+        notebook_id: uuid.UUID | None = None,
+        usage: UsageSink | None = None,
+    ) -> list[str]: ...
 
 
 class TruncatingTitler:
@@ -151,6 +176,7 @@ def build_producer(
     source_ids: Sequence[uuid.UUID] | None = None,
     model_name: str | None = None,
     titler: SessionTitlerProtocol | None = None,
+    suggester: FollowupSuggesterProtocol | None = None,
     user_id: uuid.UUID | None = None,
 ) -> AnswerProducer:
     """Wrap an engine so the finished answer is persisted and `done` carries its id.
@@ -183,6 +209,12 @@ def build_producer(
     With a `titler` (the route passes one only until a session has an answer), the
     title is generated concurrently with the answer, written in the same commit as
     the answer, and sent as a `title` event right after `answered` (D37).
+
+    With a `suggester`, follow-up questions are generated from the saved text once it
+    is final — beside citation verification, so they add no wait of their own — then
+    written onto the answer and sent as one `suggestions` event before `done`. A
+    stopped or empty answer gets none: its text is not the answer the user wanted to
+    follow up on.
 
     Every LLM call the run makes is written to the `llm_calls` ledger once the
     answer is committed, linked to that answer and to `user_id` (§8.3) — so a retry
@@ -219,10 +251,15 @@ def build_producer(
         answer_id: uuid.UUID | None = None
         title: str | None = None
         stopped = False
+        suggest_task: asyncio.Task[list[str]] | None = None
+        # Set once the run reaches its normal ending, including a failure after
+        # `answered` that is logged and swallowed. Anything else leaving the `try` —
+        # cancellation above all — must not leave the suggestion call running on.
+        finished = False
 
         async def persist() -> list[tuple[str, dict]]:
             """Save the answer as it stands; return the events that announce it."""
-            nonlocal answer_id, title, stopped
+            nonlocal answer_id, title, stopped, suggest_task
             persist_started = time.perf_counter()
             root_span.set(**{SpanAttributes.OUTPUT_VALUE: "".join(text_parts).strip()})
             settled = await _settle_title(title_task, question) if title_task else None
@@ -253,6 +290,18 @@ def build_producer(
                 answer_id = answer.id
             # Title wait included: an unsettled title holds up `answered` too.
             run.timings.persist_ms = elapsed_ms(persist_started)
+
+            answer_text = "".join(text_parts).strip()
+            if suggester is not None and not stopped and answer_text:
+                suggest_task = asyncio.create_task(
+                    suggester.suggest_followups(
+                        question,
+                        answer_text,
+                        run.passages,
+                        notebook_id=notebook_id,
+                        usage=run.usage,
+                    )
+                )
 
             announced = [
                 (EVENT_ANSWERED, {"session_id": str(session_id), "answer_id": str(answer_id)})
@@ -304,6 +353,7 @@ def build_producer(
             if answer_id is None:
                 for announcement in await persist():
                     yield announcement
+            finished = True
         except Exception:
             if answer_id is None:
                 # The title call is part of this answer's bill; let it land in the
@@ -330,10 +380,27 @@ def build_producer(
             # that could only cost citation scores, and turning it into `error` would
             # contradict the `answered` the client already acted on.
             log.warning("chat.after_answered_failed", exc_info=True)
+            finished = True
         finally:
             # A run cancelled mid-answer must not leave the title call running on.
             if title_task is not None and not title_task.done():
                 title_task.cancel()
+            if not finished and suggest_task is not None and not suggest_task.done():
+                suggest_task.cancel()
+
+        if suggest_task is not None:
+            # Stop pressed while citations were being scored: the user asked for the
+            # run to end, and chips are not worth making them wait for.
+            if stop.requested and not suggest_task.done():
+                suggest_task.cancel()
+            suggestions = await _settle_suggestions(suggest_task)
+            if suggestions:
+                await _record_suggestions(session_factory, answer_id, suggestions)
+                yield EVENT_SUGGESTIONS, {
+                    "session_id": str(session_id),
+                    "answer_id": str(answer_id),
+                    "questions": suggestions,
+                }
 
         await _record_verdicts(session_factory, answer_id, verdicts)
         # After the answer's own commit, in a transaction of its own: accounting that
@@ -454,6 +521,35 @@ async def _record_usage(
             error_type=type(exc).__name__,
             calls=len(records),
             answer_id=str(answer_id) if answer_id else None,
+        )
+
+
+async def _settle_suggestions(task: "asyncio.Task[list[str]]") -> list[str]:
+    """The follow-up questions, or none when they cannot be had in time. Never raises."""
+    try:
+        questions = await asyncio.wait_for(task, timeout=SUGGESTIONS_WAIT_SECONDS)
+    except asyncio.CancelledError:
+        # Our own cancel (Stop); a cancel of the run itself arrives at the next await.
+        return []
+    except Exception as exc:  # noqa: BLE001 - TimeoutError included
+        log.warning("chat.suggestions.unavailable", error_type=type(exc).__name__)
+        return []
+    return [q for q in questions if isinstance(q, str) and q.strip()]
+
+
+async def _record_suggestions(
+    session_factory: SessionFactory, answer_id: uuid.UUID, questions: list[str]
+) -> None:
+    """Write the chips onto the saved answer. Never raises, like `_record_verdicts`."""
+    try:
+        async with session_factory() as session:
+            await ChatRepository(session).record_suggestions(answer_id, questions)
+            await session.commit()
+    except Exception as exc:  # noqa: BLE001 - chips lost, answer kept
+        log.warning(
+            "chat.suggestions.write_failed",
+            error_type=type(exc).__name__,
+            answer_id=str(answer_id),
         )
 
 

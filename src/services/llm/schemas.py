@@ -24,6 +24,7 @@ from pydantic import BaseModel
 # and "why did embedding spend go up?" is answered by which of the three moved.
 Operation = Literal[
     "condense_query", "query_rewrite", "hyde", "generate", "summarize", "title",
+    "suggest_followups", "suggest_starters",
     "deep_search", "graph_extract", "judge",
     "embed_query", "embed_verify", "embed_documents",
 ]

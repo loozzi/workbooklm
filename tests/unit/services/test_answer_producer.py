@@ -656,3 +656,110 @@ async def test_a_failed_answer_is_still_counted_in_the_budget(
     [line] = [entry for entry in logs if entry["event"] == "chat.answer.timings"]
     assert line["outcome"] == "failed"
     assert line["ttft_ms"] is not None
+
+
+# ── suggested follow-ups ─────────────────────────────────────────────────────
+
+
+class PassageEngine(RecordingEngine):
+    """Reports the passages it generated from, as the real engine does."""
+
+    async def answer(self, question: str, **kwargs) -> AsyncIterator[tuple[str, dict]]:
+        kwargs["run"].passages = ["RRF fuses rankings."]
+        async for event in super().answer(question, **kwargs):
+            yield event
+
+
+class FakeSuggester:
+    def __init__(self, questions: list[str] | None = None, *, error: bool = False) -> None:
+        self._questions = questions or []
+        self._error = error
+        self.seen: dict = {}
+
+    async def suggest_followups(self, question, answer, passages, *, notebook_id=None, usage=None):
+        self.seen = {"question": question, "answer": answer, "passages": list(passages)}
+        usage.record(a_usage("suggest_followups", notebook_id))
+        if self._error:
+            raise RuntimeError("provider down")
+        return self._questions
+
+
+async def test_followups_are_sent_before_done_and_saved_on_the_answer(
+    session: AsyncSession, notebook: Notebook, session_factory
+):
+    chat_session, message = await a_conversation(session, notebook, "why?")
+    suggester = FakeSuggester(["And then?", "Why not?"])
+    events = await run(
+        build_producer(
+            engine=PassageEngine(),
+            session_factory=session_factory,
+            session_id=chat_session.id,
+            message_id=message.id,
+            question="why?",
+            notebook_id=notebook.id,
+            suggester=suggester,
+        )
+    )
+
+    names = [name for name, _ in events]
+    assert names[-2:] == ["suggestions", "done"]
+    suggestions = dict(events)["suggestions"]
+    assert suggestions["questions"] == ["And then?", "Why not?"]
+    assert suggestions["answer_id"] == dict(events)["done"]["answer_id"]
+    assert suggester.seen == {
+        "question": "why?",
+        "answer": "An answer.",
+        "passages": ["RRF fuses rankings."],
+    }
+
+    session_id = chat_session.id
+    session.expire_all()
+    history = await ChatRepository(session).load_history(session_id)
+    assert history[-1].answer.suggested_questions == ["And then?", "Why not?"]
+    # On the answer's bill like every other call it made.
+    assert "suggest_followups" in [row.operation for row in await ledger(session)]
+
+
+async def test_a_failing_suggester_costs_the_chips_not_the_answer(
+    session: AsyncSession, notebook: Notebook, session_factory
+):
+    chat_session, message = await a_conversation(session, notebook, "why?")
+    events = await run(
+        build_producer(
+            engine=PassageEngine(),
+            session_factory=session_factory,
+            session_id=chat_session.id,
+            message_id=message.id,
+            question="why?",
+            notebook_id=notebook.id,
+            suggester=FakeSuggester(error=True),
+        )
+    )
+
+    names = [name for name, _ in events]
+    assert "suggestions" not in names
+    assert names[-1] == "done"
+    history = await ChatRepository(session).load_history(chat_session.id)
+    assert history[-1].answer.suggested_questions is None
+
+
+async def test_a_stopped_answer_gets_no_followups(
+    session: AsyncSession, notebook: Notebook, session_factory
+):
+    chat_session, message = await a_conversation(session, notebook, "why?")
+    suggester = FakeSuggester(["And then?"])
+    stop = StopSignal()
+    stop.request()
+    producer = build_producer(
+        engine=PassageEngine(),
+        session_factory=session_factory,
+        session_id=chat_session.id,
+        message_id=message.id,
+        question="why?",
+        notebook_id=notebook.id,
+        suggester=suggester,
+    )
+    events = [event async for event in producer(stop)]
+
+    assert "suggestions" not in [name for name, _ in events]
+    assert suggester.seen == {}

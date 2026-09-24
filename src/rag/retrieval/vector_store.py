@@ -326,6 +326,43 @@ class VectorStore:
         found = {str(point.id): Chunk.model_validate(point.payload) for point in points}
         return [found[str(chunk_id)] for chunk_id in chunk_ids if str(chunk_id) in found]
 
+    async def sample_chunks(
+        self,
+        notebook_id: object,
+        source_ids: Sequence[uuid.UUID],
+        *,
+        per_source: int,
+    ) -> list[Chunk]:
+        """The first `per_source` chunks of each source, in source order.
+
+        What a notebook's starter questions are generated from: a document's opening
+        is where it says what it is about, and taking the same few chunks of every
+        source keeps one long PDF from crowding out five short notes. One scroll, with
+        the same scope filter every search carries (constraint 8) plus a range on
+        `chunk_index` — never all points fetched and cut in Python.
+        """
+        if not source_ids or per_source <= 0:
+            return []
+        collection_name = self.collection_name(notebook_id)
+        await self.connect()
+        if not await self.client.collection_exists(collection_name=collection_name):
+            return []
+
+        scope = self._scope_filter(notebook_id, source_ids)
+        scope.must.append(  # type: ignore[union-attr]  # _scope_filter builds a list
+            models.FieldCondition(key="chunk_index", range=models.Range(lt=per_source))
+        )
+        points, _next = await self.client.scroll(
+            collection_name=collection_name,
+            scroll_filter=scope,
+            limit=per_source * len(source_ids),
+            with_payload=True,
+            with_vectors=False,
+        )
+        chunks = [Chunk.model_validate(point.payload) for point in points]
+        order = {source_id: position for position, source_id in enumerate(source_ids)}
+        return sorted(chunks, key=lambda chunk: (order.get(chunk.source_id, 0), chunk.chunk_index))
+
     @staticmethod
     def _payload(notebook_id: object, chunk: Chunk) -> dict[str, object]:
         """The chunk as stored, stamped with the notebook it belongs to.

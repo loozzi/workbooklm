@@ -57,6 +57,14 @@ def _build_clients(app: FastAPI, settings: Settings) -> None:
     # by cutting the question. One object, so there is never a titler without an
     # engine or the other way round.
     app.state.session_titler = app.state.answer_engine
+    # Only the real engine suggests follow-ups: the placeholder has no model to ask,
+    # and chips made up without one would be noise under an echo.
+    app.state.question_suggester = (
+        app.state.answer_engine
+        if hasattr(app.state.answer_engine, "suggest_followups")
+        and settings.suggestions.followup_count > 0
+        else None
+    )
 
 
 def _build_answer_engine(

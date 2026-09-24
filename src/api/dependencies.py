@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     # what lifespan already put on app.state.
     from services.chat_answers import (
         AnswerEngineProtocol,
+        FollowupSuggesterProtocol,
         SessionFactory,
         SessionTitlerProtocol,
     )
@@ -126,6 +127,16 @@ def get_session_titler(request: Request) -> "SessionTitlerProtocol":
     return titler
 
 
+def get_question_suggester(request: Request) -> "FollowupSuggesterProtocol | None":
+    """Offers follow-up questions after an answer, or None when nothing should.
+
+    None rather than a do-nothing stand-in: a test app installs none, and a run with
+    no suggester simply sends no `suggestions` event — which is also what the
+    placeholder engine and `suggestions.followup_count = 0` mean.
+    """
+    return getattr(request.app.state, "question_suggester", None)
+
+
 def get_chat_session_factory(request: Request) -> "SessionFactory":
     """Opens a database session for a background run.
 
@@ -163,5 +174,8 @@ ChatRunnerDep = Annotated[ChatRunner, Depends(get_chat_runner)]
 AnswerEngineDep = Annotated["AnswerEngineProtocol", Depends(get_answer_engine)]
 ChatSessionFactoryDep = Annotated["SessionFactory", Depends(get_chat_session_factory)]
 SessionTitlerDep = Annotated["SessionTitlerProtocol", Depends(get_session_titler)]
+QuestionSuggesterDep = Annotated[
+    "FollowupSuggesterProtocol | None", Depends(get_question_suggester)
+]
 VectorStoreDep = Annotated[VectorStore, Depends(get_vector_store)]
 VerifierDep = Annotated[IdentityVerifier | None, Depends(get_identity_verifier)]

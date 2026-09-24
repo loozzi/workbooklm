@@ -2,6 +2,7 @@
 
 import uuid
 from datetime import datetime
+from typing import Literal
 
 from fastapi import APIRouter, status
 from pydantic import BaseModel, ConfigDict, Field
@@ -14,6 +15,7 @@ from api.auth import (
 )
 from api.dependencies import (
     PageParamsDep,
+    QueueDep,
     SessionDep,
     SettingsDep,
     StorageDep,
@@ -23,6 +25,11 @@ from api.errors import ErrorResponse
 from common.pagination import Page
 from repo.notebooks import NotebookDep
 from services.storage import ObjectStorage
+from services.suggestions import (
+    processed_source_ids,
+    request_starter_refresh,
+    starter_fingerprint,
+)
 
 router = APIRouter(tags=["notebooks"])
 
@@ -61,6 +68,20 @@ class NotebookListItem(NotebookResponse):
     # it was created if it has no chat yet — the key the list is sorted by, sent so
     # the card can show the same time the order is based on.
     last_active_at: datetime
+
+
+class StarterQuestionsResponse(BaseModel):
+    """What an empty chat offers.
+
+    `status` is `ready` when the questions describe the notebook's current sources,
+    `pending` when a regeneration is queued — the questions are then the previous set,
+    possibly empty, and a client may poll — and `off` when starters are disabled.
+    A notebook with no processed source is `ready` with no questions: there is
+    nothing to ask about yet, and polling would not change that.
+    """
+
+    questions: list[str]
+    status: Literal["ready", "pending", "off"]
 
 
 class NotebookDetailResponse(NotebookResponse):
@@ -143,6 +164,39 @@ async def get_notebook(notebook: OwnedNotebook) -> NotebookDetailResponse:
     again would be a second round trip for an object we are already holding.
     """
     return NotebookDetailResponse.model_validate(notebook)
+
+
+@router.get(
+    "/notebooks/{notebook_id}/starter-questions",
+    response_model=StarterQuestionsResponse,
+    responses={
+        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+        status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
+        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse}
+    })
+async def get_starter_questions(
+    notebook: OwnedNotebook,
+    session: SessionDep,
+    queue: QueueDep,
+    settings: SettingsDep,
+) -> StarterQuestionsResponse:
+    """The notebook's starter questions, and a refresh when they are stale.
+
+    Never generates in the request: the worker does that after an ingest. This read
+    is the safety net for everything that path misses — a notebook from before the
+    feature, a lost enqueue, a failed call — so a stale fingerprint enqueues the job
+    here too. The job id carries the fingerprint, so a client polling a stale
+    notebook queues it once.
+    """
+    if settings.suggestions.starter_count == 0:
+        return StarterQuestionsResponse(questions=[], status="off")
+    source_ids = await processed_source_ids(session, notebook.id)
+    fingerprint = starter_fingerprint(source_ids)
+    stored = list(notebook.starter_questions or [])
+    if not source_ids or notebook.starter_fingerprint == fingerprint:
+        return StarterQuestionsResponse(questions=stored if source_ids else [], status="ready")
+    await request_starter_refresh(queue.enqueue_job, notebook.id, fingerprint)
+    return StarterQuestionsResponse(questions=stored, status="pending")
 
 
 @router.patch(

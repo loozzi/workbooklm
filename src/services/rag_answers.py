@@ -36,6 +36,7 @@ from openinference.semconv.trace import (
 from common.tracing import operation_span
 from config import Settings
 from rag.generation.service import GenerationService
+from rag.generation.suggester import LLMQuestionSuggester
 from rag.generation.titler import LLMSessionTitler
 from rag.generation.verifier import CitationVerifier
 from rag.retrieval.embeddings import EmbeddingService
@@ -195,6 +196,7 @@ class RagAnswerEngine:
         timings.record_retrieval(result.timings, elapsed_ms(started))
         if run is not None:
             run.retrieved_chunks = _snapshot(result)
+            run.passages = [scored.chunk.text for scored in result.chunks]
 
         # Per answer rather than once at startup, as it used to be: the verifier's
         # embeddings are part of this answer's bill, so it must hold this answer's
@@ -227,6 +229,24 @@ class RagAnswerEngine:
         the caller's sink: the title call is part of the same answer's bill.
         """
         return await LLMSessionTitler(self._client(notebook_id, usage)).atitle(question)
+
+    async def suggest_followups(
+        self,
+        question: str,
+        answer: str,
+        passages: Sequence[str],
+        *,
+        notebook_id: uuid.UUID | None = None,
+        usage: UsageSink | None = None,
+    ) -> list[str]:
+        """Questions to ask after `answer` — `FollowupSuggesterProtocol`.
+
+        On the engine for the reason `title` is: it owns the chat model and the
+        per-call client recipe. The caller's sink, so the chips are on the answer's bill.
+        """
+        return await LLMQuestionSuggester(self._client(notebook_id, usage)).afollowups(
+            question, answer, passages, count=self._settings.suggestions.followup_count
+        )
 
     def _client(self, notebook_id: uuid.UUID | None, usage: UsageSink | None) -> LLMClient:
         """One wrapper per call site, recording into the caller's sink when it gave one.

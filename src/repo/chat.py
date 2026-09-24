@@ -347,6 +347,18 @@ class ChatRepository:
             citation.confidence, citation.verified = verdicts[citation.ordinal]
         await self.db_session.flush()
 
+    async def record_suggestions(self, answer_id: uuid.UUID, questions: Sequence[str]) -> None:
+        """Store the follow-up chips generated after `answer_id` was saved.
+
+        A late write like `record_verdicts`, for the same reason: the chips are made
+        from the finished text, so they cannot exist when the answer is first written.
+        """
+        answer = await self.db_session.get(ChatAnswer, answer_id)
+        if answer is None:  # deleted with its session while the chips were generated
+            return
+        answer.suggested_questions = list(questions)
+        await self.db_session.flush()
+
     async def _next_variant_index(self, message_id: uuid.UUID) -> int:
         """One past this question's highest attempt, counting from 1.
 

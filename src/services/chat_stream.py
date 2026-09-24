@@ -42,6 +42,10 @@ EVENT_ANSWERED = "answered"
 # One citation again, scored — replaces the `citation` with the same `index`, which
 # was sent with `pending: true`. Only after `answered`, only before `done`.
 EVENT_CITATION_VERIFIED = "citation_verified"
+# The follow-up questions to offer under this answer, generated from its final text.
+# At most once, after `answered` and before `done`; absent when none were generated
+# (a stopped answer, suggestions off, a failed call). Not terminal.
+EVENT_SUGGESTIONS = "suggestions"
 
 # An answer ends exactly once, in one of two ways. A reader that sees either stops;
 # anything else means more is coming.

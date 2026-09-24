@@ -324,6 +324,27 @@ class ChatSettings(BaseModel):
     stop_grace_seconds: float = Field(default=5.0, ge=0)
 
 
+class SuggestionSettings(BaseModel):
+    """Suggested questions: chips after an answer, and a notebook's opening questions.
+
+    A count of 0 turns that half off — no call, no chips. Follow-ups cost one small
+    call per answer; starters one call per change to a notebook's set of sources.
+
+    `starter_debounce_seconds` is how long the worker waits after an ingest before
+    regenerating starters. Uploading ten files finishes ten ingests in a burst, and
+    the job checks the notebook's current fingerprint when it *runs*, so a short
+    delay turns the burst into one generation instead of ten.
+    """
+
+    followup_count: int = Field(default=3, ge=0, le=6)
+    starter_count: int = Field(default=5, ge=0, le=10)
+    # What the starter prompt reads: the first chunks of each source (a document's
+    # opening is where it says what it is about), for at most this many sources.
+    starter_chunks_per_source: int = Field(default=3, ge=1, le=10)
+    starter_max_sources: int = Field(default=12, ge=1, le=50)
+    starter_debounce_seconds: float = Field(default=15.0, ge=0)
+
+
 class AuthSettings(BaseModel):
     """Identity is delegated to Firebase; permission is decided here.
 
@@ -540,6 +561,7 @@ class Settings(BaseSettings):
     llm: LLMSettings = Field(default_factory=LLMSettings)
     inference: InferenceSettings = Field(default_factory=InferenceSettings)
     chat: ChatSettings = Field(default_factory=ChatSettings)
+    suggestions: SuggestionSettings = Field(default_factory=SuggestionSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
     auth: AuthSettings = Field(default_factory=AuthSettings)
     ingestion: IngestionSettings = Field(default_factory=IngestionSettings)

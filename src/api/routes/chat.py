@@ -15,6 +15,7 @@ from api.dependencies import (
     ChatSessionFactoryDep,
     ChatStreamDep,
     PageParamsDep,
+    QuestionSuggesterDep,
     SessionDep,
     SessionTitlerDep,
     SettingsDep,
@@ -131,6 +132,9 @@ class ChatMessageResponse(BaseModel):
     # assistant row, edits of the question on a user row (D41).
     variant_index: int | None = None
     variants: list[VariantResponse] = []
+    # Assistant rows only: the follow-up chips generated after this answer. Empty for
+    # a question, and for an answer that got none.
+    suggested_questions: list[str] = []
 
 
 class AskRequest(BaseModel):
@@ -327,6 +331,7 @@ def _flatten(history: list[HistoryTurn]) -> list[ChatMessageResponse]:
                 variants=[
                     VariantResponse.model_validate(variant) for variant in turn.variants
                 ],
+                suggested_questions=turn.answer.suggested_questions or [],
             )
         )
     return rows
@@ -451,6 +456,7 @@ async def ask(
     session_factory: ChatSessionFactoryDep,
     settings: SettingsDep,
     titler: SessionTitlerDep,
+    suggester: QuestionSuggesterDep,
 ) -> AskResponse:
     """Start an answer and hand back the thread it will be written to.
 
@@ -486,6 +492,7 @@ async def ask(
         question=body.message,
         source_ids=body.source_ids,
         titler=titler if needs_title else None,
+        suggester=suggester,
         user_id=current_user.id,
     )
 
@@ -510,6 +517,7 @@ async def retry_answer(
     engine: AnswerEngineDep,
     session_factory: ChatSessionFactoryDep,
     settings: SettingsDep,
+    suggester: QuestionSuggesterDep,
 ) -> AskResponse:
     """Answer an existing question again, as a new variant of it.
 
@@ -536,6 +544,7 @@ async def retry_answer(
         question=message.content,
         source_ids=body.source_ids,
         titler=None,
+        suggester=suggester,
         user_id=current_user.id,
     )
 
@@ -561,6 +570,7 @@ async def edit_question(
     engine: AnswerEngineDep,
     session_factory: ChatSessionFactoryDep,
     settings: SettingsDep,
+    suggester: QuestionSuggesterDep,
 ) -> AskResponse:
     """Ask a question again with new text, and answer the edit (D41).
 
@@ -588,6 +598,7 @@ async def edit_question(
         question=body.message,
         source_ids=body.source_ids,
         titler=None,
+        suggester=suggester,
         user_id=current_user.id,
     )
 
@@ -739,6 +750,7 @@ async def _start_run(
     question: str,
     source_ids: list[uuid.UUID] | None,
     titler,
+    suggester=None,
     user_id: uuid.UUID,
 ) -> AskResponse:
     """Open a thread and start answering `message_id` on it.
@@ -766,6 +778,7 @@ async def _start_run(
             source_ids=source_ids,
             model_name=settings.llm.model,
             titler=titler,
+            suggester=suggester,
             user_id=user_id,
         ),
         session_id=chat_session_id,

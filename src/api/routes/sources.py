@@ -30,6 +30,11 @@ from models.source import SourceStatus, SourceType
 from repo.sources import SourceDep
 from services.sources import SourceIntakeDep
 from services.storage import ObjectStorage
+from services.suggestions import (
+    processed_source_ids,
+    request_starter_refresh,
+    starter_fingerprint,
+)
 
 # What a source is shown as when opened in the viewer rather than downloaded. By the
 # stored object's suffix, not by `source_type`: a web source is archived as `.html` or
@@ -349,6 +354,7 @@ async def delete_source(
     session: SessionDep,
     vector_store: VectorStoreDep,
     storage: StorageDep,
+    queue: QueueDep,
 ):
     """Delete a source, its chunks in Qdrant and its files in object storage.
 
@@ -376,6 +382,13 @@ async def delete_source(
 
     await source_repo.delete(source, session)
     await session.commit()
+    # Starters drawn from this source may ask about it; regenerate from the rest.
+    notebook_id = source.notebook_id
+    await request_starter_refresh(
+        queue.enqueue_job,
+        notebook_id,
+        starter_fingerprint(await processed_source_ids(session, notebook_id)),
+    )
 
 
 @router.post(
