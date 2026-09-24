@@ -523,7 +523,11 @@ export function ChatPanel({
                     </span>
                   ) : finishing ? (
                     <span className="flex items-center gap-1">
-                      <LoaderCircle className="size-3 animate-spin" /> {STAGE_LABEL.verifying}
+                      <LoaderCircle className="size-3 animate-spin" />{" "}
+                      {/* Only while a score is actually outstanding: after the last one
+                          the run is waiting on the follow-up chips, and calling that
+                          "checking citations" made verification look slow. */}
+                      {stream.citations.some((c) => c.pending) ? STAGE_LABEL.verifying : "Suggesting follow-ups…"}
                     </span>
                   ) : null
                 }
