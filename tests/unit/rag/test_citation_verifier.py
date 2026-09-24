@@ -33,7 +33,7 @@ class FakeEmbeddings:
         return [self._vectors.get(text, [0.0, 0.0, 1.0]) for text in texts]
 
 
-def scored(text: str, index: int = 0) -> ScoredChunk:
+def scored(text: str, index: int = 0, vector: list[float] | None = None) -> ScoredChunk:
     return ScoredChunk(
         chunk=Chunk(
             source_id=SOURCE,
@@ -44,6 +44,7 @@ def scored(text: str, index: int = 0) -> ScoredChunk:
         ),
         score=1.0,
         source="rrf",
+        dense_vector=vector,
     )
 
 
@@ -278,3 +279,40 @@ async def test_a_session_whose_provider_is_down_leaves_the_citation_as_it_was():
     await session.aclose()
 
     assert result == original
+
+
+# ── stored chunk vectors (D46) ───────────────────────────────────────────────
+
+
+async def test_a_chunk_with_its_stored_vector_is_not_embedded_again():
+    embeddings = FakeEmbeddings({"It is so.": [1.0, 0.0, 0.0]})
+    chunk = scored("A long passage.", vector=[1.0, 0.0, 0.0])
+
+    verified = await verifier(embeddings).averify(answer("It is so.", [chunk]))
+
+    assert embeddings.batches == [["It is so."]]
+    assert verified.citations[0].verified is True
+
+
+async def test_a_seeded_session_embeds_only_the_claims():
+    embeddings = FakeEmbeddings({"A.": [1.0, 0.0, 0.0]})
+    session = verifier(embeddings).session([scored("chunk", vector=[1.0, 0.0, 0.0])])
+
+    session.prefetch(["A.", "chunk"])
+    result = await session.ascore(a_citation("A."), ["A."], ["chunk"])
+    await session.aclose()
+
+    assert embeddings.batches == [["A."]]
+    assert result.confidence == pytest.approx(1.0)
+
+
+async def test_a_stored_vector_of_another_width_is_embedded_instead():
+    """A collection and an embedder that disagree on width: trust neither, embed."""
+    embeddings = FakeEmbeddings({"A.": [1.0, 0.0, 0.0], "chunk": [1.0, 0.0, 0.0]})
+    session = verifier(embeddings).session([scored("chunk", vector=[1.0, 0.0])])
+
+    result = await session.ascore(a_citation("A."), ["A."], ["chunk"])
+    await session.aclose()
+
+    assert embeddings.batches == [["A.", "chunk"]]
+    assert result.verified is True

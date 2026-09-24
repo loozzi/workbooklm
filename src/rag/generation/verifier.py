@@ -19,16 +19,22 @@ embeddings are started while the answer is still being written, one sentence at 
 time, so by the last token most of them are already back. On a local embedding
 model the batch `averify` makes is seconds of dead air after the text is complete;
 spread across the stream it hides behind generation, which is slower anyway.
+
+Only claims are embedded when retrieval returned the chunks' stored vectors
+(`ScoredChunk.dense_vector`, D46): the chunk side of every comparison is already in
+Qdrant, computed from the same text by the same model. Chunks are hundreds of tokens
+and claims one sentence, so that is most of the tokens — and, with a hosted
+embedder, most of the payload of every request made while the answer streams.
 """
 
 import asyncio
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import structlog
 
 from rag.retrieval.embeddings import EmbeddingService
-from rag.schemas import Citation, CitedAnswer
+from rag.schemas import Citation, CitedAnswer, ScoredChunk
 
 log = structlog.get_logger(__name__)
 
@@ -46,6 +52,21 @@ def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
     if left_norm == 0.0 or right_norm == 0.0:
         return 0.0
     return dot / (left_norm * right_norm)
+
+
+def known_vectors(chunks: Sequence[ScoredChunk], dimension: int) -> dict[str, list[float]]:
+    """Chunk text -> its stored dense vector, for the chunks that came with one.
+
+    A vector of another width is left out rather than trusted: it would mean the
+    collection and the verifier's embedder disagree (a hand-edited `dimensions`), and
+    `cosine_similarity` would refuse the pair anyway. Leaving it out costs one
+    embedding call, which is exactly what the chunk cost before D46.
+    """
+    return {
+        scored.chunk.text: scored.dense_vector
+        for scored in chunks
+        if scored.dense_vector is not None and len(scored.dense_vector) == dimension
+    }
 
 
 class CitationVerifier:
@@ -66,11 +87,17 @@ class CitationVerifier:
         self._embedding_dimension = embedding_dimension
         self._threshold = similarity_threshold
 
-    def session(self) -> "VerificationSession":
-        """A fresh embedding cache for one streamed answer. Close it with `aclose`."""
-        return VerificationSession(
+    def session(self, context: Sequence[ScoredChunk] = ()) -> "VerificationSession":
+        """A fresh embedding cache for one streamed answer. Close it with `aclose`.
+
+        `context` seeds it with the stored vectors of the chunks the answer may cite,
+        so only claims are embedded.
+        """
+        session = VerificationSession(
             self._embedding_service, self._embedding_dimension, self._threshold
         )
+        session.seed(known_vectors(context, self._embedding_dimension))
+        return session
 
     async def averify(self, answer: CitedAnswer) -> CitedAnswer:
         """A copy of `answer` with `confidence` and `verified` filled in.
@@ -87,8 +114,9 @@ class CitationVerifier:
             return answer
 
         by_point_id = {chunk.chunk.point_id: chunk.chunk for chunk in answer.chunks_used}
+        known = known_vectors(answer.chunks_used, self._embedding_dimension)
         try:
-            scores = await self._score(answer.citations, by_point_id)
+            scores = await self._score(answer.citations, by_point_id, known)
         except Exception as exc:
             # Verification is a quality signal, not the answer. Losing it costs the
             # UI a checkmark; raising here would lose text the user already read.
@@ -110,7 +138,10 @@ class CitationVerifier:
         )
 
     async def _score(
-        self, citations: Sequence[Citation], by_point_id: dict
+        self,
+        citations: Sequence[Citation],
+        by_point_id: dict,
+        known: Mapping[str, list[float]] | None = None,
     ) -> list[float]:
         """One similarity per citation: the best of the chunks it names.
 
@@ -139,9 +170,17 @@ class CitationVerifier:
             for citation in citations
         ]
 
-        vectors = await self._embedding_service.abatch_embed(
-            texts, dimension=self._embedding_dimension
+        known = known or {}
+        missing = [text for text in texts if text not in known]
+        embedded = (
+            await self._embedding_service.abatch_embed(
+                missing, dimension=self._embedding_dimension
+            )
+            if missing
+            else []
         )
+        fresh = dict(zip(missing, embedded, strict=True))
+        vectors = [known[text] if text in known else fresh[text] for text in texts]
 
         scores: list[float] = []
         for claim_slot, slots in zip(claim_slots, chunk_slots, strict=True):
@@ -184,10 +223,22 @@ class VerificationSession:
         # text -> (the batch call embedding it, its position in that batch)
         self._slots: dict[str, tuple[asyncio.Task[list[list[float]]], int]] = {}
         self._tasks: list[asyncio.Task[list[list[float]]]] = []
+        # Vectors already in hand — the chunks' stored ones — never sent to the embedder.
+        self._known: dict[str, list[float]] = {}
+
+    def seed(self, vectors: Mapping[str, list[float]]) -> None:
+        """Vectors for texts that need no embedding call (see `known_vectors`)."""
+        self._known.update(vectors)
 
     def prefetch(self, texts: Sequence[str]) -> None:
         """Start embedding every text not already started, in one call."""
-        fresh = list(dict.fromkeys(text for text in texts if text and text not in self._slots))
+        fresh = list(
+            dict.fromkeys(
+                text
+                for text in texts
+                if text and text not in self._slots and text not in self._known
+            )
+        )
         if not fresh:
             return
         task = asyncio.create_task(
@@ -241,6 +292,8 @@ class VerificationSession:
         await asyncio.gather(*self._tasks, return_exceptions=True)
 
     async def _vector(self, text: str) -> list[float]:
+        if text in self._known:
+            return self._known[text]
         task, position = self._slots[text]
         # Shielded: several scorers share one batch, and cancelling the one awaiting
         # it must not cancel the call the others are waiting on too.

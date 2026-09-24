@@ -388,6 +388,9 @@ def build_producer(
             if not finished and suggest_task is not None and not suggest_task.done():
                 suggest_task.cancel()
 
+        # Scores first: they are ready now, and a reload during the chips' wait must
+        # already find them — the wait belongs to the chips, not to the citations.
+        await _record_verdicts(session_factory, answer_id, verdicts)
         if suggest_task is not None:
             # Stop pressed while citations were being scored: the user asked for the
             # run to end, and chips are not worth making them wait for.
@@ -402,7 +405,6 @@ def build_producer(
                     "questions": suggestions,
                 }
 
-        await _record_verdicts(session_factory, answer_id, verdicts)
         # After the answer's own commit, in a transaction of its own: accounting that
         # fails must cost one ledger batch, never the answer the user already read.
         await _record_usage(

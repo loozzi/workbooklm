@@ -221,3 +221,45 @@ async def test_an_empty_source_selection_returns_nothing_without_querying(store)
 
     assert results == []
     assert store.client.queries == []
+
+
+class VectorPoint(FakePoint):
+    """A point returned with its named vectors, as `with_vectors=["dense"]` gives it."""
+
+    def __init__(self, payload: dict, score: float, vector: dict) -> None:
+        super().__init__(payload, score)
+        self.vector = vector
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        {"query_vector": [0.1, 0.2]},
+        {"query_sparse_vector": SparseVector(indices=[7], values=[1.0])},
+        {
+            "query_vector": [0.1, 0.2],
+            "query_sparse_vector": SparseVector(indices=[7], values=[1.0]),
+        },
+    ],
+)
+async def test_every_search_returns_the_stored_dense_vector(query):
+    """The citation verifier compares claims against it instead of re-embedding the
+    chunk (D46) — whichever leg found the point, it was written with one."""
+    store = VectorStore(url="http://localhost:6333")
+    store._client = FakeQdrantClient(
+        [VectorPoint(payload(0), score=1.0, vector={"dense": [0.6, 0.8]})]
+    )
+
+    results = await store.search(notebook_id=uuid.uuid4(), limit=5, **query)
+
+    (sent,) = store.client.queries
+    assert sent["with_vectors"] == ["dense"]
+    assert results[0].dense_vector == [0.6, 0.8]
+    # Never in a dump: an eval result file would carry a thousand floats per chunk.
+    assert "dense_vector" not in results[0].model_dump()
+
+
+async def test_a_point_without_vectors_leaves_the_field_empty(store):
+    results = await store.search(notebook_id=uuid.uuid4(), query_vector=[0.1, 0.2], limit=5)
+
+    assert results[0].dense_vector is None

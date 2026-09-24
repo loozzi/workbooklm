@@ -19,6 +19,9 @@ from rag.schemas import Chunk, ScoredChunk, SparseVector
 
 LIMIT_FACTOR = 3
 
+# The named slot every chunk's dense vector is written to and searched in.
+DENSE_VECTOR = "dense"
+
 # Every search filters on these (see `search`), so each gets a payload index. An
 # unindexed filter is still correct, only slower — which is why it has to be said here.
 PAYLOAD_INDEXED_FIELDS = ("notebook_id", "source_id")
@@ -520,6 +523,7 @@ class VectorStore:
             query_filter=query_filter,
             limit=limit,
             with_payload=True,
+            with_vectors=[DENSE_VECTOR],
         )
 
         return self._to_scored_chunks(response, "rrf")
@@ -541,6 +545,7 @@ class VectorStore:
             query_filter=query_filter,
             limit=limit,
             with_payload=True,
+            with_vectors=[DENSE_VECTOR],
         )
         return self._to_scored_chunks(response, source)
 
@@ -584,13 +589,29 @@ class VectorStore:
         stays correct the day a field is added to `Chunk`.
 
         The score is carried, not dropped. A reranker takes `ScoredChunk`, and a caller
-        that fuses two calls has nothing to fuse on without it.
+        that fuses two calls has nothing to fuse on without it. So is the stored dense
+        vector, when the query asked for it: the citation verifier compares claims
+        against it instead of embedding the chunk a second time (D46).
         """
         return [
             ScoredChunk(
                 chunk=Chunk.model_validate(point.payload),
                 score=point.score,
                 source=source,
+                dense_vector=VectorStore._dense_vector(point),
             )
             for point in response.points
         ]
+
+    @staticmethod
+    def _dense_vector(point: object) -> list[float] | None:
+        """The point's dense vector, or None when it was not returned.
+
+        Named vectors come back as `{"dense": [...], ...}`. A sparse leg's point still
+        carries its dense vector, since every point is written with one.
+        """
+        vectors = getattr(point, "vector", None)
+        if isinstance(vectors, dict):
+            dense = vectors.get(DENSE_VECTOR)
+            return list(dense) if isinstance(dense, list) else None
+        return None

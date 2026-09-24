@@ -359,6 +359,13 @@ class ScoredChunk(BaseModel):
 
     source: Literal['dense', 'sparse', 'rrf', 'rerank', 'graph']
 
+    # The chunk's stored dense vector, when the retriever read it back. It is the
+    # embedding of `chunk.text` by the notebook's live model (D38 keeps one model per
+    # collection), which is exactly what the citation verifier would otherwise
+    # re-embed on every answer — so the verifier takes it instead (D46). Excluded from
+    # dumps and reprs: a thousand floats per chunk is noise in an eval result file.
+    dense_vector: list[float] | None = Field(default=None, exclude=True, repr=False)
+
 
 class ChatTurn(BaseModel):
     """One message of a conversation, as the engine sees it.

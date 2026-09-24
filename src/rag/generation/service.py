@@ -148,7 +148,7 @@ class GenerationService:
         sources = [scored.chunk for scored in context]
         messages = self._messages(query, sources, history, resolved)
         verification = (
-            self._verifier.session()
+            self._verifier.session(context)
             if self._verifier is not None and resolved.verify_citations
             else None
         )

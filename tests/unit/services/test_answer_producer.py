@@ -763,3 +763,30 @@ async def test_a_stopped_answer_gets_no_followups(
 
     assert "suggestions" not in [name for name, _ in events]
     assert suggester.seen == {}
+
+
+async def test_citation_scores_are_saved_before_the_chips_are_awaited(
+    session: AsyncSession, notebook: Notebook, sources: list[Source], session_factory
+):
+    """The wait belongs to the chips: a reload while they are generated must already
+    show the checkmarks."""
+    chat_session, message = await a_conversation(session, notebook, "why?")
+    producer = build_producer(
+        engine=VerifyingEngine(sources),
+        session_factory=session_factory,
+        session_id=chat_session.id,
+        message_id=message.id,
+        question="why?",
+        notebook_id=notebook.id,
+        suggester=FakeSuggester(["And then?"]),
+    )
+
+    verified_when_suggested = None
+    async for name, _ in producer(StopSignal()):
+        if name == "suggestions":
+            async with session_factory() as probe:
+                verified_when_suggested = (
+                    await probe.execute(select(ChatCitation.verified))
+                ).scalars().all()
+
+    assert verified_when_suggested == [True]
