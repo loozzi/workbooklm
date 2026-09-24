@@ -1,7 +1,7 @@
 # /scripts/latency_cli.py
 """Time whole answers — retrieval through the last citation score — and print p50/p95.
 
-The measurement behind the latency budget (docs/architecture.md D40). Each question
+The measurement behind the latency budget (see eval/latency.py). Each question
 goes through `RagAnswerEngine.answer`, built by the same `_build_answer_engine` the
 API calls, so what is timed is the production path with the current `src/.env`:
 the same provider, model, rewrite strategy, verifier and embedder. Only the parts

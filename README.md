@@ -4,7 +4,7 @@ A NotebookLM-style RAG system built for retrieval quality you can measure, and a
 
 Create a notebook, fill it with documents (PDFs, web pages, plain text, or sources found through web search), and ask questions in natural language. Every factual claim in an answer carries a citation to its source passage — and claims that cannot be traced to a source are flagged rather than passed through silently.
 
-> **Status: Phase 1 of 7, in progress.** The design is complete and implementation has started. The development stack, configuration, object storage, database migrations and the API's health surface are runnable today — see [Running it](#running-it). The retrieval and generation engine lands as later phases complete; see [Roadmap](#roadmap).
+> **Status: Phases 1–4 largely built, Phase 5 half-built.** Ingestion (PDF, text/Markdown, web pages), hybrid retrieval, cited and verified streaming answers, answer retry and question editing as conversation branches, per-call cost accounting, Phoenix tracing, the admin API, and a Next.js test client all run today — see [Running it](#running-it). Still missing: a reranker, notebook summaries, deep search, the LLM-as-judge half of the eval framework, real sign-in on the web client, and deployment packaging. [docs/TODOS.md](docs/TODOS.md) tracks the gap item by item.
 
 ---
 
@@ -14,7 +14,7 @@ Four commitments drive most of the design. Each one costs something, and each on
 
 **Grounding is a data structure, not a prompt instruction.** "Cite your sources" in a system prompt is a request. Here, citation is a schema the model must fill, and an independent verification stage checks each claim against the chunk it points at before the answer is finalized. Any future evidence source must return *chunks*, never facts — which is why the planned knowledge-graph layer returns chunks rather than triples.
 
-**Retrieval quality is a number, not an opinion.** The eval framework is a first-class module with a stratified dataset, an LLM-as-judge protocol with calibration, bootstrap confidence intervals on paired deltas, and regression gates that block merges. Ground truth is anchored to character spans rather than chunk IDs, so labels survive a change of chunking strategy — the comparison the eval set exists to make.
+**Retrieval quality is a number, not an opinion.** The eval framework is a first-class module: a stratified dataset, bootstrap confidence intervals on paired deltas, and regression gates whose verdict is the exit status of `make compare` — with an LLM-as-judge protocol and calibration designed for the answer-quality half, which is not built yet. Ground truth is anchored to character spans rather than chunk IDs, so labels survive a change of chunking strategy — the comparison the eval set exists to make.
 
 **The retrieval engine has no idea it's behind a web server.** `src/rag/` imports no web framework, touches no database, and reads no files from storage. The eval harness, a CLI script, and an API route all call the same code the same way, so an offline quality number describes production behavior rather than approximating it.
 
@@ -26,18 +26,19 @@ Four commitments drive most of the design. Each one costs something, and each on
 
 ```mermaid
 graph TB
-    FE[Frontend<br/>React · Vite · Tailwind]
+    FE[Web client<br/>Next.js · React · Tailwind]
 
     API[API Service<br/>FastAPI]
     WORKER[Worker Service<br/>ARQ]
 
     PG[(PostgreSQL<br/>application state)]
     QDR[(Qdrant<br/>vectors + chunk text)]
-    REDIS[(Redis<br/>job queue)]
+    REDIS[(Redis<br/>job queue + chat streams)]
+    PHX[(Phoenix<br/>traces)]
     OBJ[(Object Storage<br/>original files)]
     NEO[(Neo4j — Phase 8<br/>knowledge graph)]
 
-    FE -->|REST + SSE| API
+    FE -->|REST + SSE<br/>via Next.js proxy| API
 
     API -->|read / write| PG
     API -->|search| QDR
@@ -49,6 +50,9 @@ graph TB
     WORKER -->|read original| OBJ
     WORKER -->|upsert vectors| QDR
 
+    API -.->|OTLP| PHX
+    WORKER -.->|OTLP| PHX
+
     API -.->|traverse| NEO
     WORKER -.->|build| NEO
 
@@ -57,9 +61,9 @@ graph TB
 
 Exactly one store is the source of truth for each kind of data. Qdrant, Redis, and Neo4j can all be wiped and rebuilt from PostgreSQL plus object storage — which is what makes re-chunking with a new strategy, or adding a graph layer, an ordinary operation instead of a migration.
 
-**Query path:** rewrite (HyDE or multi-query) → hybrid dense + sparse search → RRF fusion → cross-encoder rerank → generation with structured citations → verification → SSE stream.
+**Query path:** `POST /chat` returns a thread id at once → a background run condenses the follow-up, rewrites it (HyDE or multi-query), runs hybrid dense + sparse search scoped to the notebook inside Qdrant, fuses with RRF (cross-encoder rerank is designed, not yet built) → one streamed generation whose `[n]` markers become citations → each claim verified against its chunk → every event written to a Redis Stream that the SSE endpoint replays, so a dropped connection resumes instead of losing the answer.
 
-**Ingest path:** validate + hash + store original + enqueue (202, under a second) → worker loads, chunks source-aware, enriches metadata, embeds, upserts to Qdrant → status transitions visible to the user throughout.
+**Ingest path:** validate + hash + store original + enqueue (202, under a second) → worker loads, chunks by heading structure (PDF, web) or recursively (text), embeds dense + BM25 sparse, upserts to Qdrant with deterministic point ids → status transitions visible to the user throughout, one `ingestion_jobs` row per attempt.
 
 ---
 
@@ -76,6 +80,7 @@ The docs are the source of truth for the design. Read them in this order:
 | [design.md](docs/design.md) | Runtime behavior — use cases, sequences, state machines |
 | [evaluation.md](docs/evaluation.md) | How quality is measured, and how much to trust the number |
 | [hitl.md](docs/hitl.md) | Where humans sit inside the automation, and why |
+| [TODOS.md](docs/TODOS.md) | What is designed but not yet built (Vietnamese) |
 
 New here? Start with [high-level-architecture.md](docs/high-level-architecture.md) — it's written for a first read and points to detail from every section.
 
@@ -87,16 +92,17 @@ New here? Start with [high-level-architecture.md](docs/high-level-architecture.m
 |---|---|---|
 | API | FastAPI | Async-native, SSE, dependency injection, generated OpenAPI |
 | Auth | Firebase Authentication | Social sign-in without building it. No password stored, no OAuth callback implemented, no login endpoint — the API verifies a signed token against cached public keys and reads the role from its own database |
-| Orchestration | LangGraph | Named nodes and conditional edges for the multi-step retrieval flow |
+| Retrieval pipeline | Plain async Python | Every stage is a config field, so eval can vary one at a time; LangGraph was planned and turned out unnecessary (D5, amended) |
 | Vector store | Qdrant | Native hybrid dense + sparse search with payload filtering |
-| Relational | PostgreSQL + SQLAlchemy (async) | Durable state: notebooks, sources, job lifecycle, chat history |
-| Job queue | ARQ (Redis) | Async-native, minimal config, built-in retry with backoff |
+| Relational | PostgreSQL + SQLAlchemy (async) + Alembic | Durable state: users, notebooks, sources, ingestion attempts, the chat tree, the cost ledger, the audit log |
+| Job queue · chat streams | ARQ · Redis Streams | ARQ is async-native with retry and backoff; a Stream per chat thread lets an answer outlive the connection that asked for it |
 | Object storage | MinIO (dev) / S3 (prod) | Originals survive worker crashes; prod is a config change |
 | Embeddings | Ollama (local) · OpenAI · Cloudflare Workers AI | One setting switches provider; Ollama by default for zero cost and no rate limits in development, Workers AI (`@cf/baai/bge-m3`) for a cheap hosted multilingual model |
-| LLM | Provider-agnostic via LangChain | OpenAI, Anthropic, or Ollama by configuration |
-| Reranker | Cohere Rerank or local bge | Highest-impact retrieval improvement; cost vs. latency per deployment |
+| LLM | LangChain chat models behind one `LLMClient` | OpenAI or Ollama by configuration (`gemini` is declared but not wired). Every call is timed, priced and written to the `llm_calls` ledger |
+| Reranker *(planned)* | Cohere Rerank or local bge | Highest-impact retrieval improvement still to build; the protocol exists, no implementation yet |
 | Graph *(Phase 8)* | Neo4j 5 Community | Multi-hop traversal in Cypher plus GDS Leiden for global GraphRAG |
-| Frontend | React · Vite · Tailwind · Redux Toolkit | Component-driven notebook, chat, and source panels |
+| Tracing | Arize Phoenix (OpenInference, OTLP) | One trace per answer or ingest, with no tracing code inside the engine; off by default |
+| Frontend | Next.js 16 · React 19 · Tailwind 4 | A test client: notebooks, sources, streamed chat with branches, usage, admin pages. It calls the API through its own route-handler proxy |
 
 Rationale for each choice, and the alternatives rejected, is in the decision log at [architecture.md §11](docs/architecture.md).
 
@@ -104,27 +110,33 @@ Rationale for each choice, and the alternatives rejected, is in the decision log
 
 ## Repository layout
 
-Target structure — directories appear as their phase lands.
-
 ```
-src/
+src/                The Python project (pyproject.toml, uv venv, .env)
 ├── config.py       Pydantic Settings — the only place env vars are read
-├── models/         SQLAlchemy ORM: User, AdminAction, Notebook, Source, IngestionJob, Chat*
-├── services/       Thin infra wrappers: database · storage · queue · identity
+├── common/         logging · tracing (Phoenix) · pagination
+├── models/         SQLAlchemy ORM: User, AdminAction, Notebook, Source, IngestionJob,
+│                   ChatSession/Message/Answer/Citation, LlmCall
+├── repo/           Queries over the models — flush, never commit
+├── services/       database · storage · queue · identity · source intake
+│   │               chat gateway (runner, Redis stream, answer engine)
+│   └── llm/          the one door to a model: client, metered embeddings, pricing
 ├── rag/            ◆ THE ENGINE — zero web-framework imports
-│   ├── ingestion/    loaders (PDF · web · text) · chunkers
-│   ├── retrieval/    rewrite → hybrid search → fuse → rerank
-│   ├── generation/   LLM → structured citations → verification
+│   ├── ingestion/    loaders (PDF · web · text) · chunkers (structural · recursive)
+│   ├── retrieval/    condense → rewrite → hybrid search → fuse → (rerank)
+│   ├── generation/   LLM → [n] citations → verification · session titles
 │   ├── graph/        ◇ Phase 8 — extract · resolve · store · retrieve
 │   └── schemas.py    Pydantic I/O boundary
-├── workers/        ARQ tasks — the only place rag/ meets infrastructure
-└── api/            Thin route handlers + DI wiring
-    └── auth.py       Every permission decision in the system, in one file
+├── workers/        ARQ ingestion worker — the only place rag/ meets infrastructure on the write path
+├── api/            Thin route handlers + DI wiring
+│   └── auth.py       Every permission decision in the system, in one file
+└── alembic/        Migrations
 
-eval/               Measurement harness — imports rag/ directly, no server
-scripts/            CLI ingestion and query — imports rag/ directly
-tests/              unit (no dependencies) · integration (Docker required)
-docs/               Design documents
+eval/               Measurement harness — run_eval, compare, latency, retrieval metrics
+scripts/            query_cli · latency_cli · reembed_cli
+tests/              unit (no dependencies, SQLite) · integration (skip when Docker is down)
+web/                Next.js test client
+docker/             Compose file for the dev stack, worker Dockerfile
+docs/               Design documents; superpowers/ holds per-feature specs and plans
 ```
 
 **The one rule:** `src/rag/` depends on nothing else in the project; everything else may depend on it. It takes plain Pydantic objects and returns plain Pydantic objects — the caller owns all infrastructure. Break this and the eval numbers stop describing the code the API runs.
@@ -135,14 +147,14 @@ docs/               Design documents
 
 | Phase | Scope | Status |
 |---|---|---|
-| 1 | Infrastructure, DB models, storage, worker scaffold, loaders, chunkers, Qdrant upsert | 🔧 In progress |
-| 2 | Retrieval: query rewrite, hybrid search, RRF fusion, cross-encoder rerank | ⬜ Planned |
-| 3 | Generation: citations, verification, SSE streaming | ⬜ Planned |
-| 4 | FastAPI routes, React notebook UI, chat, source panel | ⬜ Planned |
-| 5 | Eval framework: dataset, metrics, comparison tooling | ⬜ Planned |
+| 1 | Infrastructure, DB models, storage, worker, loaders, chunkers, Qdrant upsert | ✅ Done — semantic chunker and OCR for scanned PDFs still open |
+| 2 | Retrieval: condense, query rewrite, hybrid search, RRF fusion, rerank | 🔧 Mostly done — no reranker yet |
+| 3 | Generation: citations, verification, SSE streaming | ✅ Done |
+| 4 | FastAPI routes, notebook UI, chat, source panel | 🔧 Mostly done — summary and deep search not built |
+| 5 | Eval framework: dataset, metrics, comparison tooling | 🔧 Retrieval half done — LLM-as-judge, faithfulness and the hard gates not built |
 | 6 | Audio overview | ⬜ Stretch |
-| 7 | Polish, deployment, writeup | ⬜ Planned |
-| 7a | Auth: Firebase social sign-in, `user`/`admin` roles, notebook ownership, admin console + audit log | ⬜ Planned |
+| 7 | Polish, deployment, writeup | ⬜ Planned — no API/web Dockerfiles, no CI |
+| 7a | Auth: Firebase, `user`/`admin` roles, notebook ownership, admin console + audit log | 🔧 Backend and admin pages done — the web client still uses `dev:` tokens, no Firebase sign-in |
 | 8 | Knowledge graph (Neo4j): extraction, communities, graph retrieval, multi-hop eval | ⬜ Future |
 | 9 | Human-in-the-loop: feedback capture (9a, folds into Phase 5), promotion pipeline (9b), review queue (9c) | ⬜ Future |
 
@@ -163,29 +175,36 @@ make test      # verify the whole thing
 
 `make up` is safe to re-run: it copies `src/.env` from `src/.env.example` only when the file is missing, so your local edits are never overwritten. Change a port there and both the container and the application follow it — the compose file and `Settings` read the same file.
 
-Then start the API:
+`make up` also builds and starts the ingestion worker as a container. Then start the API and the web client:
 
 ```bash
-make api                          # http://localhost:8000
+make api                          # http://localhost:8000 (OpenAPI at /docs)
 curl -s localhost:8000/health     # per-dependency status, 503 if any is down
+make web                          # http://localhost:3000 — needs `npm install` in web/ once
 ```
+
+The API needs a chat model to answer: set `WORKBOOKLM_LLM__PROVIDER` (`openai` or `ollama`) and its key or base URL in `src/.env`. Without one it still boots and answers with a placeholder. With `WORKBOOKLM_AUTH__ENABLED=false` (the default) every request runs as a local admin; [web/README.md](web/README.md) shows how to switch between a user and an admin with `dev:` tokens.
 
 ### Make targets
 
 | Target | Does |
 |---|---|
-| `make up` | Start PostgreSQL, Redis, Qdrant, MinIO; waits for all healthchecks |
+| `make up` | Create `src/.env`, `uv sync`, start PostgreSQL, Redis, Qdrant, MinIO, Phoenix and the worker; waits for all healthchecks |
 | `make down` | Stop the containers; volumes and data survive |
 | `make migrate` | `alembic upgrade head` |
 | `make revision name=<slug>` | Autogenerate a migration from the ORM models |
 | `make test` | Run pytest; integration tests skip when the stack is down |
 | `make lint` | Ruff across `src/`, `tests/`, `eval/`, `scripts/` |
 | `make api` | Run the API with reload |
+| `make worker` | Run the ingestion worker on the host |
+| `make web` | Run the Next.js client on :3000 |
+| `make eval` | Score the eval dataset: `make eval config=c.json out=r.json reingest=1` |
+| `make compare base=a.json new=b.json` | Paired comparison with bootstrap CIs; exit status is the gate verdict |
 | `make ps` · `make logs` · `make restart` | Compose status, logs, restart (`svc=qdrant` narrows to one) |
 | `make clean` | Delete `__pycache__`, `.pytest_cache`, `.ruff_cache` |
 | `make nuke` | Destroy containers **and volumes** — deletes local data, asks first |
 
-Service consoles while the stack is up: Qdrant at `:6333/dashboard`, MinIO at `:9001` (`minioadmin` / `minioadmin`).
+Service consoles while the stack is up: Qdrant at `:6333/dashboard`, MinIO at `:9001` (`minioadmin` / `minioadmin`), Phoenix at `:6006` (traces appear once `WORKBOOKLM_TRACING__ENABLED=true`).
 
 ### Choosing an embedding provider
 

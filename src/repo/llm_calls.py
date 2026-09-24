@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from models.chat import ChatSession
 from models.llm_call import LlmCall, LlmCallStatus
 from models.notebook import Notebook
+from models.user import User
 from services.llm.schemas import LLMUsage
 
 
@@ -106,15 +107,22 @@ def _metrics() -> list:
     ]
 
 
+def quantize_cost(value: object) -> Decimal:
+    """A summed `cost_usd` as the column's own decimal; NULL (nothing priced) is 0.
+
+    Through str: SQLite hands a NUMERIC sum back as a float, and Decimal(float)
+    would carry its binary noise into a money figure.
+    """
+    return Decimal(str(value or 0)).quantize(_MICRO)
+
+
 def _totals(row: Sequence) -> UsageTotals:
     calls, input_tokens, output_tokens, cost, unpriced = row
-    # Through str: SQLite hands a NUMERIC sum back as a float, and Decimal(float)
-    # would carry its binary noise into a money figure.
     return UsageTotals(
         calls=int(calls),
         input_tokens=int(input_tokens),
         output_tokens=int(output_tokens),
-        cost_usd=Decimal(str(cost or 0)).quantize(_MICRO),
+        cost_usd=quantize_cost(cost),
         unpriced_calls=int(unpriced),
     )
 
@@ -171,6 +179,20 @@ class LlmUsageReader:
             .group_by(LlmCall.session_id, ChatSession.title)
         )
         return await self._groups(query, labelled=True)
+
+    async def by_user(self) -> list[UsageGroup]:
+        """Per account, labelled with its email; `key=None` gathers deleted accounts
+        and the calls no account made (eval, CLI) — the admin report's other bucket."""
+        query = (
+            self.scope.with_only_columns(LlmCall.user_id, User.email, *_metrics())
+            .outerjoin(User, User.id == LlmCall.user_id)
+            .group_by(LlmCall.user_id, User.email)
+        )
+        return await self._groups(query, labelled=True)
+
+    async def by_model(self) -> list[UsageGroup]:
+        query = self.scope.with_only_columns(LlmCall.model, *_metrics()).group_by(LlmCall.model)
+        return await self._groups(query, labelled=False)
 
     async def _groups(self, query: Select, *, labelled: bool) -> list[UsageGroup]:
         rows = (await self.db_session.execute(query)).all()

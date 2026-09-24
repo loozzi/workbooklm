@@ -6,12 +6,14 @@ from typing import Annotated
 
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import Select, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import SessionDep, SettingsDep, VerifierDep
 from api.errors import (
+    ADMIN_LAST_ACTIVE,
+    ADMIN_SELF_MODIFICATION,
     AUTH_ACCOUNT_DISABLED,
     AUTH_FORBIDDEN,
     AUTH_INVALID_TOKEN,
@@ -241,6 +243,86 @@ def visible_llm_calls(user: User) -> Select[tuple[LlmCall]]:
     count what was spent in a notebook it has since deleted.
     """
     return select(LlmCall).where(LlmCall.user_id == user.id)
+
+
+def all_llm_calls() -> Select[tuple[LlmCall]]:
+    """The whole ledger — what `GET /admin/usage` aggregates.
+
+    Trivial, and here anyway: "whose spend is this" is answered in this file for
+    every report, so the unscoped one is a named decision next to the scoped one
+    rather than a bare `select(LlmCall)` in a route that reads like a forgotten filter.
+    """
+    return select(LlmCall)
+
+
+async def change_user(
+    session: AsyncSession,
+    settings: Settings,
+    *,
+    admin: User,
+    target: User,
+    role: UserRole | None = None,
+    is_active: bool | None = None,
+) -> None:
+    """Apply an admin's change to another account's role or status, and audit it.
+
+    The only write to a permission (§6.2). Both refusals guard one failure — an
+    administrator locking the system out of itself. The last-admin check cannot fire
+    over HTTP today (the caller is itself another active admin), and stays because
+    the next caller of this function — a CLI, a bulk import — may not be one.
+    It is not race-proof: two admins demoting each other at once both see the
+    other still active. Two admins is a small enough team to settle that by talking.
+
+    One audit row per field that actually changes; resending the current value is
+    not an action. Flushes but does not commit — the handler's transaction decides.
+    """
+    if target.id == admin.id:
+        raise ApiError(
+            409, ADMIN_SELF_MODIFICATION, "An administrator cannot change their own role or status."
+        )
+
+    demoted = role is not None and role is not UserRole.ADMIN
+    if target.role is UserRole.ADMIN and target.is_active and (demoted or is_active is False):
+        other_admins = await session.scalar(
+            select(func.count())
+            .select_from(User)
+            .where(User.role == UserRole.ADMIN, User.is_active.is_(True), User.id != target.id)
+        )
+        if not other_admins:
+            raise ApiError(
+                409,
+                ADMIN_LAST_ACTIVE,
+                "The last active administrator cannot be demoted or deactivated.",
+            )
+
+    if role is not None and role is not target.role:
+        await record_admin_action(
+            session,
+            settings,
+            admin=admin,
+            action=AdminActionType.CHANGE_ROLE,
+            target_type=AdminActionTarget.USER,
+            target_id=target.id,
+            target_owner_id=target.id,
+            detail={"from": target.role.value, "to": role.value},
+        )
+        target.role = role
+
+    if is_active is not None and is_active != target.is_active:
+        await record_admin_action(
+            session,
+            settings,
+            admin=admin,
+            action=(
+                AdminActionType.REACTIVATE_USER if is_active else AdminActionType.DEACTIVATE_USER
+            ),
+            target_type=AdminActionTarget.USER,
+            target_id=target.id,
+            target_owner_id=target.id,
+        )
+        target.is_active = is_active
+
+    await session.flush()
 
 
 # ── internals ─────────────────────────────────────────────────────────────────
