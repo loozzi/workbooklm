@@ -92,6 +92,15 @@ export interface ChatMessage {
   // Answer attempts on an assistant turn, edits of the question on a user turn.
   variant_index?: number | null;
   variants?: AnswerVariant[];
+  // Assistant turns only: the follow-up questions generated after this answer.
+  suggested_questions?: string[];
+}
+
+/** GET /notebooks/{id}/starter-questions. `pending`: the worker is regenerating
+ *  them (the questions are the previous set, possibly empty) — worth polling. */
+export interface StarterQuestions {
+  questions: string[];
+  status: "ready" | "pending" | "off";
 }
 
 export interface AskResponse {

@@ -11,7 +11,7 @@ import { forgetThread, rememberThread, useStoredThread } from "@/lib/thread-stor
 import { useDismiss } from "@/lib/use-dismiss";
 import { fromHistory, fromWire, type CitationView } from "@/lib/citations";
 import { displayName, formatDateTime, timeAgo } from "@/lib/format";
-import type { AskResponse, ChatMessage, ChatSession, Page, Source } from "@/lib/types";
+import type { AskResponse, ChatMessage, ChatSession, Page, Source, StarterQuestions } from "@/lib/types";
 import type { SourceSelection } from "@/lib/source-selection";
 import { AnswerMarkdown } from "@/components/answer-markdown";
 import { NotebookUsageReportView } from "@/components/usage";
@@ -435,7 +435,7 @@ export function ChatPanel({
               </div>
             )}
 
-            {empty && <EmptyState readyCount={readyCount} total={sources?.length} onAsk={ask} />}
+            {empty && <EmptyState notebookId={notebookId} readyCount={readyCount} total={sources?.length} onAsk={ask} />}
 
             {messages?.map((m, i) =>
               m.role === "user" ? (
@@ -485,6 +485,18 @@ export function ChatPanel({
                   onShowSource={onShowSource}
                 />
               ),
+            )}
+
+            {/* Under the newest answer only, and only while nothing newer is on its
+                way: a chip under an answer that is being replaced would ask about
+                the wrong one. */}
+            {!showPending && !showLive && !asking && messages?.at(-1)?.role === "assistant" && (
+              <SuggestionChips
+                questions={messages.at(-1)?.suggested_questions ?? []}
+                disabled={noneSelected}
+                onAsk={ask}
+                align="start"
+              />
             )}
 
             {showPending && pending && <UserBubble text={pending.text} />}
@@ -851,8 +863,50 @@ function AssistantTurn({
   );
 }
 
-function EmptyState({ readyCount, total, onAsk }: { readyCount: number; total: number | undefined; onAsk: (q: string) => void }) {
-  const suggestions = ["Summarise the key points of these sources", "What are the main concepts and how do they relate?"];
+// Shown when the notebook has no starters yet: the worker has not run, or the chat
+// model is not configured. Generic, but never about a document that is not there.
+const GENERIC_STARTERS = ["Summarise the key points of these sources", "What are the main concepts and how do they relate?"];
+// How often, and how many times, an empty chat re-reads starters the worker is
+// still regenerating. The job is deferred ~15 s after an ingest and takes a few
+// more, so a minute covers it; past that the generic chips stay.
+const STARTER_POLL_MS = 4000;
+const STARTER_POLL_TRIES = 15;
+
+function EmptyState({
+  notebookId,
+  readyCount,
+  total,
+  onAsk,
+}: {
+  notebookId: string;
+  readyCount: number;
+  total: number | undefined;
+  onAsk: (q: string) => void;
+}) {
+  const starters = useApi<StarterQuestions>(readyCount > 0 ? `/notebooks/${notebookId}/starter-questions` : null);
+  const pending = starters.data?.status === "pending";
+  const [polls, setPolls] = useState(0);
+  const { reload } = starters;
+  useEffect(() => {
+    if (!pending || polls >= STARTER_POLL_TRIES) return;
+    const timer = setTimeout(() => {
+      setPolls((n) => n + 1);
+      reload();
+    }, STARTER_POLL_MS);
+    return () => clearTimeout(timer);
+  }, [pending, polls, reload]);
+  // A source finishing changes what the notebook can answer; read again — on a
+  // change only, since the first read is the fetch above.
+  const seenReady = useRef(readyCount);
+  useEffect(() => {
+    if (seenReady.current === readyCount) return;
+    seenReady.current = readyCount;
+    setPolls(0);
+    if (readyCount > 0) reload();
+  }, [readyCount, reload]);
+
+  const generated = starters.data?.questions ?? [];
+  const suggestions = generated.length > 0 ? generated : starters.data || starters.error ? GENERIC_STARTERS : [];
   return (
     <div className="flex flex-col items-center gap-4 py-10 text-center">
       <span className="flex size-12 items-center justify-center rounded-2xl bg-accent-soft text-accent">
@@ -871,19 +925,51 @@ function EmptyState({ readyCount, total, onAsk }: { readyCount: number; total: n
         </p>
       </div>
       {readyCount > 0 && (
-        <div className="flex flex-wrap justify-center gap-2">
-          {suggestions.map((s) => (
-            <button
-              key={s}
-              type="button"
-              onClick={() => onAsk(s)}
-              className="rounded-full border border-line bg-surface px-3 py-1.5 text-sm text-muted transition hover:border-accent hover:text-accent"
-            >
-              {s}
-            </button>
-          ))}
-        </div>
+        <>
+          <SuggestionChips questions={suggestions} onAsk={onAsk} align="center" />
+          {pending && generated.length === 0 && polls < STARTER_POLL_TRIES && (
+            <p className="flex items-center gap-1.5 text-xs text-muted">
+              <LoaderCircle className="size-3 animate-spin" /> Suggesting questions from your sources…
+            </p>
+          )}
+        </>
       )}
+    </div>
+  );
+}
+
+/** Questions the user can ask with one click — starters on an empty chat,
+ *  follow-ups under the newest answer. Clicking asks at once. */
+function SuggestionChips({
+  questions,
+  onAsk,
+  align,
+  disabled = false,
+}: {
+  questions: string[];
+  onAsk: (q: string) => void;
+  align: "start" | "center";
+  disabled?: boolean;
+}) {
+  if (questions.length === 0) return null;
+  return (
+    <div className={`flex flex-wrap gap-2 ${align === "center" ? "justify-center" : "justify-start"}`}>
+      {align === "start" && (
+        <span className="flex items-center gap-1 text-xs text-muted">
+          <Sparkles className="size-3.5" /> Ask next
+        </span>
+      )}
+      {questions.map((q) => (
+        <button
+          key={q}
+          type="button"
+          disabled={disabled}
+          onClick={() => onAsk(q)}
+          className="rounded-full border border-line bg-surface px-3 py-1.5 text-left text-sm text-muted transition hover:border-accent hover:text-accent disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {q}
+        </button>
+      ))}
     </div>
   );
 }
