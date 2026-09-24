@@ -5,7 +5,7 @@ với thiết kế trong [architecture.md](architecture.md), [evaluation.md](eva
 [hitl.md](hitl.md) và roadmap trong [README.md](../README.md). Tài liệu thiết kế đi trước code,
 nên mỗi mục dưới đây là phần đã thiết kế nhưng code chưa có.
 
-Test suite: **744 passed** (có cả integration test, vì stack Docker đang chạy).
+Test suite: **812 passed** (có cả integration test, vì stack Docker đang chạy).
 
 Mức ưu tiên: **P1** là cần để hệ thống dùng thật hoặc demo đúng như tuyên bố. **P2** là tính năng
 đã thiết kế nhưng chưa bắt buộc. **P3** là giai đoạn stretch hoặc future.
@@ -64,6 +64,18 @@ Các file dưới đây đang là file 0 byte. Theo CLAUDE.md, đó là module �
   - Chi phí đã được ghi sau khi chạy, nhưng chưa có ước tính trước khi enqueue.
 - [ ] **Giá thật cho model embedding** trong [pricing.py](../src/services/llm/pricing.py): OpenAI và
   Workers AI đang để $0 tạm thời.
+- [x] **Gợi ý câu hỏi** (D45, [spec](superpowers/specs/2026-09-24-suggested-questions-design.md)):
+  - Follow-up: sau mỗi câu trả lời, gọi `suggest_followups` song song với bước verify citation, gửi event SSE
+    `suggestions` trước `done` và lưu vào `chat_answers.suggested_questions`. Web hiện chip dưới câu trả lời mới nhất.
+  - Câu hỏi khởi đầu: worker chạy job `refresh_starter_questions` sau mỗi lần ingest (có debounce) và sau khi xoá
+    source, rồi lưu vào `notebooks.starter_questions` kèm fingerprint của tập source. `GET
+    /notebooks/{id}/starter-questions` trả về kết quả và enqueue lại khi dữ liệu đã cũ; khung chat trống sẽ poll
+    trong lúc chờ.
+- [ ] **Gợi ý câu hỏi — phần còn lại**:
+  - Chưa đo chất lượng: chưa có metric nào kiểm tra câu gợi ý có trả lời được từ notebook hay không (ví dụ chạy
+    retrieval cho từng câu gợi ý trong eval và đếm các câu không có chunk nào).
+  - Chip follow-up chỉ xuất hiện sau `done` (khi history reload), chưa hiện từ event `suggestions` trong lúc stream.
+  - Chọn một nhóm source (`source_ids`) không ảnh hưởng đến câu hỏi khởi đầu, vì chúng được sinh cho cả notebook.
 
 ### P3
 
