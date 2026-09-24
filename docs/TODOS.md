@@ -19,11 +19,11 @@ Mức ưu tiên: **P1** là cần để hệ thống dùng thật hoặc demo đ
 | 1 | Hạ tầng, model DB, storage, worker, loader, chunker, Qdrant upsert | ✅ Gần xong | `SemanticChunker`, OCR cho PDF scan, 2 integration test e2e rỗng |
 | 2 | Retrieval: condense, rewrite, hybrid, RRF, rerank | 🟡 Phần lớn xong | Chưa có reranker nào; pipeline không dùng LangGraph (lệch D5) |
 | 3 | Generation: citation, verification, SSE | ✅ Xong | — |
-| 4 | Route FastAPI, UI notebook, chat, panel source | 🟡 Phần lớn xong | Summary, deep-search, admin API và admin UI |
+| 4 | Route FastAPI, UI notebook, chat, panel source | 🟡 Phần lớn xong | Summary, deep-search |
 | 5 | Eval: dataset, metric, tool so sánh | 🟡 Mới có nửa retrieval | Judge, faithfulness, correctness, abstention; gate cứng chưa chạy được |
 | 6 | Audio overview | ⬜ Chưa bắt đầu | Toàn bộ (stretch) |
 | 7 | Polish, deploy, writeup | ⬜ Chưa bắt đầu | Dockerfile API/web, CI, rate limit, CORS prod |
-| 7a | Auth: Firebase, role, ownership, admin console, audit | 🟡 Backend xong một nửa | Web chưa có đăng nhập Firebase; chưa có route `/admin/*` |
+| 7a | Auth: Firebase, role, ownership, admin console, audit | 🟡 Backend và trang admin xong | Web chưa có đăng nhập Firebase (mới có switch hai token `dev:`, D44) |
 | 8 | Knowledge graph (Neo4j) | ⬜ Future | Toàn bộ, và bị chặn bởi Phase 5 |
 | 9 | Human-in-the-loop | ⬜ Future | Toàn bộ; riêng 9a (feedback) được thiết kế để gộp vào Phase 5 |
 
@@ -67,7 +67,7 @@ Các file dưới đây đang là file 0 byte. Theo CLAUDE.md, đó là module �
 
 ### P3
 
-- [ ] **Lệch với D5 (LangGraph)**. [pipeline.py](../src/rag/retrieval/pipeline.py) là async thuần, không import
+- [x] **Lệch với D5 (LangGraph)** — đã sửa D5 cho khớp code (architecture.md v1.18). [pipeline.py](../src/rag/retrieval/pipeline.py) là async thuần, không import
   `langgraph`. Cần chọn một trong hai:
   - Chuyển pipeline sang LangGraph.
   - Hoặc (khuyên dùng) sửa D5 trong decision log cho khớp với code: hiện tracing Phoenix đã đảm nhận việc quan sát
@@ -83,13 +83,13 @@ Backend đã có `current_user`, `require_admin`, `owned_notebook`, `record_admi
 - [ ] **P1 — Đăng nhập Firebase trên web.** Hiện [app-header.tsx](../web/components/app-header.tsx) bắt người
   dùng dán token bằng tay (`dev:…` hoặc ID token). Cần tích hợp Firebase JS SDK: sign-in với Google, tự refresh
   khi gặp `AUTH_TOKEN_EXPIRED`, sign-out khi gặp `AUTH_INVALID_TOKEN`.
-- [ ] **P2 — Route `/admin/*`** (chưa có router `admin.py`):
+- [x] **P2 — Route `/admin/*`** ([admin.py](../src/api/routes/admin.py), `api.auth.change_user`):
   - `GET /admin/users`
   - `PATCH /admin/users/{id}`, kèm hai luật: không tự hạ quyền mình, và không hạ quyền admin cuối cùng
   - `GET /admin/notebooks`
   - `GET /admin/usage`
   - `GET /admin/audit`
-- [ ] **P2 — Trang admin trên web.** Cần có: danh sách user, bật/tắt user, đổi role, chi phí theo user/model,
+- [x] **P2 — Trang admin trên web** (`web/app/admin/`, kèm switch User ⇄ Admin). Cần có: danh sách user, bật/tắt user, đổi role, chi phí theo user/model,
   và audit log.
 
 ---
@@ -157,21 +157,21 @@ Còn thiếu:
 
 ## 7. Tài liệu bị lệch với code
 
-Các mục này sửa nhanh nhưng đang gây hiểu nhầm về tiến độ:
+Các mục này sửa nhanh nhưng đang gây hiểu nhầm về tiến độ. Đã sửa hết trong lần cập nhật tài liệu ngày 2026-09-24 (architecture.md v1.18, software-architecture.md v1.1):
 
-- [ ] **README roadmap**: mọi phase từ 2 trở đi vẫn ghi "⬜ Planned", và banner vẫn ghi "Phase 1 of 7, in
+- [x] **README roadmap**: mọi phase từ 2 trở đi vẫn ghi "⬜ Planned", và banner vẫn ghi "Phase 1 of 7, in
   progress". Thực tế Phase 2–4 đã xong phần lớn và Phase 5 đã có nửa retrieval.
-- [ ] **CLAUDE.md** vẫn ghi "ingestion is being written now on `feature/ingestion`" và "`scripts/` is still
+- [x] **CLAUDE.md** vẫn ghi "ingestion is being written now on `feature/ingestion`" và "`scripts/` is still
   empty". Thực tế `scripts/` đã có `query_cli`, `latency_cli` và `reembed_cli`.
-- [ ] **Decision log thiếu D40.** Bảng route có nhắc D40 (retry, active-answer), và
+- [x] **Decision log thiếu D40.** Bảng route có nhắc D40 (retry, active-answer), và
   [spec](superpowers/specs/2026-09-23-chat-answer-variants-design.md) có mô tả, nhưng bảng §11 nhảy thẳng từ
   D39 sang D41.
-- [ ] **architecture.md §3** vẫn liệt kê một số file không tồn tại hoặc đã đổi hướng:
+- [x] **architecture.md §3** vẫn liệt kê một số file không tồn tại hoặc đã đổi hướng:
   - `hybrid_search.py`: phần này đã nằm trong `vector_store.py`.
   - `storage.py` được mô tả là "protocol + MinIO/S3/FS", trong khi code là một class boto3 duy nhất.
   - Cây thư mục chưa có các module mới: `repo/`, `common/tracing.py`, `titler.py`, `markdown.py`,
     `routes/usage.py`, `routes/chunks.py`, `routes/me.py`.
-- [ ] **Thứ tự D35/D36** trong decision log đang đảo (D36 đứng trước D35).
+- [x] **Thứ tự D35/D36** trong decision log đang đảo (D36 đứng trước D35).
 
 ---
 
@@ -195,6 +195,6 @@ Các mục này sửa nhanh nhưng đang gây hiểu nhầm về tiến độ:
 1. **Judge và faithfulness (Phase 5)**. Mở khóa gate cứng, và cũng là điều kiện để làm reranker, semantic chunker
    và Phase 8.
 2. **Reranker**. Đo ngay được bằng eval retrieval đang có.
-3. **CI, Dockerfile API/web, sửa README và CLAUDE.md**. Rẻ, và làm cho tiến độ được nhìn đúng.
+3. **CI, Dockerfile API/web**. Rẻ, và làm cho tiến độ được nhìn đúng.
 4. **Đăng nhập Firebase trên web, rate limit**. Cần có trước khi cho người khác dùng thử.
-5. **Summary, admin API/UI, deep search**. Tính năng sản phẩm còn lại của Phase 4 và 7a.
+5. **Summary, deep search**. Tính năng sản phẩm còn lại của Phase 4.

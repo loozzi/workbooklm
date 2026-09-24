@@ -4,20 +4,35 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-WorkbookLM — a NotebookLM-style RAG system. Phase 1 of 7, with 8–9 as future work (see the roadmap
-in [README.md](README.md)): infrastructure, config, storage, migrations, auth, `/health`, notebooks,
-the sources API and the `/admin/*` routes are implemented, and ingestion is being written now on `feature/ingestion` —
-`rag/ingestion/` has the loader protocol, the PDF/text/web loaders, the baseline
-`RecursiveChunker`, and `IngestionService` wired end to end into `workers/ingestion_worker.py`.
-`rag/retrieval/` has `EmbeddingService`, `VectorStore`, `SparseEncoder`, the LLM-backed condenser
-and rewriter, and `RetrievalPipeline`; no reranker is implemented, so `rerank_strategy` must stay
-`"none"`. `rag/generation/` has `GenerationService` (one streamed provider call, `[n]` markers
-parsed back into citations) and `CitationVerifier`; `summarizer.py` and the summary route are
-still empty. `services/rag_answers.py` is the entry point that wires the two together behind the
-chat gateway, and `api/app.py` falls back to `PlaceholderAnswerEngine` when no chat model can be
-built. `scripts/` is still empty. `eval/` scores retrieval end to end (`run_eval.py` → result JSON,
-`compare.py` → paired bootstrap + §9 gates); the judge metrics (`metrics/faithfulness.py`,
-`judge/`) are still unwritten. An empty file is a planned module, not a bug.
+WorkbookLM — a NotebookLM-style RAG system. Of the 7-phase roadmap in [README.md](README.md)
+(8–9 are future work), Phases 1–4 are largely built and Phase 5 is half built;
+[docs/TODOS.md](docs/TODOS.md) lists what is designed but missing. In the code today:
+
+- **Ingestion** — `rag/ingestion/` has PDF, text/Markdown and web loaders, `StructuralChunker`
+  (pdf, web) and `RecursiveChunker` (text), and `IngestionService`, run by
+  `workers/ingestion_worker.py`. `chunkers/semantic.py` is empty.
+- **Retrieval** — `rag/retrieval/` has `EmbeddingService`, `VectorStore` (hybrid search + RRF),
+  `SparseEncoder`, the LLM condenser and rewriter, and `RetrievalPipeline` (plain async, not
+  LangGraph — D5 is amended). No reranker is implemented, so `rerank_strategy` must stay `"none"`.
+- **Generation** — `rag/generation/` has `GenerationService` (one streamed provider call, `[n]`
+  markers parsed back into citations), `CitationVerifier` and the session `titler`.
+  `summarizer.py` and `api/routes/summary.py` are empty.
+- **Chat** — a gateway (D35): `services/chat_runner.py` runs an answer as a task and publishes
+  it to a Redis Stream per thread; `services/rag_answers.py` wires retrieval and generation behind
+  it, and `api/app.py` falls back to `PlaceholderAnswerEngine` when no chat model can be built.
+  A conversation is a tree (D40–D41): retry and edit create branches, `repo/chat.py` walks them.
+- **API** — auth, `/me`, notebooks, sources (upload + add-url), chunks, chat, usage, `/health`,
+  and `/admin/*`. Deep search is not built.
+- **Eval** — `eval/` scores retrieval end to end (`run_eval.py` → result JSON, `compare.py` →
+  paired bootstrap + §9 gates, `latency.py`); the judge metrics (`metrics/faithfulness.py`,
+  `judge/`) are still unwritten.
+- **Scripts** — `query_cli.py`, `latency_cli.py`, `reembed_cli.py`; `ingest_cli.py` and
+  `seed_eval.py` are empty.
+- **Web** — `web/` is a Next.js test client (its own `CLAUDE.md`/`AGENTS.md` apply there). It
+  calls the API through `web/app/api/[...path]/route.ts` (D43) and has no real sign-in yet — the
+  User ⇄ Admin switch swaps two `dev:` tokens (D44).
+
+An empty file is a planned module, not a bug.
 
 ## Commands
 
@@ -25,13 +40,16 @@ Everything Python lives in `src/` (that is where `pyproject.toml` and the uv ven
 `eval/`, `scripts/` and `ruff.toml` sit at the repo root. `make help` lists all targets.
 
 ```bash
-make up            # create src/.env, uv sync, start Postgres/Redis/Qdrant/MinIO/Phoenix, wait for healthchecks
+make up            # create src/.env, uv sync, start Postgres/Redis/Qdrant/MinIO/Phoenix + worker container, wait for healthchecks
 make migrate       # alembic upgrade head
 make test          # full suite
 make lint          # ruff over src/, tests/, eval/, scripts/
 make api           # uvicorn on http://localhost:8000 (reload when WORKBOOKLM_DEBUG=true)
 make revision name=add_notebooks   # autogenerate a migration from the ORM models
 make down          # stop containers, keep volumes;  make nuke destroys volumes too
+make worker        # ingestion worker on the host (make up also starts one as a container)
+make web           # Next.js client on http://localhost:3000 (cd web && npm install, once)
+make eval          # score the eval dataset;  make compare base=a.json new=b.json gates it
 ```
 
 **Single test file — the `-c` flag is required:**
@@ -62,8 +80,8 @@ The docs are the design's source of truth and are ahead of the code.
 `rag/` imports no `fastapi`, no `sqlalchemy`, and nothing from `api/`, `workers/`, `services/` or
 `models/` — with one named exception, `services/llm/`, the shared LLM client (see Key seams). It takes plain Pydantic objects from `rag/schemas.py` and returns them; the caller owns
 all infrastructure. This is what lets `eval/`, `scripts/` and an API route exercise the identical
-retrieval code, so an offline quality number describes production. `workers/` is the only place
-`rag/` meets infrastructure. Never pass an ORM object across the `rag/` boundary — map it in the
+retrieval code, so an offline quality number describes production. `rag/` meets infrastructure
+only in its callers — `workers/` on the write path, `services/rag_answers.py` on the read path. Never pass an ORM object across the `rag/` boundary — map it in the
 caller.
 
 The line for new data: `rag/` may own *knowledge* stores (vectors, later the graph) because their
@@ -172,7 +190,8 @@ Written today: `LoaderProtocol` (`rag/ingestion/loaders/base.py`), `ChunkerProto
 (`rag/ingestion/chunkers/base.py`), `RerankerProtocol` (`rag/retrieval/reranker.py`),
 `QueryCondenserProtocol` (`rag/retrieval/query_condenser.py`),
 `QueryRewriterProtocol` (`rag/retrieval/query_rewriter.py`), `IdentityVerifier`
-(`services/identity.py`) and `UsageSink` (`services/llm/usage.py`). There is **no** `ObjectStorageProtocol`
+(`services/identity.py`), `UsageSink` (`services/llm/usage.py`) and `AnswerEngineProtocol`
+(`services/chat_answers.py`). There is **no** `ObjectStorageProtocol`
 — object storage is one concrete boto3 class (`services/storage.py`), because MinIO and S3 differ by
 an endpoint setting rather than by behavior.
 
@@ -193,6 +212,9 @@ selector/`dependencies.py`, never a branch in a route handler.
   UUIDs via SQLAlchemy's dialect-aware `Uuid`. The unit suite runs on in-memory SQLite
   (`tests/conftest.py`) so it needs no Docker; Postgres-only behavior belongs in
   `tests/integration/`.
+- Queries live in `src/repo/`. Every method flushes and never commits — the handler commits once,
+  so a write and its `admin_actions` row land in one transaction — and "which rows are mine"
+  arrives as a `Select` built in `api/auth.py` — the repo never decides ownership itself.
 - Review autogenerated migrations before committing — `src/alembic/versions/` is excluded from ruff.
 
 ## Conventions

@@ -1,10 +1,12 @@
 # WorkbookLM — Architecture Detail Document
 
-> **Version:** 1.16
+> **Version:** 1.18
 > **Author:** Nguyen Quang Thao
 > **Date:** September 2026
 > **Parent Document:** WorkbookLM Project Proposal v1.1
 > **Status:** Living Document
+
+> **Changelog v1.18** — Brought back in line with the code. §3 is the real tree: `common/`, `repo/`, `services/llm/`, `services/sources.py`, `services/rag_answers.py`, `vector_store.py` (hybrid search and RRF live there — there is no `hybrid_search.py`), `sparse_encoder.py`, `cloudflare_embeddings.py`, `titler.py`, `loaders/markdown.py`, `routes/{me,chunks,usage}.py`, `eval/{corpus,latency,schemas}.py`, the `scripts/` that exist, and `web/` (Next.js). `storage.py` is one boto3 class, not a protocol. §4.1 describes the conversation tree of D40 — `chat_answers`, `chat_messages.parent_answer_id`/`depth`, `chat_sessions.active_answer_id`, citations and `llm_calls` keyed by `answer_id` — instead of the flat `position`/`role` table. §5.2: `RetrievalPipeline` is plain async code, not a LangGraph `StateGraph` (D5 amended). §6.1: routes are served at the root, not under `/api/v1`; `PATCH /notebooks/{id}` is listed; summary and deep-search are marked unimplemented. §6.2: the `answered`/`done` events carry `answer_id`. Decision log: D40 added, D35/D36 put in order, D43 (the web proxy) and D44 (the identity switch lives in the web client) recorded.
 
 > **Changelog v1.17** — The `/admin/*` routes exist (§6.1–6.2): `GET /admin/users`, `PATCH /admin/users/{id}`, `GET /admin/notebooks`, `GET /admin/usage`, `GET /admin/audit`, in `api/routes/admin.py` over `repo/admin.py`. `PATCH` goes through `api.auth.change_user`, which refuses self-modification and the last active admin's removal and writes one `admin_actions` row per changed field. `/admin/usage` nests its totals under `totals` like the other usage reports, and its groups carry `label` rather than `email`. `LlmUsageReader` gains `by_user` and `by_model`. The web UI adds an `/admin` area and a User ⇄ Admin switch between two `dev:` tokens (real sign-in is still to come). `cost_tracking_enabled` remains unimplemented.
 
@@ -88,137 +90,156 @@ Firebase is the one external dependency that is **not** substitutable by configu
 
 ```
 workbooklm/
-├── docker-compose.yml              # PostgreSQL, Redis, Qdrant, MinIO, Ollama (+ Neo4j in Phase 8)
-├── alembic/                        # Database migrations
-│   ├── alembic.ini
-│   └── versions/
+├── Makefile                        # up · migrate · api · worker · web · test · lint · eval · compare
+├── ruff.toml
+├── docker/
+│   ├── docker-compose-dev.yaml     # PostgreSQL, Redis, Qdrant, MinIO, Phoenix, worker (+ Neo4j in Phase 8)
+│   └── worker.Dockerfile
 │
-├── src/
-│   ├── config.py                   # Pydantic Settings — single source of truth
+├── src/                            # the Python project: pyproject.toml, uv venv, .env
+│   ├── config.py                   # Pydantic Settings — single source of truth, the only env reader
+│   ├── main.py                     # uvicorn entry point
+│   ├── alembic.ini
+│   ├── alembic/                    # env.py takes the DSN from Settings; versions/ excluded from ruff
 │   │
-│   ├── models/                     # SQLAlchemy ORM models (shared across layers)
-│   │   ├── __init__.py
-│   │   ├── base.py                 # DeclarativeBase, common mixins (TimestampMixin)
-│   │   ├── user.py                 # User, UserRole enum ('user' | 'admin')
+│   ├── common/                     # process-wide plumbing, imported by every entry point
+│   │   ├── logging.py              # structlog configuration
+│   │   ├── tracing.py              # Phoenix/OpenInference setup, operation_span, trace_session (D36, D39)
+│   │   └── pagination.py           # Page[T] + page/page_size params
+│   │
+│   ├── models/                     # SQLAlchemy ORM models — never imported by rag/
+│   │   ├── __init__.py             # imports every model so Alembic sees Base.metadata whole
+│   │   ├── base.py                 # DeclarativeBase, naming convention, TimestampMixin
+│   │   ├── user.py                 # User, UserRole ('user' | 'admin')
 │   │   ├── admin_action.py         # AdminAction — the cross-user audit trail
 │   │   ├── notebook.py             # Notebook (owned: user_id FK)
-│   │   ├── source.py               # Source, SourceStatus enum
-│   │   ├── ingestion_job.py        # IngestionJob, JobStatus enum
-│   │   └── chat.py                 # ChatSession, ChatMessage, ChatCitation, ChatCitationChunk
+│   │   ├── source.py               # Source, SourceType, SourceStatus, EXTENSION_TO_SOURCE_TYPE
+│   │   ├── ingestion_job.py        # IngestionJob — one row per attempt (D26)
+│   │   ├── chat.py                 # ChatSession, ChatMessage, ChatAnswer, ChatCitation, ChatCitationChunk (D40)
+│   │   └── llm_call.py             # LlmCall — the cost ledger (§8.3)
 │   │
-│   ├── services/                   # Thin infra wrappers (no business logic)
+│   ├── repo/                       # queries over models/: flush, never commit; scope arrives from api.auth
+│   │   ├── notebooks.py · sources.py · ingestion_job.py
+│   │   ├── chat.py                 # sessions, the question tree, answers, citations, branch_to/load_history
+│   │   ├── llm_calls.py            # ledger writes + LlmUsageReader (notebook, account, admin reports)
+│   │   └── admin.py                # cross-account reads behind /admin/*
+│   │
+│   ├── services/                   # infra wrappers and the application services built on them
+│   │   ├── database.py             # async engine + sessionmaker, connect/close/ping
+│   │   ├── storage.py              # one boto3 class for MinIO and S3 — no protocol (an endpoint differs, not behavior)
+│   │   ├── queue.py                # ARQ enqueue
+│   │   ├── identity.py             # IdentityVerifier protocol + Firebase/dev verifiers
+│   │   ├── sources.py              # SourceIntakeService: validate, hash/normalize, store, insert, enqueue
 │   │   ├── chat_stream.py          # Redis Stream per thread: publish, replay, TTL
-│   │   ├── chat_runner.py          # Owns in-flight answer tasks; drain/cancel on shutdown
-│   │   ├── chat_answers.py         # AnswerEngineProtocol + persistence around a run
-│   │   ├── __init__.py
-│   │   ├── database.py             # async engine, sessionmaker, get_db dependency
-│   │   ├── storage.py              # ObjectStorage protocol + MinIO/S3/FS implementations
-│   │   ├── identity.py             # IdentityVerifier protocol + Firebase/dev implementations
-│   │   └── queue.py                # ARQ job enqueue helpers
+│   │   ├── chat_runner.py          # owns in-flight answer tasks; drain/cancel on shutdown
+│   │   ├── chat_answers.py         # AnswerEngineProtocol + the event sequence and persistence around a run
+│   │   ├── rag_answers.py          # RagAnswerEngine: retrieval → generation → verification behind the gateway
+│   │   ├── answer_timings.py       # per-stage timings of one answer, logged once
+│   │   └── llm/                    # the one door to a model — a leaf rag/ may import (D27)
+│   │       ├── client.py           # LLMClient: ainvoke/astream, timed, priced, recorded
+│   │       ├── embeddings.py       # MeteredEmbeddingService (D42)
+│   │       ├── factory.py          # Settings → chat model; provider quirks live here
+│   │       ├── pricing.py          # USD per 1M tokens + PRICING_VERSION (D15)
+│   │       ├── schemas.py          # LLMUsage
+│   │       └── usage.py            # UsageSink protocol + ListUsageSink
 │   │
 │   ├── rag/                        # ◆ Core engine — ZERO web-framework imports
-│   │   ├── __init__.py
+│   │   ├── schemas.py              # Pydantic I/O boundary + RAGError hierarchy
 │   │   │
 │   │   ├── ingestion/
-│   │   │   ├── __init__.py
-│   │   │   ├── service.py          # IngestionService: orchestrates load → chunk → embed → upsert
+│   │   │   ├── service.py          # IngestionService: load → chunk → embed → upsert
 │   │   │   ├── loaders/
-│   │   │   │   ├── __init__.py
 │   │   │   │   ├── base.py         # LoaderProtocol
-│   │   │   │   ├── pdf_loader.py   # PyMuPDF-based, heading + table aware
-│   │   │   │   ├── web_loader.py   # Fetch + trafilatura boilerplate strip
-│   │   │   │   └── text_loader.py  # Plain text with encoding detection
+│   │   │   │   ├── pdf_loader.py   # pymupdf4llm → Markdown → blocks
+│   │   │   │   ├── web_loader.py   # fetch() (manual/crawl4ai/jina, D25) + load() of the archive
+│   │   │   │   ├── text_loader.py  # plain text and Markdown, encoding detection
+│   │   │   │   └── markdown.py     # Markdown → ContentBlocks, shared by the three loaders
 │   │   │   └── chunkers/
-│   │   │       ├── __init__.py
-│   │   │       ├── base.py         # ChunkerProtocol
-│   │   │       ├── structural.py   # Heading-aware, tables atomic (PDF + web)
-│   │   │       ├── recursive.py    # Recursive character/token splitter
+│   │   │       ├── base.py         # ChunkerProtocol, validate_chunk
+│   │   │       ├── structural.py   # heading-aware, tables atomic (pdf + web)
+│   │   │       ├── recursive.py    # recursive token splitter (text, and the baseline)
 │   │   │       ├── table.py        # split_table: row-wise, header repeated (helper, D30)
-│   │   │       └── semantic.py     # Embedding-similarity boundary detection
+│   │   │       └── semantic.py     # (empty) embedding-similarity boundaries — planned
 │   │   │
 │   │   ├── retrieval/
-│   │   │   ├── __init__.py
-│   │   │   ├── pipeline.py         # RetrievalPipeline: rewrite → search → fuse → rerank
-│   │   │   ├── query_condenser.py  # Follow-up + chat history → standalone question
-│   │   │   ├── query_rewriter.py   # HyDE, multi-query expansion
-│   │   │   ├── hybrid_search.py    # Qdrant dense + sparse search, RRF fusion
-│   │   │   ├── reranker.py         # RerankerProtocol + Cohere/bge implementations
-│   │   │   └── embeddings.py       # EmbeddingService: embed text → vector
-│   │   │
-│   │   ├── graph/                  # ◇ PHASE 8 — planned, not yet implemented
-│   │   │   ├── __init__.py
-│   │   │   ├── schema.py           # Node labels, relationship types, Pydantic Entity/Relation models
-│   │   │   ├── extractor.py        # GraphExtractor: chunk → entities + relations (LLM structured output)
-│   │   │   ├── resolver.py         # EntityResolver: normalize + embed + merge near-duplicate entities
-│   │   │   ├── store.py            # GraphStoreProtocol + Neo4jGraphStore (async driver, MERGE upserts)
-│   │   │   ├── community.py        # CommunityBuilder: GDS Leiden + LLM community summaries
-│   │   │   ├── retriever.py        # GraphRetriever: local / global / hybrid retrieval modes
-│   │   │   └── prompts/
-│   │   │       ├── extraction.py   # Entity + relationship extraction prompt
-│   │   │       └── community.py    # Community summarization prompt
+│   │   │   ├── pipeline.py         # RetrievalPipeline: condense → rewrite → search → fuse → rerank → truncate
+│   │   │   ├── query_condenser.py  # QueryCondenserProtocol + LLM condenser (D28)
+│   │   │   ├── query_rewriter.py   # QueryRewriterProtocol: HyDE, multi-query
+│   │   │   ├── vector_store.py     # Qdrant: per-embedding collections, hybrid dense+sparse + RRF, _scope_filter (D29, D38)
+│   │   │   ├── sparse_encoder.py   # local BM25 vectors for the sparse leg
+│   │   │   ├── embeddings.py       # EmbeddingService + embedding fingerprint
+│   │   │   ├── cloudflare_embeddings.py  # Workers AI over httpx (D38)
+│   │   │   └── reranker.py         # RerankerProtocol only — no implementation yet
 │   │   │
 │   │   ├── generation/
-│   │   │   ├── __init__.py
-│   │   │   ├── service.py          # GenerationService: prompt → LLM → structured output
-│   │   │   ├── verifier.py         # CitationVerifier: claim ↔ chunk grounding check
-│   │   │   ├── summarizer.py       # Map-reduce / hierarchical notebook summarization
-│   │   │   └── prompts/
-│   │   │       ├── qa_system.py    # System prompt for grounded Q&A
-│   │   │       ├── qa_citation.py  # Citation output format instructions
-│   │   │       ├── summary.py      # Summarization prompts (map + reduce)
-│   │   │       ├── hyde.py         # HyDE hypothetical document prompt
-│   │   │       ├── multi_query.py  # Multi-query expansion prompt
-│   │   │       └── condense.py     # Follow-up → standalone question prompt
+│   │   │   ├── service.py          # GenerationService: one streamed call, [n] markers → citations
+│   │   │   ├── verifier.py         # CitationVerifier: claim ↔ chunk embedding similarity (D6)
+│   │   │   ├── titler.py           # session title from the first answered question (D37)
+│   │   │   ├── summarizer.py       # (empty) map-reduce notebook summary — planned
+│   │   │   └── prompts/            # qa_system · qa_citation · condense · hyde · multi_query · title · summary (empty)
 │   │   │
-│   │   └── schemas.py              # Pydantic models for rag/ I/O boundaries
-│   │                                 (Chunk, RetrievalResult, CitedAnswer, etc.)
+│   │   └── graph/                  # ◇ PHASE 8 — planned, not yet created
+│   │       ├── schema.py · extractor.py · resolver.py · store.py
+│   │       ├── community.py · retriever.py
+│   │       └── prompts/            # extraction · community
 │   │
 │   ├── workers/
-│   │   ├── __init__.py
-│   │   ├── ingestion_worker.py     # ARQ worker: pick job → call IngestionService → update DB
-│   │   ├── graph_worker.py         # ◇ PHASE 8 — build graph for a processed source
-│   │   └── settings.py             # ARQ WorkerSettings (concurrency, retry, timeouts)
+│   │   ├── ingestion_worker.py     # ARQ task: pick job → IngestionService → update DB, ledger rows
+│   │   ├── settings.py             # WorkerSettings (concurrency, retry, timeouts), startup/shutdown
+│   │   └── graph_worker.py         # ◇ PHASE 8 — build graph for a processed source
 │   │
 │   └── api/
-│       ├── __init__.py
-│       ├── app.py                  # FastAPI app factory, lifespan, CORS, middleware
-│       ├── auth.py                  # current_user, require_admin, owned_notebook, audit helper
-│       ├── dependencies.py         # Dependency injection: get_db, get_rag_services, etc.
+│       ├── app.py                  # create_app(settings), lifespan, error handlers, routers
+│       ├── auth.py                 # current_user, require_admin, owned_notebook, change_user, audit helper
+│       ├── dependencies.py         # DI wiring + MANAGED_CLIENTS
+│       ├── errors.py               # ApiError + every error code
 │       └── routes/
-│           ├── __init__.py
+│           ├── health.py           # GET /health (dependency checks), GET /live
+│           ├── me.py               # GET /me
+│           ├── notebooks.py        # create, list, get, rename (PATCH), delete
+│           ├── sources.py          # upload, add-url, list, status, get, download, delete, reingest
+│           ├── chunks.py           # GET /notebooks/{id}/chunks?ids=…
+│           ├── chat.py             # sessions, messages, POST /chat, retry, edit, branch switches, thread SSE, stop
+│           ├── usage.py            # GET /notebooks/{id}/usage, GET /me/usage
 │           ├── admin.py            # /admin/* — users, notebooks, usage, audit log
-│           ├── notebooks.py        # CRUD: create, list, get, delete notebook
-│           ├── sources.py          # Upload, list, get, status, delete, re-ingest
-│           ├── chat.py             # Sessions CRUD, GET history + citations, cited-sources; POST /chat (SSE) *(planned)*
-│           ├── summary.py          # POST /summary (SSE streaming)
-│           ├── graph.py            # ◇ PHASE 8 — graph status, subgraph query, entity lookup
-│           └── health.py           # GET /health (dependency checks), GET /live
+│           ├── summary.py          # (empty) POST /summary — planned
+│           └── graph.py            # ◇ PHASE 8 — graph status, subgraph query, entity lookup
 │
-├── eval/
+├── eval/                           # run as `uv run --project src python -m eval.<module>`
 │   ├── dataset/
-│   │   └── qa_pairs.jsonl          # Ground-truth Q&A pairs with source_chunk_ids
+│   │   ├── qa_pairs.jsonl          # ground truth anchored to character spans, not chunk ids
+│   │   └── corpus/                 # the frozen documents those spans point into
 │   ├── metrics/
-│   │   ├── retrieval.py            # precision@k, recall@k, MRR
-│   │   └── faithfulness.py         # Citation faithfulness (LLM-as-judge + NLI)
-│   ├── run_eval.py                 # CLI entrypoint: run full eval suite
-│   └── compare.py                  # Compare two eval result sets
+│   │   ├── retrieval.py            # precision@k, recall@k, hit@k, MRR, nDCG@k
+│   │   ├── resolve.py              # evidence spans → which retrieved chunk covers which span
+│   │   └── faithfulness.py         # (empty) LLM-as-judge — planned; no judge/ yet
+│   ├── corpus.py                   # corpus manifest check
+│   ├── schemas.py                  # dataset entry + result file formats
+│   ├── run_eval.py                 # score the dataset → one result JSON in results/
+│   ├── compare.py                  # paired bootstrap CIs + the §9 regression gates
+│   └── latency.py                  # p50/p95 per stage of whole answers
 │
-├── scripts/
-│   ├── ingest_cli.py               # CLI ingestion (bypasses API, calls rag/ directly)
-│   ├── query_cli.py                # CLI query (bypasses API, calls rag/ directly)
-│   └── seed_eval.py                # Seed eval dataset from annotated documents
+├── scripts/                        # CLIs that call rag/ directly
+│   ├── query_cli.py                # one retrieval, ranked chunks printed
+│   ├── latency_cli.py              # whole-answer latency per stage
+│   ├── reembed_cli.py              # re-enqueue sources after an embedding switch (D38)
+│   ├── ingest_cli.py               # (empty) — planned
+│   └── seed_eval.py                # (empty) — planned
 │
 ├── tests/
-│   ├── unit/
-│   │   ├── rag/                    # Unit tests for chunkers, loaders, rewriter, verifier
-│   │   └── api/                    # Route handler tests with mocked rag/ services
-│   ├── integration/
-│   │   ├── test_ingestion_e2e.py   # Full ingestion: upload → queue → worker → Qdrant
-│   │   └── test_retrieval_e2e.py   # Full retrieval: query → pipeline → cited answer
-│   └── conftest.py                 # Fixtures: test DB, test Qdrant, test Redis
+│   ├── conftest.py                 # in-memory SQLite, dev-token helpers, tracing forced off
+│   ├── unit/                       # api · common · eval · models · rag · repo · services · workers
+│   └── integration/                # real Postgres/Qdrant/MinIO/Redis; each file skips when its dependency is down
 │
-└── README.md
+├── web/                            # Next.js 16 · React 19 · Tailwind 4 test client (D43)
+│   ├── app/                        # /, /notebooks/[id], /usage, /admin/*, api/[...path] proxy
+│   ├── components/                 # chat panel, sources panel, source viewer, admin tables…
+│   └── lib/                        # API client, SSE thread store, token store (D44)
+│
+└── docs/                           # this document and its siblings; superpowers/ holds specs and plans
 ```
+
+An `(empty)` file is a planned module, not a bug. Everything Python lives under `src/`; `eval/`, `scripts/` and `tests/` sit at the repo root and import from it through `pythonpath = ["."]`.
 
 ### 3.1 Dependency Rule (Enforced)
 
@@ -234,12 +255,21 @@ src/models/ →  imports: sqlalchemy
 src/api/    →  imports: src/rag/, src/models/, src/services/
               NEVER imported by: src/rag/
 
-src/workers/→  imports: src/rag/, src/models/, src/services/
+src/workers/→  imports: src/rag/, src/models/, src/services/, src/repo/, src/common/
               NEVER imported by: src/rag/, src/api/
 
-eval/       →  imports: src/rag/ directly (no API, no DB)
-scripts/    →  imports: src/rag/ directly (no API, no DB)
+src/repo/   →  imports: sqlalchemy, src/models/, api.dependencies.SessionDep (for the Annotated DI alias)
+              NEVER imported by: src/rag/
+
+src/common/ →  imports: structlog, opentelemetry/phoenix, src/config.py
+              NEVER imported by: src/rag/ (tracing reaches the engine by instrumentation, D36)
+
+eval/       →  imports: src/rag/, src/services/llm/, src/config.py, src/common/tracing.py (no API, no DB)
+scripts/    →  imports: src/rag/ + config; reembed_cli.py also models/repo/services
+              (it re-enqueues rows); latency_cli.py builds the API's answer engine
 ```
+
+The engine-side column is what matters: `eval/` and `query_cli.py` exercise retrieval with no web server and no database. The two scripts that reach further are operational tools that act on application state — re-enqueueing sources, timing the whole answer path — not measurements of `rag/`.
 
 The `rag/` boundary is strict. It takes plain Python objects (Pydantic models from `rag/schemas.py`) and returns plain Python objects. It never touches the database, never reads from object storage, never enqueues jobs. The caller (API route, worker, CLI script, eval harness) handles all infrastructure before calling into `rag/`.
 
@@ -365,39 +395,60 @@ A dedicated `url` column would be NULL for two of the three source types and wou
 
 #### chat_sessions
 
+A conversation is a **tree** (D40): a question hangs off the answer it was asked after, a question has one or more answers (retries), and an edited question is a sibling on the same parent (D41). The session holds one pointer into that tree; the transcript is the path from the root to it.
+
 | Column | Type | Constraints | Notes |
 |---|---|---|---|
 | id | UUID | PK, default uuid4 | |
-| notebook_id | UUID | FK → notebooks.id, NOT NULL | |
-| title | VARCHAR(255) | NULLABLE | Auto-generated from first message or user-set |
+| notebook_id | UUID | FK → notebooks.id, NOT NULL, ON DELETE CASCADE | No owner column of its own — ownership is inherited from the notebook (D18) |
+| title | VARCHAR(255) | NULLABLE | Written from the first answered question (D37) or set by the user |
+| active_answer_id | UUID | FK → chat_answers.id, NULLABLE, ON DELETE SET NULL, `use_alter` | Which branch is the conversation right now. One pointer rather than an `is_active` flag per answer, so "two branches active at once" is unrepresentable rather than merely forbidden. `use_alter` because session → answer → message → session is a cycle |
 | created_at | TIMESTAMP(tz) | NOT NULL, default now() | |
-| updated_at | TIMESTAMP(tz) | NOT NULL, auto-update | "Last active": bumped by every message appended to the session (`ChatRepository._append`) as well as by a rename, because the column's `onupdate` alone fires only when the session row itself is written. The session list is ordered by it, newest first |
+| updated_at | TIMESTAMP(tz) | NOT NULL, auto-update | "Last active": bumped by every question and answer appended to the session as well as by a rename, because the column's `onupdate` alone fires only when the session row itself is written. The session list is ordered by it, newest first |
+
+**Index:** `(notebook_id, updated_at)`.
 
 #### chat_messages
+
+Questions only. There is no `role` column and no assistant row (D40): a question has exactly one text, an answer has N, and forcing both into one table is what made branching hard.
 
 | Column | Type | Constraints | Notes |
 |---|---|---|---|
 | id | UUID | PK, default uuid4 | |
 | session_id | UUID | FK → chat_sessions.id, NOT NULL, ON DELETE CASCADE | |
-| position | INTEGER | NOT NULL, CHECK ≥ 1, UNIQUE(session_id, position) | The conversation's own order, and the sort key history uses. **Not** `created_at`: that defaults to `now()`, which in Postgres is the *transaction* timestamp, so a question and its answer written in one transaction are indistinguishable and `(created_at, id)` falls back to a random uuid4 — the turns come back shuffled |
-| role | ENUM('user','assistant') | NOT NULL | No `system`: the system prompt is built from configuration per call and is not part of a transcript |
-| content | TEXT | NOT NULL | Raw message text |
-| retrieved_chunks_json | JSONB | NULLABLE | Snapshot of everything retrieval returned, cited or not. The one JSON column here on purpose — diagnostic data a human reads while debugging a bad answer, never queried (D34) |
-| model_name | VARCHAR(100) | NULLABLE | Which LLM generated this response |
+| parent_answer_id | UUID | FK → chat_answers.id, NULLABLE, ON DELETE CASCADE, `use_alter`, indexed | The answer this question was asked after. NULL for a session's first question. Two questions with the same parent are edits of one another (D41) |
+| content | TEXT | NOT NULL | The question text |
+| depth | INTEGER | NOT NULL, CHECK ≥ 1 | Display only ("turn 3"). Not unique and not a sort key: two branches both have a depth 3. It replaced `position`, which was both the order and a uniqueness constraint and means nothing in a tree |
+| created_at / updated_at | TIMESTAMP(tz) | NOT NULL, default now() | `(created_at, id)` numbers a question's edits |
+
+**Index:** `(session_id, depth)`.
+
+#### chat_answers
+
+One attempt at answering one question. Retrying adds a row, never replaces one.
+
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| id | UUID | PK, default uuid4 | |
+| message_id | UUID | FK → chat_messages.id, NOT NULL, ON DELETE CASCADE | The question answered |
+| variant_index | INTEGER | NOT NULL, CHECK ≥ 1, UNIQUE(message_id, variant_index) | 1 for the first answer, 2 for the first retry. What the UI renders as `‹ 2/3 ›`, so it survives a reload independently of row order |
+| content | TEXT | NOT NULL | Raw answer text with `[n]` markers |
+| model_name | VARCHAR(100) | NULLABLE | Which LLM generated it |
 | stopped | BOOLEAN | NOT NULL, default false | True when the user pressed Stop. Without it a truncated answer is indistinguishable from a short one — which matters reading a transcript back, and when judging answer quality offline |
-| created_at | TIMESTAMP(tz) | NOT NULL, default now() | |
+| retrieved_chunks_json | JSONB | NULLABLE | Snapshot of everything retrieval returned, cited or not. The one JSON column here on purpose — diagnostic data a human reads while debugging a bad answer, never queried (D34) |
+| created_at / updated_at | TIMESTAMP(tz) | NOT NULL, default now() | The descent rule "go down to the tip" breaks ties on it |
 
 Citations are **not** a column on this table. See `chat_citations` below and D34.
 
 #### chat_citations
 
-One claim inside an assistant message.
+One claim inside an answer. It hangs off the answer, not the question, so two variants of one question keep their own citations (D40).
 
 | Column | Type | Constraints | Notes |
 |---|---|---|---|
 | id | UUID | PK, default uuid4 | |
-| message_id | UUID | FK → chat_messages.id, NOT NULL, ON DELETE CASCADE | |
-| ordinal | INTEGER | NOT NULL, CHECK ≥ 1, UNIQUE(message_id, ordinal) | The `[1]`, `[2]` marker in the answer text, so the numbering survives a reload independently of row order. Two citations numbered `[1]` in one answer is a rendering bug the database refuses |
+| answer_id | UUID | FK → chat_answers.id, NOT NULL, ON DELETE CASCADE | |
+| ordinal | INTEGER | NOT NULL, CHECK ≥ 1, UNIQUE(answer_id, ordinal) | The `[1]`, `[2]` marker in the answer text, so the numbering survives a reload independently of row order. Two citations numbered `[1]` in one answer is a rendering bug the database refuses |
 | claim | TEXT | NOT NULL | The specific factual claim |
 | confidence | FLOAT | NOT NULL, CHECK 0.0 ≤ x ≤ 1.0 | Verifier confidence |
 | verified | BOOLEAN | NOT NULL, default false | Did the verifier confirm support? |
@@ -416,15 +467,15 @@ The chunks supporting one claim — the join table every citation question group
 
 #### llm_calls
 
-The cost ledger. One row per attempted call to a text-generating model, written by whichever entry point made the call. Design rationale and the code path that produces these rows are in §8.3.
+The cost ledger. One row per attempted call to a chat model or an embedding model (D42), written by whichever entry point made the call. Design rationale and the code path that produces these rows are in §8.3.
 
 | Column | Type | Constraints | Notes |
 |---|---|---|---|
 | id | UUID | PK, default uuid4 | |
 | user_id | UUID | FK → users.id, NULLABLE, ON DELETE SET NULL | Who the spend is attributable to. Null for CLI and eval calls. SET NULL for the same reason as `notebook_id` — spend history outlives the account |
 | notebook_id | UUID | FK → notebooks.id, NULLABLE, ON DELETE SET NULL | Null for calls made outside a notebook (CLI, eval). Set null rather than cascade — spend history outlives the notebook it was spent on |
-| message_id | UUID | FK → chat_messages.id, NULLABLE, ON DELETE SET NULL | Set on the Q&A read path |
-| session_id | UUID | FK → chat_sessions.id, NULLABLE, ON DELETE SET NULL, indexed | The chat the call was spent in. Its own column rather than reached through `message_id`: a failed run has no message, yet its calls belong to the chat, and per-chat usage (`GET /notebooks/{id}/usage`) counts them |
+| answer_id | UUID | FK → chat_answers.id, NULLABLE, ON DELETE SET NULL | The answer the call was spent on — the *answer*, not the question, so every retry is its own bill (D40). Null for a run that failed before its answer row existed |
+| session_id | UUID | FK → chat_sessions.id, NULLABLE, ON DELETE SET NULL, indexed | The chat the call was spent in. Its own column rather than reached through `answer_id`: a failed run has no answer, yet its calls belong to the chat, and per-chat usage (`GET /notebooks/{id}/usage`) counts them |
 | job_id | UUID | FK → ingestion_jobs.id, NULLABLE, ON DELETE SET NULL | Set for calls made inside a worker job |
 | operation | VARCHAR(32) | NOT NULL | `condense_query` \| `query_rewrite` \| `hyde` \| `generate` \| `summarize` \| `title` \| `deep_search` \| `graph_extract` *(P8)* \| `judge` *(eval)* \| `embed_query` \| `embed_verify` \| `embed_documents` (D42) |
 | provider | VARCHAR(32) | NOT NULL | `openai` \| `anthropic` \| `ollama` |
@@ -741,9 +792,9 @@ class IngestionService:
 
 ### 5.2 Retrieval Pipeline (`src/rag/retrieval/`)
 
-#### RetrievalPipeline (LangGraph)
+#### RetrievalPipeline
 
-The retrieval pipeline is implemented as a LangGraph StateGraph with conditional edges. This makes each step independently testable and the flow visible in LangGraph Studio for debugging.
+`RetrievalPipeline.aretrieve` in `rag/retrieval/pipeline.py` is plain async code — one method calling one helper per stage — not a LangGraph `StateGraph` as first designed (D5, amended). Every stage is a `RetrievalConfig` field rather than a constructor flag, so `eval/` can run the same object under two configs and attribute the difference to one variable, and each stage is timed into `StageTimings`. Step-by-step visibility, the reason LangGraph was chosen, comes from Phoenix tracing instead (D36, D39). Reranking is a protocol with no implementation yet, so `rerank_strategy` must stay `"none"`; the pipeline raises on any other value rather than silently skipping the stage.
 
 ```
                 ┌────────────────┐
@@ -799,32 +850,40 @@ There is no filter stage after search. Scoping — the notebook always, a source
 
 #### Pipeline State
 
+There is no state object threaded through nodes. What a caller gets back is the `RetrievalResult`, which carries every intermediate a debugger or the eval harness needs:
+
 ```python
-class RetrievalState(TypedDict):
+class RetrievalResult(BaseModel):
+    chunks: list[ScoredChunk]          # after fusion, rerank and the final_top_k cut
     original_query: str
-    notebook_id: str
-    rewritten_queries: list[str]
-    search_results: list[ScoredChunk]     # After hybrid search + RRF
-    reranked_results: list[ScoredChunk]   # After cross-encoder
-    final_results: list[ScoredChunk]      # After the top-k cut
-    source_ids: list[str] | None          # Source subset, applied inside Qdrant (D29); None = all
+    standalone_query: str              # original_query made self-contained by the condenser
+    rewritten_query: list[str]         # what was actually searched for
     config: RetrievalConfig
+    timings: StageTimings              # condense / rewrite / embed / search / rerank ms
+    candidate_count: int               # candidates before rerank and the final cut
+    source_ids: list[uuid.UUID] | None = None   # subset applied inside Qdrant (D29); None = all
 ```
 
 #### RetrievalConfig
 
 ```python
 class RetrievalConfig(BaseModel):
-    condense_history_max_tokens: int = 2000  # cl100k budget of history to condense with; 0 = off
-    rewrite_strategy: Literal["hyde", "multi_query", "none"] = "hyde"
-    multi_query_count: int = 3            # Number of queries for multi_query strategy
-    dense_top_k: int = 20                 # Candidates from dense search per query
-    sparse_top_k: int = 20               # Candidates from sparse search per query
-    rrf_k: int = 60                       # RRF constant (standard default)
-    rerank_top_k: int = 5                 # Final chunks after reranking
-    rerank_model: str = "cohere"          # "cohere" or "bge"
-    score_threshold: float = 0.0          # Minimum rerank score to include
+    condense_history_max_tokens: int = 2000   # cl100k budget of history to condense with; 0 = off
+    rewrite_strategy: Literal["hyde", "multi-query", "none"] = "hyde"
+    multi_query_count: int = 3
+    dense_enabled: bool = True
+    dense_top_k: int = 10                     # candidates from dense search per query
+    sparse_enabled: bool = True
+    sparse_top_k: int = 10                    # candidates from sparse (BM25) search per query
+    fusion_strategy: Literal["rrf", "none"] = "rrf"   # "none" only valid with one leg enabled
+    rrf_k: int = 60
+    rerank_strategy: Literal["cohere", "bge", "none"] = "none"   # no reranker implemented yet
+    rerank_top_k: int = 5
+    rerank_threshold: float = 0.0
+    final_top_k: int = 10
 ```
+
+The defaults mirror `InferenceSettings`; the API and worker map settings onto this object, and `rag/` never reads configuration itself.
 
 #### Query Condensing
 
@@ -1029,7 +1088,7 @@ class WorkerSettings:
             timeout=settings.queue.job_timeout_seconds,  # 20
         ),
     ]
-    on_startup = startup      # opens Database, VectorStore, ObjectStorage into ctx
+    on_startup = startup      # opens Database, VectorStore, ObjectStorage (services/storage.py) into ctx
     on_shutdown = shutdown    # closes them
     redis_settings = QueueClient.get_redis_settings(settings.queue)
 ```
@@ -1183,7 +1242,7 @@ async def process_graph_job(ctx: dict, source_id: str, notebook_id: str) -> None
 
 Two files, split along the dependency rule: one turns a token into claims, the other turns claims into a decision.
 
-**`IdentityVerifier` protocol** — the same structural-protocol pattern as `ObjectStorageProtocol` and `RerankerProtocol`.
+**`IdentityVerifier` protocol** — the same structural-protocol pattern as `RerankerProtocol` and `UsageSink`. (Object storage deliberately has no protocol: MinIO and S3 differ by an endpoint, not by behavior.)
 
 ```python
 class VerifiedIdentity(BaseModel):
@@ -1260,7 +1319,7 @@ Proving that the caller owns a notebook therefore secures the entire subtree ben
 
 ### 6.1 Route Summary
 
-All routes are prefixed with `/api/v1`. Every route requires `Authorization: Bearer <firebase_id_token>` except `/health` and `/live` — a liveness probe that needs a token is not a liveness probe.
+Routes are served at the root — there is no `/api/v1` prefix in the code; the web client reaches them as `/api/<path>` through its proxy (D43), which strips `/api`. Every route requires `Authorization: Bearer <firebase_id_token>` except `/health` and `/live` — a liveness probe that needs a token is not a liveness probe.
 
 **There is no `/auth/login`, `/auth/callback`, `/auth/refresh` or `/auth/logout`.** Sign-in, token refresh and sign-out are client-side Firebase SDK operations. Their absence from this table is the fastest way to explain the design.
 
@@ -1270,6 +1329,7 @@ All routes are prefixed with `/api/v1`. Every route requires `Authorization: Bea
 | POST | `/notebooks` | any | Create a notebook (owned by the caller) | 201 + Notebook |
 | GET | `/notebooks` | any | List **the caller's** notebooks | 200 + Notebook[] |
 | GET | `/notebooks/{id}` | owner | Get notebook detail (with source summary) | 200 + NotebookDetail |
+| PATCH | `/notebooks/{id}` | owner | Rename / edit description; only the keys sent are changed, `{"description": null}` clears it | 200 + NotebookDetail |
 | DELETE | `/notebooks/{id}` | owner | Delete notebook + all sources + Qdrant collection + object-storage prefix, external stores first (D33) | 204 |
 | POST | `/notebooks/{id}/sources` | owner | Upload a document (multipart) | 202 + `{source_id, status}` |
 | POST | `/notebooks/{id}/add-url` | owner | Submit a URL as a source (JSON) | 202 + `{source_id, status}` |
@@ -1288,14 +1348,14 @@ All routes are prefixed with `/api/v1`. Every route requires `Authorization: Bea
 | DELETE | `/chat/threads/{id}` | owner | Stop an answer early; partial text is kept and the thread ends with `done` + `stopped: true` (D35) | 204 |
 | POST | `/notebooks/{id}/chat/sessions` | owner | Open a conversation (title optional — normally written from the first question) | 201 + ChatSession |
 | GET | `/notebooks/{id}/chat/sessions` | owner | List chat sessions, paged, newest first | 200 + Page[ChatSession] |
-| GET | `/chat/sessions/{id}/messages` | owner | Get the whole conversation in `position` order, citations nested in each message | 200 + Page[ChatMessage] |
+| GET | `/chat/sessions/{id}/messages` | owner | The active branch, root to `active_answer_id` (D40): questions and answers in order, each answer with its citations and `variant_index`/`variants`, each question with its edit siblings (D41) | 200 + Page[ChatMessage] |
 | PATCH | `/chat/sessions/{id}` | owner | Rename a conversation | 200 + ChatSession |
 | DELETE | `/chat/sessions/{id}` | owner | Delete a conversation; messages, citations and their chunks cascade in Postgres. Nothing to do in Qdrant or MinIO — a transcript owns no chunks and no bytes | 204 |
 | GET | `/notebooks/{id}/chat/cited-sources` | owner | Which sources the notebook's answers lean on, most cited first (D34) | 200 + Page[{source_id, times_cited}] |
 | GET | `/notebooks/{id}/chunks?ids=…` | owner | The passages behind a citation's chunk ids (1–20), read from Qdrant and scoped to the notebook inside it | 200 + `{items: Chunk[]}` |
-| POST | `/notebooks/{id}/summary` | owner | Generate notebook summary (SSE stream) | 200 + SSE stream |
-| POST | `/notebooks/{id}/deep-search` | owner | Search the web for sources | 200 + SearchResult[] |
-| POST | `/notebooks/{id}/deep-search/ingest` | owner | Ingest selected search results | 202 + Source[] |
+| POST | `/notebooks/{id}/summary` *(planned)* | owner | Generate notebook summary (SSE stream) — `routes/summary.py` and `summarizer.py` are empty | 200 + SSE stream |
+| POST | `/notebooks/{id}/deep-search` *(planned)* | owner | Search the web for sources | 200 + SearchResult[] |
+| POST | `/notebooks/{id}/deep-search/ingest` *(planned)* | owner | Ingest selected search results | 202 + Source[] |
 | GET | `/notebooks/{id}/usage` | owner | LLM token and cost totals for the notebook, by operation and by chat | 200 + NotebookUsageReport |
 | GET | `/me/usage` | user | The caller's LLM spend, by notebook (deleted notebooks in one `null` bucket) and by operation | 200 + AccountUsageReport |
 | GET | `/admin/users` | admin | List users with notebook and spend totals | 200 + AdminUser[] |
@@ -1303,7 +1363,7 @@ All routes are prefixed with `/api/v1`. Every route requires `Authorization: Bea
 | GET | `/admin/notebooks` | admin | All notebooks, with owner | 200 + AdminNotebook[] |
 | GET | `/admin/usage` | admin | System-wide cost, grouped by user, model, or operation | 200 + AdminUsageReport |
 | GET | `/admin/audit` | admin | The `admin_actions` log, filterable by admin and target | 200 + AdminAction[] |
-| GET | `/health` | **none** | Per-dependency health (Postgres, Qdrant, object storage) | 200 all up, 503 any down |
+| GET | `/health` | **none** | Per-dependency health — every client in `MANAGED_CLIENTS`: Postgres, Qdrant, object storage, the ARQ queue and the chat stream (both Redis) | 200 all up, 503 any down |
 | GET | `/live` | **none** | Liveness check — touches no dependency | 200 |
 | POST | `/notebooks/{id}/graph/build` *(Phase 8)* | owner | Enable graph + enqueue build for all processed sources | 202 + GraphBuildStatus |
 | GET | `/notebooks/{id}/graph/status` *(Phase 8)* | owner | Per-source graph build progress | 200 + GraphBuildStatus |
@@ -1444,7 +1504,7 @@ data: {"index": 1, "claim": "The system uses event-driven architecture", "source
 
 id: 1728044103120-0
 event: answered
-data: {"session_id": "uuid", "message_id": "uuid"}
+data: {"session_id": "uuid", "answer_id": "uuid"}
 
 id: 1728044103150-0
 event: title
@@ -1460,7 +1520,7 @@ data: {"index": 1, "claim": "The system uses event-driven architecture", "source
 
 id: 1728044103200-0
 event: done
-data: {"session_id": "uuid", "message_id": "uuid", "generation_time_ms": 3200, "model_name": "gpt-4o-mini", "chunks_used_count": 5}
+data: {"session_id": "uuid", "answer_id": "uuid", "generation_time_ms": 3200, "model_name": "gpt-4o-mini", "chunks_used_count": 5, "stopped": false}
 ```
 
 **The eight events.** A client that handles these handles every answer. A client
@@ -1472,10 +1532,10 @@ as unverified until `done`, then reloads the message with its scores.
 | `status` | `{"stage": "retrieving" \| "generating" \| "verifying"}` | Progress, for a UI that wants to say what is happening. Optional and repeatable; never required to appear |
 | `token` | `{"text": "..."}` | One piece of the answer. Concatenate in order; the text includes its own spacing |
 | `citation` | `{"index", "claim", "source_chunk_ids", "source_ids", "source_id", "confidence", "verified"}` | One claim and what supports it. `index` is the `[n]` marker in the answer text, and there is exactly one citation per marker — a marker two sentences use is one citation naming both. `source_ids` is parallel to `source_chunk_ids` (chunk *i* came from source *i*), because a claim can rest on chunks from two documents; `source_id` stays as the one thing to link to. Stored relationally (D34). `pending: true` means a `citation_verified` for this `index` follows, and `verified: false` means "not scored yet" until it does |
-| `answered` | `{"session_id", "message_id"}` | The text and the citations are final and persisted — sent after the last `citation`, before verification finishes. Not terminal, but a client may treat the answer as finished here: re-enable the composer, stop the typing indicator. A follow-up asked now sees this answer in its history. Exactly once per successful answer, before any `citation_verified` |
+| `answered` | `{"session_id", "answer_id"}` | The text and the citations are final and persisted — sent after the last `citation`, before verification finishes. Not terminal, but a client may treat the answer as finished here: re-enable the composer, stop the typing indicator. A follow-up asked now sees this answer in its history. Exactly once per successful answer, before any `citation_verified` |
 | `citation_verified` | the `citation` payload, with `confidence`/`verified` filled in and `pending: false` | Replaces the `citation` with the same `index`. The embeddings behind it were started while the answer streamed, so most land right after `answered`. The score is written to `chat_citations` before `done` |
 | `title` | `{"session_id", "title"}` | At most once per session: on the thread of the session's first answered question, right after `answered`, when the session had no title. The title is already persisted, so `GET /notebooks/{id}/chat/sessions` returns it too. Generated by one `title` LLM call made alongside the answer; if that call fails or takes longer than 10 s after the answer ends, the title is the question cut to 60 characters. Not sent when the session was created with a title, or renamed while the answer streamed (D37) |
-| `done` | `{"session_id", "message_id", "generation_time_ms", "model_name", "chunks_used_count", "stopped"}` | Terminal. The answer and its citation scores are persisted; `message_id` names a row `GET /chat/sessions/{id}/messages` will return. `stopped` is true when the user pressed Stop before the text was finished — the text is what had been generated by then. Stop pressed after `answered` ends the run with `stopped: false` and leaves unscored citations unverified. A failure after `answered` still ends in `done`, never `error` |
+| `done` | `{"session_id", "answer_id", "generation_time_ms", "model_name", "chunks_used_count", "stopped"}` | Terminal. The answer and its citation scores are persisted; `answer_id` names a `chat_answers` row that `GET /chat/sessions/{id}/messages` will return, nested under its question (D40). `stopped` is true when the user pressed Stop before the text was finished — the text is what had been generated by then. Stop pressed after `answered` ends the run with `stopped: false` and leaves unscored citations unverified. A failure after `answered` still ends in `done`, never `error` |
 | `error` | `{"message": "..."}` | Terminal. The run failed, was cancelled by a shutdown, or ended without completing |
 
 #### DELETE /chat/threads/{thread_id}
@@ -1499,7 +1559,7 @@ Between events the server sends SSE comment frames (`: keep-alive`) so idle
 connections and the proxies in front of them stay open. `EventSource` never surfaces
 them as events.
 
-#### POST /notebooks/{id}/deep-search
+#### POST /notebooks/{id}/deep-search *(planned — not implemented)*
 
 ```json
 {
@@ -1524,7 +1584,7 @@ them as events.
 }
 ```
 
-#### POST /notebooks/{id}/deep-search/ingest
+#### POST /notebooks/{id}/deep-search/ingest *(planned — not implemented)*
 
 ```json
 {
@@ -1847,80 +1907,20 @@ The rule that keeps it that way: **a route handler never reads `user.role` and n
 
 ### 7.1 Docker Compose (Development)
 
-```yaml
-services:
-  postgres:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_DB: workbooklm
-      POSTGRES_USER: workbooklm
-      POSTGRES_PASSWORD: localdev
-    ports: ["5432:5432"]
-    volumes: ["pgdata:/var/lib/postgresql/data"]
+`docker/docker-compose-dev.yaml`, driven by `make up` / `make down`. Every port and credential is read from `src/.env` with a default, so the containers and `Settings` read one file.
 
-  redis:
-    image: redis:7-alpine
-    ports: ["6379:6379"]
+| Service | Image | Ports | Notes |
+|---|---|---|---|
+| `postgres` | `postgres:17-alpine` | 5432 | Healthcheck `pg_isready` |
+| `redis` | `redis:7-alpine` | 6379 | `--appendonly yes` — the ARQ queue and the chat thread streams (D35) |
+| `qdrant` | `qdrant/qdrant:v1.12.4` | 6333 (REST + `/dashboard`), 6334 (gRPC) | `nofile` ulimit raised: one collection per notebook per embedding (D38) opens many files |
+| `minio` | `minio/minio` | 9000 (S3), 9001 (console) | |
+| `phoenix` | `arizephoenix/phoenix:version-19.21.0` | 6006 (UI + OTLP HTTP), 4317 (gRPC) | Tracing collector (D36); the app exports to it only when `WORKBOOKLM_TRACING__ENABLED=true` |
+| `worker` | built from `docker/worker.Dockerfile` | — | The ARQ ingestion worker, with hosts overridden to the compose service names. `make worker` runs the same thing on the host |
 
-  qdrant:
-    image: qdrant/qdrant:v1.12.0
-    ports: ["6333:6333", "6334:6334"]
-    volumes: ["qdrant_data:/qdrant/storage"]
+There is **no `api` container and no Ollama container**: `make api` runs uvicorn on the host with reload, and Ollama (when it is the embedding or LLM provider) is expected on the host at `localhost:11434`. The web client runs with `make web`. Packaging the API and the web client for production is Phase 7 work.
 
-  minio:
-    image: minio/minio:latest
-    command: server /data --console-address ":9001"
-    environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
-    ports: ["9000:9000", "9001:9001"]
-    volumes: ["minio_data:/data"]
-
-  # ── Phase 8 (planned) ──────────────────────────────────────
-  neo4j:
-    image: neo4j:5-community
-    environment:
-      NEO4J_AUTH: neo4j/localdev
-      NEO4J_PLUGINS: '["apoc","graph-data-science"]'
-      NEO4J_dbms_memory_heap_max__size: 2G
-    ports: ["7474:7474", "7687:7687"]   # Browser UI, Bolt
-    volumes: ["neo4j_data:/data"]
-  # ───────────────────────────────────────────────────────────
-
-  ollama:
-    image: ollama/ollama:latest
-    ports: ["11434:11434"]
-    volumes: ["ollama_data:/root/.ollama"]
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
-
-  api:
-    build: .
-    command: uvicorn src.api.app:create_app --host 0.0.0.0 --port 8000 --factory
-    ports: ["8000:8000"]
-    env_file: .env
-    depends_on: [postgres, redis, qdrant, minio, ollama]
-
-  worker:
-    build: .
-    command: arq src.workers.settings.WorkerSettings
-    env_file: .env
-    depends_on: [postgres, redis, qdrant, minio, ollama]
-
-volumes:
-  pgdata:
-  qdrant_data:
-  minio_data:
-  ollama_data:
-  neo4j_data:      # Phase 8
-```
-
-Note that `api` and `worker` gain `neo4j` in `depends_on` when Phase 8 lands, but neither becomes hard-dependent on it at runtime — `/health` reports Neo4j separately and a graph outage degrades to vector-only retrieval rather than failing the service.
+Phase 8 adds `neo4j:5-community` (7474 browser, 7687 Bolt, `apoc` + `graph-data-science` plugins). Neither the API nor the worker becomes hard-dependent on it at runtime — `/health` reports Neo4j separately and a graph outage degrades to vector-only retrieval rather than failing the service.
 
 ### 7.2 Configuration (`src/config.py`)
 
@@ -1946,12 +1946,20 @@ class Settings(BaseSettings):
     qdrant:    QdrantSettings     # host/port/grpc_port/use_tls/api_key/collection_prefix + .url
     queue:     QueueSettings      # Redis host/port/db/password, max_tries,
                                   # retry_delay_seconds, job_timeout_seconds + .dsn
-    embedding: EmbeddingSettings  # provider/base_url/model/dimensions
-    llm:       LLMSettings        # provider/base_url/model/api_key/temperature/max_tokens
+    embedding: EmbeddingSettings  # provider (ollama|openai|cloudflare) + one credential block
+                                  # per provider; blank model/dimensions resolve from tables (D38)
+    sparse_embedding: SparseEmbeddingSettings   # local BM25 for the sparse leg
+    llm:       LLMSettings        # provider (openai|ollama; gemini declared, not built)/base_url/
+                                  # model/api_key/temperature/max_tokens
+    inference: InferenceSettings  # mirrors RetrievalConfig + GenerationConfig: condense, rewrite,
+                                  # dense/sparse/fusion/rerank knobs, max_context_tokens,
+                                  # history_turns, verify_citations, verification_threshold
+    chat:      ChatSettings       # thread_ttl_seconds, shutdown_grace_seconds, stop_grace_seconds (D35)
     storage:   StorageSettings    # endpoint/access_key/secret_key/bucket/region/presign_expires
     auth:      AuthSettings       # enabled/provider/firebase_*/bootstrap_admin_emails/...
     ingestion: IngestionSettings  # below
     logging:   LoggingSettings    # level/format/library_levels
+    tracing:   TracingSettings    # enabled/endpoint/project_name/api_key (D36, D39)
 ```
 
 A `dsn`/`url` is a computed property on the group that owns the parts, never a string in `.env`. One password with a `@` in it is all it takes for a hand-assembled DSN to become an afternoon; `quote_plus` in one property is the fix, applied everywhere by construction.
@@ -1963,13 +1971,12 @@ A `dsn`/`url` is a computed property on the group that owns the parts, never a s
 | `max_file_size_mb` | 50 | Configured in MB because that is the unit an operator thinks in; compared in bytes through the `max_file_size_bytes` property, because that is the unit a request arrives in |
 | `max_sources_per_notebook` | 50 | |
 | `allowed_source_types` | `["pdf", "text"]` | Narrows what the code already supports; it cannot widen it. `"web"` is absent by construction — it is produced by URL submission, never by an upload |
-| `fetch_method` *(planned)* | `"manual"` | Default retrieval method: `manual` \| `crawl4ai` \| `jina` (§5.1). A per-call argument overrides it |
-| `jina_base_url` *(planned)* | `https://r.jina.ai/` | Only read when the method is `jina` |
-| `jina_api_key` *(planned)* | `None` | Blank means the anonymous tier and its rate limit |
-| `fetch_timeout_seconds` *(planned)* | 15 | Total budget for one page fetch. `crawl4ai` needs a larger one than `manual` — a browser render is seconds, not milliseconds |
-| `max_fetch_size_mb` *(planned)* | 10 | Response body cap for a web source |
-| `max_fetch_redirects` *(planned)* | 5 | |
-| `fetch_user_agent` *(planned)* | `WorkbookLM/1.0` | Honest identification. A site that blocks it is a fetch failure to report, not something to disguise |
+| `fetch_method` | `"manual"` | Default retrieval method: `manual` \| `crawl4ai` \| `jina` (§5.1). A per-call argument overrides it |
+| `jina_api_key` | `None` | Blank means the anonymous tier and its rate limit. The reader URL is a constant in `web_loader.py`, not a setting |
+| `fetch_timeout_seconds` | 15 | Total budget for one page fetch. `crawl4ai` needs a larger one than `manual` — a browser render is seconds, not milliseconds |
+| `max_fetch_size_mb` | 10 | Response body cap for a web source |
+| `max_fetch_redirects` | 5 | |
+| `chunk_size` / `chunk_overlap` / `min_chunk_size` | 512 / 64 / 50 | Tokens, counted with `tokenizer` (`cl100k_base`); mapped onto `ChunkConfig` by the worker |
 
 The formats themselves — and the map from a filename to a `SourceType` — live beside the enum in `models/source.py`, not here: accepting an extension is only meaningful if a loader exists to read it, and that is a fact about the code rather than a knob for an operator.
 
@@ -2035,7 +2042,7 @@ The API layer catches `RAGError` subtypes and maps them to appropriate HTTP resp
 
 ### 8.3 Cost Accounting
 
-Every call to a text-generating model is recorded: what it cost, how long it took, and which step of the pipeline caused it. Without this, "the LLM bill is too high" cannot be answered with anything better than a guess about which operation is responsible, and the cost budget in `evaluation.md` §10 stays an estimate forever.
+Every call to a chat model — and, since D42, every embedding call — is recorded: what it cost, how long it took, and which step of the pipeline caused it. Without this, "the LLM bill is too high" cannot be answered with anything better than a guess about which operation is responsible, and the cost budget in `evaluation.md` §10 stays an estimate forever.
 
 **One door.** All LLM invocation goes through a single wrapper, `LLMClient` in `src/services/llm/`. Nothing else in the codebase touches a provider SDK or a LangChain chat model directly. That constraint is what makes coverage structural rather than a rule someone has to remember at each new call site — a component that forgets to report usage cannot exist, because it has no way to reach a model without the wrapper.
 
@@ -2115,13 +2122,13 @@ PRICING: dict[str, ModelPrice] = {
 
 Prices in `.env` would drift silently between environments and could not be unit-tested; in code they are reviewed, diffed, and pinned by `pricing_version` to the rows they produced, so a price change does not retroactively rewrite history. An unknown model produces `cost_usd = None` plus a warning log — token counts are still recorded, and the gap surfaces as `unpriced_calls` in the usage report instead of hiding behind a confidently wrong number. Local models are priced at zero explicitly, which is a different fact from "unknown" and is stored as one.
 
-**Attribution known up front travels on the record.** The entry point builds one `LLMClient` per request or job, and by then it already knows the notebook, so `notebook_id` is a constructor argument that `_emit` stamps on every `LLMUsage` and every `llm.call` log line. A record is therefore self-describing wherever it ends up — a log search, a sink shared by a multi-step agent — instead of being attributable only while it sits in the sink its request created. It goes on the constructor, not on `ainvoke`, so nothing inside `rag/` has to thread an id through calls it has no other use for. Linkage that exists only later — `message_id` is created when the answer is persisted, after the calls — is still added by the caller at write time.
+**Attribution known up front travels on the record.** The entry point builds one `LLMClient` per request or job, and by then it already knows the notebook, so `notebook_id` is a constructor argument that `_emit` stamps on every `LLMUsage` and every `llm.call` log line. A record is therefore self-describing wherever it ends up — a log search, a sink shared by a multi-step agent — instead of being attributable only while it sits in the sink its request created. It goes on the constructor, not on `ainvoke`, so nothing inside `rag/` has to thread an id through calls it has no other use for. Linkage that exists only later — `answer_id` is created when the answer is persisted, after the calls — is still added by the caller at write time.
 
 **Persistence belongs to the caller.** `rag/` may not import `sqlalchemy` (§3.1), so it never writes the ledger — it only produces `LLMUsage` objects and hands them to whatever sink the caller supplied. Each entry point owns the write:
 
 | Caller | When it persists | Ledger linkage |
 |---|---|---|
-| `POST /notebooks/{id}/chat` | Once the answer is committed and before `done` is sent, in a transaction of its own — usage metadata only arrives on the provider's final chunk. Every call of the run lands in one `ListUsageSink` on `AnswerRun.usage`: condense, rewrite/HyDE, generate and the session `title` (D37). A run that fails writes the calls it made with no message, since they were billed | `notebook_id` + `user_id` + `message_id` (null when the run failed) |
+| `POST /notebooks/{id}/chat` | Once the answer is committed and before `done` is sent, in a transaction of its own — usage metadata only arrives on the provider's final chunk. Every call of the run lands in one `ListUsageSink` on `AnswerRun.usage`: condense, rewrite/HyDE, generate and the session `title` (D37). A run that fails writes the calls it made with no answer, since they were billed | `notebook_id` + `user_id` + `session_id` + `answer_id` (null when the run failed) |
 | `POST /notebooks/{id}/summary` | On stream close | `notebook_id` |
 | Ingestion / graph worker | Once per attempt, after the attempt's outcome is committed — completed, retried or dead alike — in a transaction of its own. The ingest's embedding is one `embed_documents` row (D42) | `notebook_id` + `job_id` + `user_id` (the notebook's owner) |
 | `eval/`, `scripts/` | Never — neither may touch the database (§3.1). The eval harness aggregates usage into its run result file instead (`evaluation.md` §8.2) | — |
@@ -2191,7 +2198,7 @@ tests/
 | SQL injection | Prevented by SQLAlchemy ORM | No raw SQL queries anywhere |
 | Cypher injection *(Phase 8)* | All Cypher uses parameterized queries (`$notebook_id`, `$entities`); no string interpolation of user input, including entity names | Same rule; additionally never expose a raw-Cypher endpoint to clients |
 | Graph data isolation *(Phase 8)* | Every node carries `notebook_id`; every query is scoped by it, and the notebook is ownership-checked before the query runs (D18) | Unchanged — `user_id` scoping in Cypher would duplicate a check already made upstream |
-| CORS | Permissive in dev | Lock to specific frontend origin in production |
+| CORS | No `CORSMiddleware` at all — the web client is same-origin through its proxy (D43) | Add it, locked to the frontend origin, only if a browser ever calls the API directly |
 | Rate limiting | None | Add slowapi or a Redis-based limiter, keyed on `user.id` rather than IP — which auth is what makes possible |
 | Secrets | `.env` file (gitignored), including the Firebase service account path | Vault / cloud secrets manager. The service account JSON is the highest-value secret in the system — it is the only credential that can mint identity |
 | Cost ledger contents | `llm_calls` stores counts and money only — never prompt or completion text (§8.3) | Unchanged; the rule is what makes the ledger safe to export to a billing dashboard |
@@ -2248,9 +2255,9 @@ async def gate_node(state: PipelineState) -> PipelineState:
 ### 9.1 Upload & Ingest (Write Path)
 
 ```
-User uploads PDF via React UI
+User uploads a PDF in the web sources panel
   │
-  ├─ React: POST /api/v1/notebooks/{id}/sources (multipart)
+  ├─ Web: POST /notebooks/{id}/sources (multipart, through the proxy)
   │        Authorization: Bearer <firebase_id_token>
   │
   ├─ FastAPI route handler:
@@ -2266,7 +2273,7 @@ User uploads PDF via React UI
   │   ├─ Enqueue job → ARQ/Redis
   │   └─ Return 202 { source_id, status: "pending" }
   │
-  ├─ React: starts polling GET /api/v1/sources/{id} every 2s
+  ├─ Web: polls GET /notebooks/{id}/sources/status every 2s while in_progress
   │
   ├─ ARQ Worker picks up job:
   │   ├─ UPDATE source status → "processing"
@@ -2279,7 +2286,7 @@ User uploads PDF via React UI
   │   ├─ UPDATE source status → "processed", chunk_count = N
   │   └─ Clean up temp file
   │
-  └─ React: poll sees status "processed", updates source panel
+  └─ Web: poll sees status "processed", updates the sources panel
 ```
 
 **A URL source (`POST /notebooks/{id}/add-url`) differs in exactly four places.** The route validates and normalizes the URL instead of a file, hashes that string instead of bytes, and writes the row with `file_size_bytes = 0` and a `storage_key` that has no object behind it yet. The worker then does the write the upload path did before the commit: `WebLoader.fetch(url, method)` → `storage.put(storage_key, page.content)` → update `storage_key`, `file_size_bytes` and `metadata_json` → parse the archived file. Everything from `IngestionService.ingest()` onward — chunking, embedding, upsert, status, polling — is byte-for-byte the same code path.
@@ -2287,31 +2294,37 @@ User uploads PDF via React UI
 ### 9.2 Question & Answer (Read Path)
 
 ```
-User types question in React chat UI
+User types a question in the web chat panel
   │
-  ├─ React: POST /api/v1/notebooks/{id}/chat (Accept: text/event-stream)
+  ├─ Web: POST /notebooks/{id}/chat {message, session_id?, source_ids?}  (via the Next.js proxy, D43)
   │
-  ├─ FastAPI route handler:
-  │   ├─ Validate notebook exists
-  │   ├─ Load chat history from PostgreSQL (if session_id provided)
-  │   ├─ Create ListUsageSink() — collects every LLM call made below
-  │   ├─ Map chat history rows → list[ChatTurn] (answered turns only — see §6.2)
-  │   ├─ Call RetrievalPipeline.aretrieve(history=...):
-  │   │   ├─ QueryCondenser.acondense() → standalone question (skipped without history)
-  │   │   ├─ QueryRewriter.arewrite(standalone) → [hypothetical_doc] or [query1, query2, query3]
-  │   │   ├─ HybridSearch.search() per query → candidate chunks (dense + sparse + RRF)
-  │   │   ├─ Reranker.rerank(standalone) → top-k ranked chunks
-  │   │   └─ Return RetrievalResult
-  │   ├─ Call GenerationService.generate_answer(stream=True):
-  │   │   ├─ Build prompt: system + retrieved chunks + chat history + user query
-  │   │   ├─ Stream LLM tokens → yield SSE "token" events
-  │   │   ├─ Parse citations from structured output
-  │   │   ├─ CitationVerifier.verify() → flag unverified claims
-  │   │   └─ Yield SSE "citation" events + final "done" event
-  │   ├─ Persist ChatMessage to PostgreSQL (after stream completes)
-  │   └─ Batch-insert sink.records into llm_calls, linked to that message_id (§8.3)
+  ├─ FastAPI route handler (api/routes/chat.py):
+  │   ├─ owned_notebook → 404 if not the caller's; session must belong to this notebook
+  │   ├─ Insert the question (chat_messages, parent_answer_id = session.active_answer_id)
+  │   ├─ build_producer(...) → ChatRunner.start(thread_id, producer)
+  │   └─ 202 {thread_id, session_id}   ← the request ends here (D35)
   │
-  └─ React: renders tokens as they arrive, renders citation chips after "citation" events
+  ├─ ChatRunner._run (asyncio task in the API process, span "chat.answer", trace_session):
+  │   └─ each event the producer yields → XADD to the thread's Redis Stream
+  │
+  ├─ Producer (services/chat_answers.py) around RagAnswerEngine (services/rag_answers.py):
+  │   ├─ load_history → branch_to(parent) → answered turns only → list[ChatTurn]
+  │   ├─ One ListUsageSink + MeteredEmbeddingService for this answer (D42)
+  │   ├─ RetrievalPipeline.aretrieve(question, history, source_ids):
+  │   │   ├─ QueryCondenser → standalone question (skipped without history)
+  │   │   ├─ QueryRewriter → [hypothetical_doc] | [q1, q2, q3] | [question]
+  │   │   ├─ VectorStore hybrid search per query: dense + sparse, RRF, notebook filter on every leg
+  │   │   ├─ Reranker (rerank_strategy = "none" today — no implementation yet)
+  │   │   └─ RetrievalResult
+  │   ├─ Titler task started alongside (first question of an untitled session, D37)
+  │   ├─ GenerationService: one streamed call → "token" events → [n] markers → "citation" events (pending)
+  │   ├─ Persist chat_answers + chat_citations, move active_answer_id → "answered" (+ "title")
+  │   ├─ CitationVerifier scores each claim → "citation_verified", scores written
+  │   ├─ Insert sink.records into llm_calls (session_id, answer_id) in their own transaction (§8.3)
+  │   └─ "done" {answer_id, generation_time_ms, model_name, chunks_used_count, stopped}
+  │
+  └─ Web: GET /chat/threads/{thread_id}/events (SSE, Last-Event-ID to resume)
+          renders tokens as they arrive, citation chips on "citation", scores on "citation_verified"
 ```
 
 ### 9.3 Graph Build (Write Path) *(Phase 8 — planned)*
@@ -2344,7 +2357,7 @@ Source reaches status "processed" (end of §9.1)
   │   │   └─ LLM summarizes each community → Community.summary
   │   └─ UPDATE sources.graph_status → "completed", entity_count = N
   │
-  └─ React: graph panel becomes available for this notebook
+  └─ Web: graph panel becomes available for this notebook
 ```
 
 The critical property: **everything above runs after the source is already searchable.** A graph job that fails, times out, or is never enqueued leaves the system in exactly its Phase 1–7 state.
@@ -2404,9 +2417,9 @@ Key architectural decisions and their rationale, for interview reference.
 | D2 | PostgreSQL over SQLite for relational state | SQLite, MongoDB | PostgreSQL supports concurrent writes from API + worker processes, has JSONB for flexible metadata, and Alembic migrations work seamlessly. SQLite would block under concurrent access. |
 | D3 | MinIO over filesystem for object storage | Local filesystem, direct S3 | MinIO is S3-compatible (production path is a config change, not a code change), runs in Docker, and provides a web console for debugging. Filesystem works but doesn't simulate production behavior. |
 | D4 | Deterministic chunk point IDs (UUID5) | Random UUIDs, hash-based IDs | UUID5(namespace, source_id + chunk_index) ensures re-ingesting the same source overwrites existing points instead of creating duplicates. Critical for idempotent ingestion. |
-| D5 | LangGraph for retrieval pipeline | Plain async functions, LangChain LCEL | LangGraph gives named nodes and edges (visible in LangGraph Studio), conditional routing (skip rerank if <5 candidates), and state snapshots for debugging. LCEL is less transparent for multi-step flows. |
+| D5 | LangGraph for retrieval pipeline | Plain async functions, LangChain LCEL | LangGraph gives named nodes and edges (visible in LangGraph Studio), conditional routing (skip rerank if <5 candidates), and state snapshots for debugging. LCEL is less transparent for multi-step flows. **Amended (v1.18): not implemented this way.** `RetrievalPipeline` is plain async code with one helper per stage and every stage a `RetrievalConfig` field; it imports no `langgraph`. Stage switches as config gave eval its one-variable attribution without a graph runtime, and Phoenix tracing (D36, D39) supplies the step-by-step visibility LangGraph Studio was chosen for. Revisit if the pipeline gains real conditional routing (the Phase 8 graph leg is the likely trigger). |
 | D6 | Embedding similarity as default verification | LLM-as-judge only, skip verification | Fast enough for real-time (~50ms), zero cost, catches obvious hallucinations. LLM-as-judge is reserved for eval pipeline where accuracy matters more than latency. |
-| D7 | Per-notebook Qdrant collections | Single collection with payload filters | Stronger data isolation, simpler deletion (drop collection), no filter overhead on every search. Trade-off: more collections to manage, but at portfolio scale (≤20 notebooks) this is irrelevant. |
+| D7 | Per-notebook Qdrant collections | Single collection with payload filters | Stronger data isolation, simpler deletion (drop collection), no filter overhead on every search. Trade-off: more collections to manage, but at portfolio scale (≤20 notebooks) this is irrelevant. *Amended by D29 (every search also filters on `notebook_id`, so "no filter overhead" no longer holds) and D38 (one collection per notebook **per embedding**).* |
 | D8 | SSE over WebSockets for streaming (the transport; what it streams is decoupled from the request by D35) | WebSocket, long polling | SSE is simpler for unidirectional server→client streaming (which is all we need for LLM tokens). Native browser support via EventSource. WebSockets would be needed if we added collaborative features. |
 | D9 *(P8)* | Neo4j for the graph layer | ArangoDB, Memgraph, recursive CTEs on PostgreSQL, Qdrant payload filters | Neo4j gives native multi-hop traversal in Cypher plus the GDS library's Leiden implementation, which is the algorithmic core of global GraphRAG. Doing this on PostgreSQL means hand-rolling community detection and writing unreadable recursive CTEs; Memgraph is faster but has a thinner ecosystem to lean on for a solo build. |
 | D10 *(P8)* | Neo4j **alongside** Qdrant, not replacing it | Neo4j 5 native vector index for everything, Qdrant-only with payload graph emulation | Neo4j's vector index is capable but Qdrant's hybrid dense+sparse search with RRF is stronger, and it is already the tuned, evaluated path. Consolidating would trade a measured component for an unmeasured one to save one container. The two stores join on the deterministic chunk ID (D4). |
@@ -2434,13 +2447,16 @@ Key architectural decisions and their rationale, for interview reference.
 | D32 | Re-ingest trims leftovers **after** the upsert: `delete_source(..., from_index=len(chunks))` deletes the source's points with `chunk_index >= M` | Delete the whole source before upserting; fold `chunker`/`chunk_size` into the point ID; leave orphans for a periodic sweep | D4's point IDs overwrite only the indexes a new run produces, so switching chunkers silently leaves the old tail in Qdrant and search returns both strategies' chunks. Deleting everything first gives the same end state but opens a window where the source has no points at all, and if the embed-then-upsert fails the previous version is gone rather than intact. Changing the ID scheme would break D4's idempotency (enforced constraint 4). The delete reuses `_scope_filter`, so it is notebook-scoped the same way every search is. |
 | D33 | A delete writes the external stores **first** and commits the Postgres row **last** — `DELETE /notebooks/{id}` drops the Qdrant collection (D7) and `delete_prefix({notebook_id}/)`, `DELETE /sources/{id}` deletes the source's points through `_scope_filter` (D29) and `delete_prefix({notebook_id}/{source_id}/)`, then the row goes | Commit the row first and clean up after; clean up in a background job; leave it to a periodic sweep | The two failure modes are not symmetric. A row that outlives its blobs is a delete the client can simply repeat — both external deletes are no-ops on a store that holds nothing, so the retry converges — while blobs and points that outlive their row are unreachable: nothing left in Postgres names the collection or the prefix, and no request can ever reach them again. This is the delete-side mirror of the upload order in §4.3 (object first, row second) and is chosen for the same reason: never leave behind the half nobody can see. A background job or a sweep would need its own record of what to delete, which is the row that was just deleted. Cost: a failed external delete surfaces as a 500 on an otherwise valid request, and the notebook stays visible until the client retries. `tests/integration/test_notebook_cascade_e2e.py` and `test_source_cascade_e2e.py` prove the end state against a real Qdrant and MinIO — the first sweeps *every* collection for points stamped with the deleted notebook_id, the second checks the neighbouring source inside the same collection is untouched. |
 | D34 | Citations are **rows** — `chat_citations` (one per claim) plus `chat_citation_chunks` (one per supporting chunk, carrying `source_id`) — not a `citations_json` column as §4.1 originally specified | `citations_json` JSONB array of {claim, source_chunk_id, source_id, confidence}; one flat table repeating the claim per chunk; a JSON column plus a generated index | A JSON array serves exactly one access pattern: render the message it belongs to. Every other question about citations — which source is cited most, how often the verifier disagrees, which claims rest on a source since deleted — becomes a full scan with a parse per row, and no index helps. As rows it is a GROUP BY over an indexed column, which is what `GET /notebooks/{id}/chat/cited-sources` is. The flat single table was rejected because a claim stops being an entity with an id: editing or deleting one means matching on its text. `source_id` is a real FK, so ON DELETE SET NULL keeps the transcript honest when a document is removed; `chunk_id` is not, because chunks live in Qdrant. Cost: two extra tables, a two-level `selectinload` on the read path, and citations written in the same flush as their message (an answer whose citations failed to save renders as unsourced, which is worse than an error the caller can retry). `retrieved_chunks_json` stays JSON on purpose — it is the diagnostic snapshot of everything retrieved, read by a human, never queried. |
-| D36 | LLM **tracing** is Arize Phoenix over OTLP, instrumented globally at the entry point via OpenInference, with one explicit span per unit of work; off by default | Decorate `rag/` with a tracer; LangSmith; a hand-rolled span per stage; rely on the `llm_calls` ledger and structlog alone | The ledger answers "what did it cost?" and deliberately holds no prompt or completion text (§8.3), and structlog answers "what happened?"; neither can show the prompt a wrong answer came from, or where 9 seconds went across condense → rewrite → search → generate. OpenInference instruments `langchain_core` through a global callback handler, so **`rag/` needs no change at all** — no SDK import, no tracer argument, no decorator — which is exactly what the dependency rule (§3.1) exists to protect, and is why a decorator inside `rag/` was rejected: the first one someone forgot would make `eval/` and production diverge silently. LangSmith was rejected for being hosted-only for the feature set that matters here; self-hosted Phoenix keeps prompts, which are user documents, on the same machine as the rest of the data (§8.5). The explicit `chat.answer` / `ingest.source` spans exist because instrumentation alone yields four unrelated traces per answer with nothing saying they were one question — OpenTelemetry parents a span to whatever is current, so one block at the entry point groups them and stamps every log line in between. Off by default because an exporter retrying against a collector nobody is running is a cost with no benefit; `make up` starts one, and `WORKBOOKLM_TRACING__ENABLED=true` is the whole switch. Endpoint and key are passed as arguments, never read by `phoenix.otel` from its own environment variables, because `Settings` is the single reader of the environment (enforced constraint 2) and a second channel would be invisible to it. Cost: ~14 transitive OpenTelemetry packages, and the collector's own container. |
 | D35 | Chat is a **gateway**: `POST /chat` starts a run and returns a `thread_id`; the run writes events to a Redis Stream; `GET /chat/threads/{id}/events` is only a reader, and a disconnect cancels nothing | SSE response *is* the generation (the original design — stream tokens straight out of the POST, cancel the run when the client goes away); Pub/Sub instead of a Stream; a List; run the answer in an ARQ worker | Tying the run to the response means a phone that locks its screen throws away an answer already paid for, and a reconnect has nothing to reconnect *to*. Splitting them makes the failure recoverable: events live in Redis for `chat.thread_ttl_seconds`, and `Last-Event-ID` resumes exactly where the client stopped rendering. Pub/Sub was rejected for having no history — a two-second reconnect loses exactly the two seconds it was meant to recover — and a List for consuming entries, so two tabs on one thread would split the answer between them. An ARQ worker would survive an API restart, but makes chat unavailable whenever the worker is down and adds a hop to the first token; the run is an asyncio task in the API process instead, owned by `ChatRunner`, which holds a strong reference (a task nobody references can be garbage collected mid-run), always ends a thread with a terminal event, and on shutdown drains for `chat.shutdown_grace_seconds` before cancelling. **This supersedes the cancel-on-disconnect behaviour**: a client who asks and walks away still pays for the answer, bounded by the run itself. Stopping is therefore explicit — `DELETE /chat/threads/{id}` — and cooperative: the producer is asked to wind up, persists what it has and sends `done` with `stopped: true`, because `task.cancel()` cannot save the text the user pressed Stop to keep. Forced cancellation remains the fallback for a run that will not honour the signal. |
+| D36 | LLM **tracing** is Arize Phoenix over OTLP, instrumented globally at the entry point via OpenInference, with one explicit span per unit of work; off by default | Decorate `rag/` with a tracer; LangSmith; a hand-rolled span per stage; rely on the `llm_calls` ledger and structlog alone | The ledger answers "what did it cost?" and deliberately holds no prompt or completion text (§8.3), and structlog answers "what happened?"; neither can show the prompt a wrong answer came from, or where 9 seconds went across condense → rewrite → search → generate. OpenInference instruments `langchain_core` through a global callback handler, so **`rag/` needs no change at all** — no SDK import, no tracer argument, no decorator — which is exactly what the dependency rule (§3.1) exists to protect, and is why a decorator inside `rag/` was rejected: the first one someone forgot would make `eval/` and production diverge silently. LangSmith was rejected for being hosted-only for the feature set that matters here; self-hosted Phoenix keeps prompts, which are user documents, on the same machine as the rest of the data (§8.5). The explicit `chat.answer` / `ingest.source` spans exist because instrumentation alone yields four unrelated traces per answer with nothing saying they were one question — OpenTelemetry parents a span to whatever is current, so one block at the entry point groups them and stamps every log line in between. Off by default because an exporter retrying against a collector nobody is running is a cost with no benefit; `make up` starts one, and `WORKBOOKLM_TRACING__ENABLED=true` is the whole switch. Endpoint and key are passed as arguments, never read by `phoenix.otel` from its own environment variables, because `Settings` is the single reader of the environment (enforced constraint 2) and a second channel would be invisible to it. Cost: ~14 transitive OpenTelemetry packages, and the collector's own container. |
 | D37 | A session is **titled by one LLM call made alongside its first answer**, persisted before `done` and announced by a `title` SSE event on that thread; the fallback is the question cut to 60 characters | Generate the title inside `POST /chat` and return it in the 202; title from the question alone with no model; title after the answer from question + answer; let the client name sessions | The answer is what the user is waiting for, so nothing may delay its first token — generating in the POST would put a whole model round-trip in front of the stream. Started as a concurrent task when the run starts, a six-word title is finished long before the last token, so waiting for it after the answer costs nothing in practice, and a 10 s cap (`TITLE_WAIT_SECONDS`) keeps a slow provider from holding back `done`. Titling from question + answer would name the session better for vague questions but serialises the call after generation, which is exactly the latency this avoids. The event rather than a field on `done` because `done` describes a message and a title describes a session; a client that ignores it still sees the title on its next session-list fetch. Titled once, by the first question that gets an answer, and only into an empty `title`: a session created with a title, or renamed while the answer streamed, keeps the user's name, and clearing a title with PATCH is respected on later questions because by then the session has an answer. Not "the question at `position == 1`": the title is written in the answer's commit, so a first run that failed would have left the session untitled for good. The titler degrades and never fails the answer — a failed, blank or late call yields the truncated question. The call is ledgered as operation `title` under the answer's notebook. Implemented as `title()` on both engines (`RagAnswerEngine` with the model, `PlaceholderAnswerEngine` by truncation), with the prompt and output cleaning in `rag/generation/titler.py`. |
 | D38 | The dense embedder is **switchable by one setting** (`embedding.provider`: `ollama` / `openai` / `cloudflare`), with per-provider credential blocks and a (provider, model) → dimension table; and a notebook has **one Qdrant collection per embedding** — `notebook_<id>__<embedding_fingerprint>` | One shared `base_url`/`api_key` pair swapped on every switch; dimension always set by hand; keep `notebook_<id>` and rely on re-ingest overwriting it; stamp the model in Qdrant collection metadata | Vectors from two embedders are unrelated spaces, and a query vector from one searched against the other raises nothing when the widths match — `qwen3-embedding:0.6b` and bge-m3 are both 1024-d — it returns wrong neighbours. The fingerprint (provider, model, dimension, slug + short hash) in the collection name turns that into an empty collection until re-ingested (`scripts/reembed_cli.py`), and switching back finds the old one intact. Collection metadata was rejected because the pinned server (1.12) predates it. A whole-source delete and a notebook delete reach every embedding's collection (and the untagged legacy one), or a deleted source would return on the next switch back; the re-ingest trim touches only the live one. Workers AI goes through a ~100-line httpx client rather than `langchain-cloudflare` or the OpenAI-compatible endpoint, to own batch size (schema cap 100) and 429 handling; it returns dense vectors only, so the sparse leg stays on local BM25. Cost: collections of the previous embedding are kept until dropped by hand, a switch means a full re-embed, and documents leave the machine when a hosted provider is live. Embedding calls are metered into the usage ledger per answer and per ingest attempt (D42). |
 | D39 | **One trace per question, one Phoenix project for the product.** The `chat.answer` root carries the question and the final answer; LLM spans are named after their `operation` (`condense_query`, `hyde`, `generate`, `title`); embeddings and Qdrant calls get spans through `TracedEmbeddingService` / `TracedVectorStore` wrappers handed in by the entry point; API and worker share `<project_name>`, eval keeps `<project_name>-eval`. Amends D36 | Keep `-api`/`-worker` projects (D36 as written); add spans inside `rag/`; instrument httpx/Qdrant globally | Before this, a trace listed with blank input and output, showed three identical `ChatOpenAI` rows, and had an unexplained gap where the query embedding and the search ran — the two steps that decide what the answer can cite. The wrappers keep D36's property that `rag/` imports no tracing: it takes anything with `aembed`/`search`, and the entry point decides that "anything" opens a span. Global httpx instrumentation was rejected because it would also trace every web-loader fetch and Firebase key refresh as noise. One project because an answer and the ingest that produced its chunks answer one question ("why did it cite that?"), and `workbooklm.service` still filters them apart. The test suite now forces `WORKBOOKLM_TRACING__ENABLED=false`: integration tests read the developer's .env, and the first app they built registered a real exporter that shipped every later unit test's fake spans into Phoenix. Cost: ingest batches export only a text count, not the texts; a batch of up to 8 texts (a query set) is exported in full. Each answer also runs inside `trace_session(chat_session.id, user.id)`, which sets OpenInference's `session.id`/`user.id` as context: the instrumentor stamps them on LLM spans, `operation_span` on ours, and Phoenix's Sessions view then lists a chat session's questions in order as one conversation. `user.id` is the internal UUID, never an email. |
+| D40 | **A conversation is a tree.** An answer is a `chat_answers` row under its `chat_messages` question; a follow-up question points at the answer it was asked after (`parent_answer_id`); the session holds one pointer, `active_answer_id`, and the transcript is the path from the root to it. `ChatRole` is dropped — a row's role is its table. Retry (`POST /chat/messages/{id}/retry`) inserts `variant_index = max + 1` and reruns the whole pipeline; `PATCH …/active-answer` moves the pointer and descends to that branch's newest tip | `variant_index` + `is_active` flags on a flat `chat_messages`; a `parent_message_id` self-FK on one table; retry only the last turn and hide what followed; reuse the old `retrieved_chunks_json` and rerun generation only | An `is_active` flag per row cannot express *which path* is active: it admits variant 1 of turn 1 active together with a turn 2 that belongs to variant 2's branch, and no database constraint forbids it. One pointer on the session makes that state unrepresentable rather than merely illegal. Separate tables because a question has exactly one text and N answers — forcing both into one table behind `role` is what made branching hard, and it left `stopped` / `model_name` / `retrieved_chunks_json` nullable on rows where they did not apply. Retrying mid-conversation is allowed because the follow-ups after the old answer were built on it; branching keeps them intact under their own variant instead of deleting or silently orphaning them. A retry reruns retrieval because a bad answer is as often bad evidence as bad wording. `chat_citations` and `llm_calls` move from `message_id` to `answer_id`, so each variant keeps its own citations and every retry is its own traceable cost. Cost: the largest migration so far (`chat_answers_and_branching` splits assistant rows out, wires `parent_answer_id`, repoints two FKs), `load_history` walks the tree instead of `ORDER BY position`, `cited-sources` (D34) gains a join, and a downgrade keeps only the active branch. |
 | D41 | **An edited question is a sibling, not a rewrite.** `POST /chat/messages/{id}/edit` inserts a new `chat_messages` row with the edited question's `parent_answer_id` and answers it; a question's edits are the questions sharing its parent, numbered by `(created_at, id)` in the transcript's user rows (`variant_index`/`variants`, as answers have), and `PATCH …/active-question` switches between them | Update `content` in place and delete the turns after it; a `variant_index` column on `chat_messages`; reuse `active-answer` with either id | The tree of D40 already expresses an edit — a new question at the same point — so nothing in the schema changes, the old question keeps its answers and follow-ups, and switching back is as lossless as it is for answers. The producer's history is `branch_to(parent_answer_id)`, so an edit is never shown the text it replaces. Numbering by position needs no column because siblings are only ever added; the cost is a tie on SQLite's one-second clock (tests compare by id). Unlike a retry, the pointer moves to the parent **when the edit is made**: `load_history` shows an unanswered question only at the active tip, so leaving the pointer on the old branch would hide the edit from a reload mid-answer and, after a failed run, for good. Only answered siblings — plus the showing question itself — are offered in the switcher, since the pointer can only name an answer. An edit passes no titler: D37 titles a session once, and editing the first question does not rename it. |
 | D42 | **Embedding calls are metered by a per-request wrapper**, `MeteredEmbeddingService` in `services/llm/`, recording one `LLMUsage` per call under `embed_query` / `embed_verify` / `embed_documents`; the ingestion worker writes them to `llm_calls` per attempt, billed to the notebook's owner | An optional `UsageSink` on `EmbeddingService`'s constructor (the original TODO); one row per chunk or per provider request; token counts from each model's own tokenizer; keep embeddings out of the ledger until a paid provider is live | `EmbeddingService` is built once per process and shared by every concurrent answer and job, so a sink on it would merge two answers' bills — the per-request recipe `LLMClient` already follows was the only one that keeps them apart, and wrapping structurally (as `TracedEmbeddingService` does) needs no change inside `rag/`. The ingest path gains one optional `embedding_service` argument on `IngestionService.ingest`, mirroring `chunker`, because the service there is also per-process. Row per call keeps an ingest at one row. `cl100k_base` is exact for OpenAI and close enough to price bge-m3/qwen3, where loading each model's tokenizer would cost more than the error it removes. The worker bills the notebook's owner because the account report reads rows by `user_id` and an ingest has no request user. Tracking now rather than later because Workers AI is already a live option. Cost: default embedding models are priced at a provisional $0 until real rates are entered, so the ledger shows embedding volume before it shows embedding money; `eval/` and the CLIs pass no sink and record nothing. |
+| D43 | **The web client talks to the API through a Next.js Route Handler proxy** (`web/app/api/[...path]/route.ts`): the browser only ever calls same-origin `/api/...`, and the handler forwards to `WORKBOOKLM_API_URL` with the bearer token and `Last-Event-ID`, passing the response body back as a stream so SSE flows as it arrives | Next.js `rewrites`; enable `CORSMiddleware` in `src/api/app.py` and call the API from the browser directly | Two facts found in the code decided it: the API has no CORS middleware, and the SSE endpoint reads `Authorization: Bearer`, which a native `EventSource` cannot set. A proxy solves both without touching `src/` — the client reads the stream with `fetch`, and a same-origin call needs no CORS policy at all. Rewrites were rejected because they cannot add a header or resolve the download redirect server-side (`x-workbooklm-resolve-redirect`, so a presigned URL opens with auth on). Enabling CORS in the API would make a test client decide production's origin policy. Cost: one extra hop per request, and production CORS for a browser calling the API directly is still an open item (§8.5). |
+| D44 | **The User ⇄ Admin switch is a web-side swap between two `dev:` bearer tokens** (`dev:user@local.dev`, `dev:admin@local.dev`); the backend decides the role, and the Admin link appears only when `/me` says `admin`. `PATCH /admin/users/{id}` goes through `api.auth.change_user`, which refuses self-modification and the removal of the last active admin and writes one `admin_actions` row per changed field | An `X-Dev-Role` header honoured by `api/auth.py`; a role toggle stored client-side | A header that changes the caller's role is a backdoor in the one file that holds the whole permission surface (enforced constraint 6), and "dev only" is a promise a config mistake can break. Two real dev tokens exercise the real path — verify, JIT-provision, read `users.role` — so what the switch shows is what the backend enforces; `DevIdentityVerifier` is already refused when `environment=prod`. It only works with `AUTH__ENABLED=true`, `PROVIDER=dev` and the admin email in `BOOTSTRAP_ADMIN_EMAILS`; with auth off every request is the local admin whatever the switch says. The self-modification and last-admin rules live in `change_user` rather than the route so every future caller inherits them. Cost: real sign-in (Firebase JS SDK) is still to build. |
 
 ---
 
