@@ -50,6 +50,13 @@ Các file dưới đây đang là file 0 byte. Theo CLAUDE.md, đó là module �
   - Theo thiết kế: map-reduce hoặc tóm tắt phân cấp. Web chưa có nút gọi tính năng này.
 - [ ] **Deep search** (`POST /notebooks/{id}/deep-search` và `.../deep-search/ingest`). Đã có trong bảng route
   architecture.md §6.1 và contract §6.2, nhưng chưa có dòng code nào, cũng chưa chọn provider tìm kiếm web.
+- [ ] **Answer engine dạng agent** (D47, architecture.md §5.7, guide
+  [agent-engine-with-deepagents.md](guides/agent-engine-with-deepagents.md)). Mới có thiết kế, chưa có code.
+  - Cần làm: `AgentAnswerEngine` dựng bằng `create_deep_agent`, tool `search_notebook(query)` khóa scope trong
+    closure, `CitationRegistry`, tách phần trích citation ra `rag/generation/citations.py`, `UsageCallbackHandler`
+    (`agent_step` / `agent_subagent`), status `searching`, settings `chat.engine` và nhóm `agent`.
+  - Chỉ bật mặc định sau khi đã đo latency, chi phí và có judge metric (mục 4 bên dưới). Eval retrieval hiện
+    tại không chấm được agent.
 - [ ] **`SemanticChunker`** trong [semantic.py](../src/rag/ingestion/chunkers/semantic.py).
   - [IngestionService](../src/rag/ingestion/service.py) hiện chỉ chọn giữa `StructuralChunker` và `RecursiveChunker`.
   - Đã có guide [semantic-chunking.md](guides/semantic-chunking.md) và phải qua ablation của eval.

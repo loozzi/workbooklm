@@ -1,10 +1,12 @@
 # WorkbookLM — Software Architecture
 
-> **Version:** 1.1
+> **Version:** 1.2
 > **Author:** Nguyen Quang Thao
 > **Date:** September 2026
 > **Parent Document:** High-Level Architecture v1.0
 > **Status:** Living Document
+
+> **Changelog v1.2** — Planned agent answer engine (`architecture.md` D47, §5.7): a second `AnswerEngineProtocol` built with Deep Agents, where retrieval is one tool whose notebook scope is closed over. It appears in the layer table (§2.1), the module map (§3), the protocols (§4), the read path (§6.2), cost (§7.4), extension points (§9) and a new constraint 9 (§10).
 
 > **Changelog v1.1** — Matched to the code: the `repo/` and `common/` layers, `services/llm/`, the chat gateway services and `web/` in the module map (§2.1, §3); the protocols that exist, and none that do not (§4 — no `ObjectStorageProtocol`, no `CompositeChunker`, no reranker yet); the retrieval pipeline is plain async code, not a LangGraph graph (§5, `architecture.md` D5); the read path goes through the chat gateway (§6.2); the `WORKBOOKLM_` prefix (§7.3); embeddings are in the cost ledger (§7.4).
 
@@ -66,7 +68,8 @@ graph TB
 | `src/models/` | sqlalchemy | `src/rag/`, `src/api/` |
 | `src/repo/` | sqlalchemy, `src/models/`, `api.dependencies.SessionDep` (for its `Annotated` DI alias) | `src/rag/`, `src/api/routes` |
 | `src/services/` | sqlalchemy, redis/arq, boto3, firebase-admin, `src/repo/`, `src/rag/` (the answer engine); `sources.py` also `api.dependencies`/`api.errors`, because intake raises the API's error codes | `src/api/routes` |
-| `src/services/llm/` | langchain, tiktoken, `config.Settings` as an argument | everything else in the project — it is a leaf, because `rag/` imports it |
+| `src/services/llm/` | langchain, tiktoken, `config.Settings` as an argument | everything else in the project — it is a leaf, because `rag/` imports it. Not `deepagents`/`langgraph` either |
+| `src/services/agent_answers.py`, `src/services/agent/` *(planned, D47)* | deepagents, langgraph, `src/rag/`, `src/services/llm/`, `src/common/tracing` | the only modules allowed `deepagents`/`langgraph`; `src/rag/` never imports them |
 | `src/common/` | structlog, opentelemetry/phoenix, `config` | `src/rag/` must not import it |
 | `src/api/` | `src/rag/`, `src/models/`, `src/repo/`, `src/services/`, `src/common/`, fastapi | `src/workers/` |
 | `src/workers/` | `src/rag/`, `src/models/`, `src/repo/`, `src/services/`, `src/common/`, arq | `src/api/` |
@@ -101,8 +104,11 @@ src/
 │                        database · storage · queue · identity
 │                        sources.py (intake) · chat_stream/chat_runner/chat_answers (the gateway)
 │                        rag_answers.py (the engine behind the gateway)
+│                        agent_answers.py + agent/  ◇ planned (D47): the agent engine —
+│                          tools (search_notebook) · citations (registry) · middleware · prompts
 │   └── llm/             the only door to a model, shared with rag/ (D27):
 │                          client · embeddings (metered) · factory · pricing · schemas · usage
+│                          (+ callbacks: UsageCallbackHandler, planned D47)
 │
 ├── rag/               ◆ THE ENGINE
 │   ├── ingestion/       service.py orchestrates: load → chunk → embed → upsert
@@ -145,7 +151,7 @@ These protocols carry the extensibility of the system. Each exists because somet
 | `RerankerProtocol` | `arerank(query, chunks, top_k) -> list[ScoredChunk]` | **none yet** — `rerank_strategy` must stay `"none"` | Cost/latency/quality tradeoff, decided per deployment |
 | `UsageSink` | `record(LLMUsage) -> None` | `ListUsageSink` | Lets `LLMClient` and `MeteredEmbeddingService` report cost without knowing a database exists |
 | `IdentityVerifier` | `verify(token) -> VerifiedIdentity` | Firebase, dev | Keeps the word "Firebase" inside one file. The dev variant is what lets the whole test suite and the CLIs run with no network and no Firebase project |
-| `AnswerEngineProtocol` | `answer(...)` → event stream, `title(...)` | `RagAnswerEngine`, `PlaceholderAnswerEngine` | The API boots and chats (with a placeholder) when no model can be built |
+| `AnswerEngineProtocol` | `answer(...)` → event stream, `title(...)` | `RagAnswerEngine`, `PlaceholderAnswerEngine`; `AgentAnswerEngine` planned (D47) | The API boots and chats (with a placeholder) when no model can be built, and an agent can be added beside the RAG engine and chosen by `chat.engine`, with no change to the gateway |
 | `GraphStoreProtocol` *(P8)* | `upsert_* · neighborhood · communities` | Neo4j | Keeps the engine free of Cypher specifics; makes the graph mockable in tests |
 
 **Deliberately not a protocol:** object storage. `services/storage.py` is one boto3 class, because MinIO and S3 differ by an endpoint setting, not by behavior — an interface with one implementation is indirection without a second caller.
@@ -204,6 +210,8 @@ producer task          RetrievalPipeline.aretrieve()  → condense → rewrite �
 GET /chat/threads/{id}/events   reads the stream as SSE; Last-Event-ID resumes
 ```
 
+With `chat.engine = "agent"` (planned, D47) the first two lines of the producer become one Deep Agents run: the model calls `search_notebook(query)` as many times as it needs (each call is a scoped `RetrievalPipeline.aretrieve`), and only its final turn is streamed as tokens. Citations are then extracted by the same shared code against the run's `CitationRegistry`, and everything from "persist" down is unchanged. Detail: `architecture.md` §5.7.
+
 Verification runs after generation and before the response is finalized. It is a distinct component rather than a prompt instruction, because the whole point is to check the model's work independently of the model.
 
 Detail: `architecture.md` §9, `design.md` §5.1 and §5.3.
@@ -238,7 +246,7 @@ Every provider call in the system goes through one wrapper, `LLMClient` in `serv
 
 The wrapper lives in `services/llm/` and is shared by every caller, the engine included: `rag/` imports it directly, the one named exception to the dependency rule (§2, `architecture.md` D27). That is safe only while the package stays a leaf — no framework, no ORM, no other application package — because whatever it imports, `rag/` and `eval/` inherit. The sink keeps the rest of the rule intact: `LLMClient` produces usage records; it does not store them. The API route, the worker, and the eval harness each decide where those records go — the `llm_calls` table for the first two, a run result file for the third. This is the same shape as error translation in §7.1: the engine reports a fact, and the caller decides what that fact means in its context.
 
-Scope today is chat calls plus embeddings: `MeteredEmbeddingService` records `embed_query` / `embed_verify` / `embed_documents` behind the same sink, wrapped per answer or per ingest attempt because the underlying `EmbeddingService` is shared per process (D42). Reranking is not metered — there is no reranker yet.
+Scope today is chat calls plus embeddings: `MeteredEmbeddingService` records `embed_query` / `embed_verify` / `embed_documents` behind the same sink, wrapped per answer or per ingest attempt because the underlying `EmbeddingService` is shared per process (D42). Reranking is not metered — there is no reranker yet. The planned agent engine (D47) is the first caller whose chat model a harness holds rather than `LLMClient`. Its calls reach the same sink through `UsageCallbackHandler`, a run-config callback in `services/llm/` that shares `LLMClient`'s pricing and emit code, so it's still one ledger even though there are two ways into it.
 
 Detail: `architecture.md` §8.3, §4.1.
 
@@ -289,6 +297,7 @@ How to add the things most likely to be added.
 | **A new candidate source** (the Phase 8 graph) | Return `list[ScoredChunk]` and let RRF fusion merge it in | Inject facts into the prompt directly — that bypasses citation verification |
 | **An identity provider** (Auth0, Cognito) | Implement `IdentityVerifier`, add an `auth.provider` value, construct it in `build_identity_verifier` | Let the provider's vocabulary — claims, custom fields, SDK types — leak past that file |
 | **A role** (e.g. `reviewer`) | Extend the `UserRole` enum + migration, add a dependency next to `require_admin` | Compare `user.role` inside a route handler. The check belongs in `api/auth.py` or it will be missing from the next route |
+| **An agent tool** *(once D47 is built)* | A factory in `services/agent/tools.py` that closes over the run's scope and exposes only the arguments the model should choose; read-only unless a decision record says otherwise | Give a tool a `notebook_id`, `source_ids` or `user_id` argument. The model — and any instruction inside a source — would then pick the scope |
 | **Sharing a notebook** | A `notebook_members` join table, consulted inside `owned_notebook` | Add a second ownership check anywhere else — the boundary is the point |
 
 Two general rules are doing the work in that table. **Anything that contributes evidence must contribute chunks** — the constraint that keeps grounding intact as the system grows, and the reason the graph layer required no changes to generation or verification. And **anything that decides permission lives in `api/auth.py`** — the constraint that keeps authorization from becoming twenty near-identical checks, one of which is wrong.
@@ -310,6 +319,8 @@ Rules that should fail a build, not a review comment:
 7. Every route except `/health` and `/live` declares one of the three auth dependencies. A route with none is a hole, not a public endpoint, and a test enumerates the app's routes to prove it.
 8. Every Qdrant search filters on `notebook_id` inside the engine, on every leg including each RRF prefetch, and a source subset is a filter on the same query (D29). Retrieved results are never filtered in Python — post-filtering shrinks top-k without any signal. `tests/integration/test_notebook_scoping.py` fails if the notebook condition is dropped.
 
+9. *(planned, D47)* No agent tool takes a scope argument (`notebook_id`, `source_ids`, `user_id`). Scope is closed over when the tool is built per answer, and a test asserts each tool's argument schema. It is constraint 8 restated for a caller that is a model.
+
 Constraint 7 exists because the failure is silent: an unauthenticated route does not raise, log, or fail a test — it simply works for everyone. Enumerating routes is the only way that shows up before a user finds it.
 
 Constraint 5 is the one most likely to erode: passing a `Source` ORM object into the engine is convenient and quietly couples the engine to the database. The mapping belongs in the caller.
@@ -326,7 +337,7 @@ Constraint 5 is the one most likely to erode: passing a `Source` ORM object into
 | Protocol signatures and service internals | `architecture.md` §5 |
 | Endpoints, payloads, SSE event formats | `architecture.md` §6 |
 | Compose file and `Settings` fields | `architecture.md` §7 |
-| Decision rationale (D1–D44) | `architecture.md` §11 |
+| Decision rationale (D1–D47) | `architecture.md` §11 |
 | Auth, roles, and the ownership boundary | `architecture.md` §5.6 |
 | Class diagrams | `design.md` §7 |
 | Runtime sequences and state machines | `design.md` §4–5 |
