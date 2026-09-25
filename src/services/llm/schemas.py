@@ -22,11 +22,16 @@ from pydantic import BaseModel
 # of retrieval, the citation verifier's claims, and an ingest's chunks. Split three
 # ways because they scale with different things — questions, answers, documents —
 # and "why did embedding spend go up?" is answered by which of the three moved.
+#
+# `agent_step` is one model turn of the agent engine (D47); `agent_subagent` is a turn
+# inside a subagent it delegated to. Recorded by `UsageCallbackHandler`, not
+# `LLMClient`, because the agent holds its chat model itself.
 Operation = Literal[
     "condense_query", "query_rewrite", "hyde", "generate", "summarize", "title",
     "suggest_followups", "suggest_starters",
     "deep_search", "graph_extract", "judge",
     "embed_query", "embed_verify", "embed_documents",
+    "agent_step", "agent_subagent",
 ]
 
 

@@ -14,7 +14,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from structlog.testing import capture_logs
 
-from services.llm.client import LLMClient
+from services.llm.client import METERED_TAG, LLMClient
 from services.llm.pricing import PRICING_VERSION
 from services.llm.schemas import LLMUsage
 from services.llm.usage import ListUsageSink
@@ -118,13 +118,16 @@ async def test_the_log_line_names_the_notebook() -> None:
 
 
 async def test_arguments_reach_the_model_unchanged() -> None:
-    """Unchanged except for `run_name`, which names the call's trace span."""
+    """Unchanged except for `run_name`, which names the call's trace span, and the
+    tag that tells `UsageCallbackHandler` the call is already on the ledger."""
     model = FakeChatModel(reply(FULL_USAGE))
     messages = [HumanMessage("hi")]
 
     await client_for(model).ainvoke("generate", messages, stop=["\n"])
 
-    assert model.calls == [(messages, {"stop": ["\n"], "config": {"run_name": "generate"}})]
+    assert model.calls == [
+        (messages, {"stop": ["\n"], "config": {"run_name": "generate", "tags": [METERED_TAG]}})
+    ]
 
 
 async def test_the_operation_names_the_run_unless_the_caller_did() -> None:
@@ -134,7 +137,7 @@ async def test_the_operation_names_the_run_unless_the_caller_did() -> None:
         "hyde", [HumanMessage("hi")], config={"run_name": "mine", "tags": ["t"]}
     )
 
-    assert model.calls[0][1]["config"] == {"run_name": "mine", "tags": ["t"]}
+    assert model.calls[0][1]["config"] == {"run_name": "mine", "tags": ["t", METERED_TAG]}
 
 
 async def test_a_failed_call_is_recorded_and_the_error_still_propagates() -> None:

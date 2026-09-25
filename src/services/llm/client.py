@@ -26,6 +26,10 @@ from services.llm.usage import UsageSink
 
 log = structlog.get_logger(__name__)
 
+# The LangChain tag on every call `LLMClient` makes. `UsageCallbackHandler` skips a
+# run carrying it, because this client has already recorded that run.
+METERED_TAG = "workbooklm:metered"
+
 
 class LLMClient:
     """Times, prices, logs and records every call; persists nothing.
@@ -151,46 +155,76 @@ class LLMClient:
         attempt: int,
         error: BaseException | None = None,
     ) -> None:
-        """Price, log and record one call. Never raises.
+        record_call(
+            self._sink,
+            operation=operation,
+            provider=self._provider,
+            model_name=self._model_name,
+            notebook_id=self._notebook_id,
+            usage_metadata=usage_metadata,
+            latency_ms=int((perf_counter() - started) * 1000),
+            attempt=attempt,
+            error=error,
+        )
 
-        A failure in cost accounting must not fail the request that triggered it: a
-        swallowed exception here costs one ledger row, a propagated one costs the user
-        their answer.
-        """
-        try:
-            latency_ms = int((perf_counter() - started) * 1000)
-            # Providers that report nothing (and every failed call) are recorded with
-            # zero tokens rather than skipped — the row still says the call happened.
-            metadata = usage_metadata or {}
-            input_tokens = metadata.get("input_tokens", 0)
-            output_tokens = metadata.get("output_tokens", 0)
-            cached_input_tokens = metadata.get("input_token_details", {}).get("cache_read", 0)
 
-            cost = price(self._model_name, input_tokens, output_tokens, cached_input_tokens)
-            if cost is None:
-                log.warning("llm.unpriced_model", model=self._model_name)
+def record_call(
+    sink: UsageSink | None,
+    *,
+    operation: Operation,
+    provider: str,
+    model_name: str,
+    notebook_id: uuid.UUID | None,
+    usage_metadata: UsageMetadata | None,
+    latency_ms: int,
+    attempt: int = 1,
+    error: BaseException | None = None,
+) -> None:
+    """Price, log and record one chat-model call. Never raises.
 
-            usage = LLMUsage(
-                operation=operation,
-                notebook_id=self._notebook_id,
-                provider=self._provider,
-                model=self._model_name,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                cached_input_tokens=cached_input_tokens,
-                cost_usd=cost,
-                pricing_version=PRICING_VERSION if cost is not None else None,
-                latency_ms=latency_ms,
-                status="ok" if error is None else "error",
-                error_type=type(error).__name__ if error is not None else None,
-                attempt=attempt,
-            )
-            # Counts and money only: prompt and completion text never reach this line.
-            log.info("llm.call", **usage.model_dump(mode="json"))
-            if self._sink is not None:
-                self._sink.record(usage)
-        except Exception:
-            log.exception("llm.usage_record_failed", operation=operation, model=self._model_name)
+    The one copy of the ledger logic. `LLMClient` calls it for the calls it makes;
+    `UsageCallbackHandler` (callbacks.py) calls it for the calls an agent makes with
+    a chat model it holds itself. Two copies would drift — a price rule or a field
+    fixed in one and not the other — and the usage report would disagree with
+    itself depending on which engine answered.
+
+    A failure in cost accounting must not fail the request that triggered it: a
+    swallowed exception here costs one ledger row, a propagated one costs the user
+    their answer.
+    """
+    try:
+        # Providers that report nothing (and every failed call) are recorded with
+        # zero tokens rather than skipped — the row still says the call happened.
+        metadata = usage_metadata or {}
+        input_tokens = metadata.get("input_tokens", 0)
+        output_tokens = metadata.get("output_tokens", 0)
+        cached_input_tokens = metadata.get("input_token_details", {}).get("cache_read", 0)
+
+        cost = price(model_name, input_tokens, output_tokens, cached_input_tokens)
+        if cost is None:
+            log.warning("llm.unpriced_model", model=model_name)
+
+        usage = LLMUsage(
+            operation=operation,
+            notebook_id=notebook_id,
+            provider=provider,
+            model=model_name,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_input_tokens=cached_input_tokens,
+            cost_usd=cost,
+            pricing_version=PRICING_VERSION if cost is not None else None,
+            latency_ms=latency_ms,
+            status="ok" if error is None else "error",
+            error_type=type(error).__name__ if error is not None else None,
+            attempt=attempt,
+        )
+        # Counts and money only: prompt and completion text never reach this line.
+        log.info("llm.call", **usage.model_dump(mode="json"))
+        if sink is not None:
+            sink.record(usage)
+    except Exception:
+        log.exception("llm.usage_record_failed", operation=operation, model=model_name)
 
 
 def _named(operation: Operation, kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -205,4 +239,7 @@ def _named(operation: Operation, kwargs: dict[str, Any]) -> dict[str, Any]:
     """
     config = dict(kwargs.get("config") or {})
     config.setdefault("run_name", operation)
+    # Marks the call as already on the ledger, for `UsageCallbackHandler`: a call
+    # made inside an agent run inherits the agent's handler by propagation.
+    config["tags"] = [*config.get("tags", []), METERED_TAG]
     return {**kwargs, "config": config}
