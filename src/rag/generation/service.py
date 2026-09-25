@@ -5,7 +5,8 @@ One provider call per answer, streamed. The alternative — generate prose, then
 the model a second time for structured citations — doubles the cost and the latency
 of the slowest stage, and the second call sees only what the first wrote, so it
 guesses at attributions the first one already knew. Here the markers are produced by
-the same pass that writes the sentence, and `_extract_citations` reads them back.
+the same pass that writes the sentence, and `citations.extract_citations` reads them
+back.
 
 That is the whole trick, and it is why `[n]` is defined so narrowly (see
 `prompts/qa_citation.py`): `n` is the 1-based position of a chunk in the context,
@@ -23,8 +24,6 @@ as its score lands. The user reads a finished answer, with chips, while the last
 embeddings are still in flight.
 """
 
-import asyncio
-import re
 import time
 from collections.abc import AsyncIterator, Sequence
 from contextlib import aclosing
@@ -34,13 +33,19 @@ import structlog
 import tiktoken
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
+from rag.generation.citations import (
+    claims_by_marker,
+    extract_citations,
+    prefetch_finished,
+    scores_as_they_land,
+)
 from rag.generation.prompts.qa_citation import (
     NO_CONTEXT_ANSWER,
     QA_USER_TEMPLATE,
     format_context,
 )
 from rag.generation.prompts.qa_system import QA_SYSTEM_PROMPT
-from rag.generation.verifier import CitationVerifier, VerificationSession
+from rag.generation.verifier import CitationVerifier
 from rag.schemas import (
     AnswerStreamEvent,
     ChatTurn,
@@ -58,23 +63,6 @@ from rag.schemas import (
 from services.llm.client import LLMClient
 
 log = structlog.get_logger(__name__)
-
-# "[1]", "[1][3]" (two matches) and "[1, 3]" (one match, two numbers). Models produce
-# all three whatever the prompt says, so all three are read back.
-_MARKER = re.compile(r"\[\s*(\d+(?:\s*,\s*\d+)*)\s*\]")
-
-# A sentence ends at ./!/? followed by whitespace, or at a line break. Deliberately
-# naive: this splits a claim, not a document, and the failure mode of a wrong split
-# ("Fig. 2 shows...") is a claim with an extra clause in it — which is still a true
-# statement about what the chunk supports, and still lines up with its marker.
-_SENTENCE = re.compile(r"(?<=[.!?])\s+|\n+")
-
-# What removing a marker leaves behind. "event-driven [1]." becomes "event-driven ."
-# without this, and that string is not cosmetic: it is the claim the verifier embeds
-# and the claim the citation chip shows.
-_ORPHANED_SPACE = re.compile(r"\s+(?=[.,;:!?)\]])")
-_RUN_OF_SPACES = re.compile(r"[ \t]{2,}")
-
 
 @lru_cache(maxsize=4)
 def _encoding(name: str) -> tiktoken.Encoding:
@@ -169,11 +157,11 @@ class GenerationService:
                 pieces.append(text)
                 yield TokenEvent(text=text)
                 if verification is not None:
-                    unfinished = _prefetch_finished(verification, unfinished + text, sources)
+                    unfinished = prefetch_finished(verification, unfinished + text, sources)
 
             answer_text = "".join(pieces)
-            claims = _claims_by_marker(answer_text)
-            citations = self._extract_citations(answer_text, sources, claims)
+            claims = claims_by_marker(answer_text)
+            citations = extract_citations(answer_text, sources, claims)
             if not citations:
                 return
 
@@ -188,7 +176,7 @@ class GenerationService:
             # aclosing: an early exit must cancel the scoring tasks now, not whenever
             # the abandoned generator happens to be collected.
             async with aclosing(
-                _scores_as_they_land(verification, citations, claims, sources)
+                scores_as_they_land(verification, citations, claims, sources)
             ) as scores:
                 async for verified in scores:
                     yield CitationVerifiedEvent(citation=verified)
@@ -289,126 +277,3 @@ class GenerationService:
             )
         )
         return messages
-
-    # ── reading the markers back ──────────────────────────────────────────────
-
-    @staticmethod
-    def _extract_citations(
-        answer_text: str,
-        context: Sequence[Chunk],
-        claims: dict[int, list[str]] | None = None,
-    ) -> list[Citation]:
-        """One `Citation` per distinct `[n]` the answer used, in marker order.
-
-        Per *marker*, not per sentence, because `chat_citations` is unique on
-        (message_id, ordinal) and `ordinal` is the marker (D34, models/chat.py): two
-        sentences citing [2] are one citation whose claim names both, not two rows
-        that collide on insert.
-
-        A marker outside the context is dropped rather than stored with a null chunk.
-        It names nothing — the model invented a source — and a citation chip that
-        opens no document is worse than no chip.
-        """
-        if claims is None:
-            claims = _claims_by_marker(answer_text)
-
-        citations: list[Citation] = []
-        for marker in sorted(claims):
-            if not 1 <= marker <= len(context):
-                log.warning("generation.invented_marker", marker=marker, sources=len(context))
-                continue
-            chunk = context[marker - 1]
-            citations.append(
-                Citation(
-                    index=marker,
-                    claim=" ".join(claims[marker]),
-                    source_chunk_ids=[chunk.point_id],
-                    source_ids=[chunk.source_id],
-                )
-            )
-        return citations
-
-
-
-def _claims_by_marker(answer_text: str) -> dict[int, list[str]]:
-    """Every marker the answer used, with the sentences that used it, in order."""
-    claims: dict[int, list[str]] = {}
-    for sentence in _SENTENCE.split(answer_text):
-        claim, markers = _sentence_claim(sentence)
-        if not claim:
-            continue
-        for marker in markers:
-            claims.setdefault(marker, []).append(claim)
-    return claims
-
-
-def _sentence_claim(sentence: str) -> tuple[str, set[int]]:
-    """The claim a sentence makes and the markers it cites; ("", ...) if it asserts
-    nothing citable — no marker, or a marker on a line of its own."""
-    markers = {
-        int(number)
-        for match in _MARKER.finditer(sentence)
-        for number in match.group(1).split(",")
-    }
-    if not markers:
-        return "", markers
-    return _clean_claim(sentence), markers
-
-
-def _prefetch_finished(
-    verification: VerificationSession, unfinished: str, context: Sequence[Chunk]
-) -> str:
-    """Hand every sentence `unfinished` completes to the embedder; return the rest.
-
-    Called between tokens, so it must not wait: `prefetch` only starts the calls.
-    A marker outside the context is skipped here exactly as `_extract_citations`
-    drops it — there is no chunk to embed.
-
-    The split is the same `_SENTENCE` the final parse uses, applied to a suffix of
-    the text rather than all of it, so a boundary can occasionally fall differently
-    (a whitespace run cut across two tokens). That costs a cache miss in
-    `VerificationSession`, which embeds the final claim at the end instead.
-    """
-    *finished, rest = _SENTENCE.split(unfinished)
-    for sentence in finished:
-        claim, markers = _sentence_claim(sentence)
-        chunk_texts = [context[m - 1].text for m in sorted(markers) if 1 <= m <= len(context)]
-        if claim and chunk_texts:
-            verification.prefetch([claim, *chunk_texts])
-    return rest
-
-
-async def _scores_as_they_land(
-    verification: VerificationSession,
-    citations: Sequence[Citation],
-    claims: dict[int, list[str]],
-    context: Sequence[Chunk],
-) -> AsyncIterator[Citation]:
-    """Each citation, scored, as soon as its own vectors are back.
-
-    One task per citation rather than one `gather`, so a citation whose sentence was
-    prefetched early is not held back by the last sentence's embedding call. The
-    tasks are cancelled if the consumer stops reading (Stop, or a disconnect that
-    closes the generator); `ascore` never raises, so nothing else can end them.
-    """
-    tasks = [
-        asyncio.create_task(
-            verification.ascore(
-                citation, claims.get(citation.index, []), [context[citation.index - 1].text]
-            )
-        )
-        for citation in citations
-    ]
-    try:
-        for next_done in asyncio.as_completed(tasks):
-            yield await next_done
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-
-
-def _clean_claim(sentence: str) -> str:
-    """A sentence with its markers removed and the gaps they left closed up."""
-    without_markers = _MARKER.sub("", sentence)
-    return _RUN_OF_SPACES.sub(" ", _ORPHANED_SPACE.sub("", without_markers)).strip()
