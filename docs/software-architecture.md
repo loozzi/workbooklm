@@ -105,7 +105,8 @@ src/
 │                        sources.py (intake) · chat_stream/chat_runner/chat_answers (the gateway)
 │                        rag_answers.py (the engine behind the gateway)
 │                        agent_answers.py + agent/  ◇ planned (D47): the agent engine —
-│                          tools (search_notebook) · citations (registry) · middleware · prompts
+│                          tools (search_notebook → content + artifact of sources) ·
+│                          citations (NumberedSource, CitationNumbering) · middleware · prompts
 │   └── llm/             the only door to a model, shared with rag/ (D27):
 │                          client · embeddings (metered) · factory · pricing · schemas · usage
 │                          (+ callbacks: UsageCallbackHandler, planned D47)
@@ -210,7 +211,7 @@ producer task          RetrievalPipeline.aretrieve()  → condense → rewrite �
 GET /chat/threads/{id}/events   reads the stream as SSE; Last-Event-ID resumes
 ```
 
-With `chat.engine = "agent"` (planned, D47) the first two lines of the producer become one Deep Agents run: the model calls `search_notebook(query)` as many times as it needs (each call is a scoped `RetrievalPipeline.aretrieve`), and only its final turn is streamed as tokens. Citations are then extracted by the same shared code against the run's `CitationRegistry`, and everything from "persist" down is unchanged. Detail: `architecture.md` §5.7.
+With `chat.engine = "agent"` (planned, D47) the first two lines of the producer become one Deep Agents run: the model calls `search_notebook(query)` as many times as it needs (each call is a scoped `RetrievalPipeline.aretrieve`), and only its final turn is streamed as tokens. Each call returns its sources with its output (`ToolMessage.artifact`), and the engine collects them from the stream. Citations are then extracted by the same shared code against that collected list, and everything from "persist" down is unchanged. Detail: `architecture.md` §5.7.
 
 Verification runs after generation and before the response is finalized. It is a distinct component rather than a prompt instruction, because the whole point is to check the model's work independently of the model.
 
