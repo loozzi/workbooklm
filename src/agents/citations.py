@@ -1,4 +1,4 @@
-# /src/services/agent/citations.py
+# /src/agents/citations.py
 """What the `search_notebook` tool hands the engine, and the numbering behind `[n]`.
 
 The tool returns `(content, artifact)` (`response_format="content_and_artifact"`,

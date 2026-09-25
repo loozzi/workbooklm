@@ -740,17 +740,17 @@ async def _events(
 async def _start_run(
     *,
     chat_stream: ChatStream,
-    chat_runner,
-    engine,
-    session_factory,
-    settings,
+    chat_runner: ChatRunnerDep,
+    engine: AnswerEngineDep,
+    session_factory: ChatSessionFactoryDep,
+    settings: SettingsDep,
     notebook_id: uuid.UUID,
     chat_session_id: uuid.UUID,
     message_id: uuid.UUID,
     question: str,
     source_ids: list[uuid.UUID] | None,
-    titler,
-    suggester=None,
+    titler: SessionTitlerDep,
+    suggester: QuestionSuggesterDep | None = None,
     user_id: uuid.UUID,
 ) -> AskResponse:
     """Open a thread and start answering `message_id` on it.
@@ -787,7 +787,7 @@ async def _start_run(
     return AskResponse(thread_id=thread_id, session_id=chat_session_id)
 
 
-def _refuse_if_busy(chat_runner, session_id: uuid.UUID) -> None:
+def _refuse_if_busy(chat_runner: ChatRunnerDep, session_id: uuid.UUID) -> None:
     """Refuse a second run on a session that already has one.
 
     Two runs on one session would both finish by moving `active_answer_id`, and which

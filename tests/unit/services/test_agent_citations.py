@@ -11,8 +11,8 @@ import uuid
 
 import tiktoken
 
-from rag.schemas import Chunk, ScoredChunk
 from agents.citations import CitationNumbering, NumberedSource, collect_sources
+from rag.schemas import Chunk, ScoredChunk
 
 SOURCE = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
 ENCODING = tiktoken.get_encoding("cl100k_base")

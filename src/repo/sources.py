@@ -19,6 +19,7 @@ from typing import Annotated, Any
 from fastapi import Depends
 from sqlalchemy import Row, Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
 from api.dependencies import SessionDep
 from models.notebook import Notebook
 from models.source import Source, SourceStatus
