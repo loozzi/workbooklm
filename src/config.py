@@ -322,6 +322,22 @@ class ChatSettings(BaseModel):
     # cooperative path keeps the partial answer; the cancel loses it, so this is the
     # fallback, not the mechanism.
     stop_grace_seconds: float = Field(default=5.0, ge=0)
+    engine: Literal["rag", "agent"] = "rag"
+
+
+class AgentSettings(BaseModel):
+    """Knobs for the agent answer engine.
+
+    `max_steps` is how many times the agent can call a tool before it must return an
+    answer. A single step is a single tool call, not a single subagent call: a
+    subagent is a black box that can run multiple steps internally, and its own
+    `max_steps` is independent of the top-level one.
+    """
+
+    max_searches: int = Field(default=3, ge=1)
+    recursion_limit: int = Field(default=2, ge=0)   
+    context_token_budget: int = Field(default=6000, ge=1000)
+    subagents_enabled: bool = Field(default=False)
 
 
 class SuggestionSettings(BaseModel):
