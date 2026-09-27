@@ -131,7 +131,7 @@ async def test_a_marker_names_the_chunk_at_that_position():
     events = await collect(
         GenerationService(llm), "q", [chunk(0, "alpha", SOURCE_A), chunk(1, "beta", SOURCE_B)]
     )
-    citations = [event.citation for event in events if isinstance(event, CitationEvent)]
+    citations = [event for event in events if isinstance(event, CitationEvent)]
 
     assert [citation.index for citation in citations] == [1, 2]
     assert citations[0].source_ids == [SOURCE_A]
@@ -147,7 +147,7 @@ async def test_two_sentences_citing_one_source_produce_one_citation():
     """
     llm = FakeLLM("It is fast [1]. It is also cheap [1].")
     events = await collect(GenerationService(llm), "q", [chunk(0, "alpha")])
-    citations = [event.citation for event in events if isinstance(event, CitationEvent)]
+    citations = [event for event in events if isinstance(event, CitationEvent)]
 
     assert len(citations) == 1
     assert citations[0].claim == "It is fast. It is also cheap."
@@ -158,7 +158,7 @@ async def test_one_sentence_citing_two_sources_produces_one_citation_each():
     events = await collect(
         GenerationService(llm), "q", [chunk(0, "alpha", SOURCE_A), chunk(1, "beta", SOURCE_B)]
     )
-    citations = [event.citation for event in events if isinstance(event, CitationEvent)]
+    citations = [event for event in events if isinstance(event, CitationEvent)]
 
     assert [citation.index for citation in citations] == [1, 2]
     assert {citation.claim for citation in citations} == {"Both agree."}
@@ -259,12 +259,12 @@ async def test_citations_go_out_pending_then_each_is_scored():
     assert [type(e) for e in tail] == [
         CitationEvent, CitationEvent, StatusEvent, CitationEvent, CitationEvent,
     ]
-    assert all(e.pending and not e.citation.verified for e in tail[:2])
+    assert all(e.pending and not e.verified for e in tail[:2])
     assert tail[2].stage is StatusStage.VERIFYING
-    assert sorted(e.citation.index for e in tail[3:]) == [1, 2]
+    assert sorted(e.index for e in tail[3:]) == [1, 2]
     assert not any(e.pending for e in tail[3:])
-    assert all(e.citation.verified for e in tail[3:])
-    assert all(e.citation.confidence == pytest.approx(1.0) for e in tail[3:])
+    assert all(e.verified for e in tail[3:])
+    assert all(e.confidence == pytest.approx(1.0) for e in tail[3:])
 
 
 async def test_embedding_starts_while_the_answer_is_still_streaming():
@@ -300,7 +300,7 @@ async def test_a_citation_whose_embedding_fails_ends_unverified_not_missing():
     scored = [e for e in events if isinstance(e, CitationEvent) and not e.pending]
 
     assert len(scored) == 1
-    assert scored[0].citation.verified is False
+    assert scored[0].verified is False
 
 
 async def test_without_a_verifier_nothing_is_dressed_up_as_checked():
@@ -309,8 +309,8 @@ async def test_without_a_verifier_nothing_is_dressed_up_as_checked():
 
     # No verifier, no promise of a score: nothing pending, no verifying stage.
     assert [e.pending for e in citation_events] == [False]
-    assert citation_events[0].citation.verified is False
-    assert citation_events[0].citation.confidence == 0.0
+    assert citation_events[0].verified is False
+    assert citation_events[0].confidence == 0.0
     assert not any(isinstance(e, StatusEvent) for e in events[1:])
 
 

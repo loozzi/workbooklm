@@ -38,9 +38,7 @@ from rag.schemas import (
 from services.answer_timings import AnswerTimings, elapsed_ms
 from services.chat_answers import AnswerRun
 from services.chat_stream import (
-    EVENT_CITATION,
     EVENT_STATUS,
-    EVENT_TOKEN,
 )
 from services.llm.client import LLMClient
 from services.llm.embeddings import MeteredEmbeddingService
@@ -240,26 +238,18 @@ async def _timed_generation(
 ) -> AsyncIterator[AnswerStreamEvent]:
     """Pass generation's events through, reading its stage boundaries off them."""
     started = time.perf_counter()
-    text_final: float | None = None
+    text_done = False
     verifying_since: float | None = None
     async for event in events:
-        if isinstance(event, TokenEvent):
-            if timings.first_token_ms is None:
-                timings.first_token_ms = elapsed_ms(started)
-        elif text_final is None and (
-            isinstance(event, CitationEvent)
-            or (isinstance(event, StatusEvent) and event.stage == StatusStage.VERIFYING)
-        ):
-            text_final = time.perf_counter()
+        if isinstance(event, TokenEvent) and timings.first_token_ms is None:
+            timings.first_token_ms = elapsed_ms(started)
+        elif isinstance(event, CitationEvent) and not text_done:
+            text_done = True
             timings.generate_ms = elapsed_ms(started)
-        if (
-            verifying_since is None
-            and isinstance(event, StatusEvent)
-            and event.stage == StatusStage.VERIFYING
-        ):
+        elif isinstance(event, StatusEvent) and event.stage == StatusStage.VERIFYING:
             verifying_since = time.perf_counter()
         yield event
-    if text_final is None:
+    if not text_done:
         timings.generate_ms = elapsed_ms(started)
     if verifying_since is not None:
         timings.verify_ms = elapsed_ms(verifying_since)
@@ -267,17 +257,7 @@ async def _timed_generation(
 
 def _to_wire(event: AnswerStreamEvent) -> tuple[str, dict]:
     """A `rag/` event as the (name, payload) pair the stream publishes (§7.2)."""
-    match event:
-        case StatusEvent():
-            return EVENT_STATUS, {"stage": event.stage.value}
-        case TokenEvent():
-            return EVENT_TOKEN, {"text": event.text}
-        case CitationEvent():
-            return EVENT_CITATION, {
-                **event.citation.model_dump(mode="json"),
-                "pending": event.pending,
-            }
-    raise TypeError(f"unhandled answer event: {type(event).__name__}")
+    return event.type, event.model_dump(mode="json", exclude={"type"})
 
 
 def _snapshot(result: RetrievalResult) -> list[dict]:

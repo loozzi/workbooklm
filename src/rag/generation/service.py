@@ -97,7 +97,7 @@ class GenerationService:
                 return
 
             for citation in citations:
-                yield CitationEvent(citation=citation, pending=verification is not None)
+                yield CitationEvent.of(citation, pending=verification is not None)
             if verification is None:
                 return
 
@@ -106,7 +106,7 @@ class GenerationService:
                 scores_as_they_land(verification, citations, claims, sources)
             ) as scores:
                 async for verified in scores:
-                    yield CitationEvent(citation=verified)
+                    yield CitationEvent.of(verified)
         finally:
             if verification is not None:
                 await verification.aclose()
@@ -127,7 +127,7 @@ class GenerationService:
             if isinstance(event, TokenEvent):
                 pieces.append(event.text)
             elif isinstance(event, CitationEvent):
-                by_index[event.citation.index] = event.citation
+                by_index[event.index] = Citation.model_validate(event.model_dump())
         citations = list(by_index.values())
 
         resolved = config or self._config

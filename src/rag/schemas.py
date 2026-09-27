@@ -295,12 +295,15 @@ class TokenEvent(BaseModel):
     text: str
 
 
-class CitationEvent(BaseModel):
+class CitationEvent(Citation):
     """A citation; `pending` means a scored copy with the same `index` follows."""
 
     type: Literal["citation"] = "citation"
-    citation: Citation
     pending: bool = False
+
+    @classmethod
+    def of(cls, citation: Citation, *, pending: bool = False) -> "CitationEvent":
+        return cls(**citation.model_dump(), pending=pending)
 
 
 AnswerStreamEvent = StatusEvent | TokenEvent | CitationEvent
