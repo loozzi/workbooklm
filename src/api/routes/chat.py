@@ -3,8 +3,9 @@
 import uuid
 from collections.abc import AsyncIterator
 from datetime import datetime
+from typing import Annotated
 
-from fastapi import APIRouter, Header, Request, status
+from fastapi import APIRouter, Depends, Header, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -32,7 +33,7 @@ from api.errors import (
 from common.pagination import Page
 from models.chat import ChatMessage, ChatSession
 from repo.chat import ChatDep, HistoryTurn
-from services.chat_answers import build_producer
+from services.chat_answers import SessionTitlerProtocol, build_producer
 from services.chat_stream import ChatStream
 
 router = APIRouter(tags=["chat"], responses=error_responses(401))
@@ -110,16 +111,19 @@ class ChatMessageResponse(BaseModel):
     suggested_questions: list[str] = []
 
 
-class AskRequest(BaseModel):
-    """A question. `session_id` continues a conversation; null starts one."""
-
-    message: str = Field(..., min_length=1, description="The question to answer.")
-    session_id: uuid.UUID | None = None
+class _SourceScope(BaseModel):
     source_ids: list[uuid.UUID] | None = Field(
         default=None,
         min_length=1,
         description="Answer from these sources only. Omitted or null searches all of them.",
     )
+
+
+class AskRequest(_SourceScope):
+    """A question. `session_id` continues a conversation; null starts one."""
+
+    message: str = Field(..., min_length=1, description="The question to answer.")
+    session_id: uuid.UUID | None = None
 
 
 class AskResponse(BaseModel):
@@ -129,25 +133,14 @@ class AskResponse(BaseModel):
     session_id: uuid.UUID
 
 
-class RetryRequest(BaseModel):
+class RetryRequest(_SourceScope):
     """Answer this question again. No text: the question is the one already asked."""
 
-    source_ids: list[uuid.UUID] | None = Field(
-        default=None,
-        min_length=1,
-        description="Answer from these sources only. Omitted or null searches all of them.",
-    )
 
-
-class EditRequest(BaseModel):
+class EditRequest(_SourceScope):
     """Ask this question again with new text, as a new branch beside the old one."""
 
     message: str = Field(..., min_length=1, description="The edited question.")
-    source_ids: list[uuid.UUID] | None = Field(
-        default=None,
-        min_length=1,
-        description="Answer from these sources only. Omitted or null searches all of them.",
-    )
 
 
 class ActiveQuestionRequest(BaseModel):
@@ -165,6 +158,73 @@ class ActiveAnswerRequest(BaseModel):
 class CitedSourceResponse(BaseModel):
     source_id: uuid.UUID
     times_cited: int
+
+
+class RunStarter:
+    """Opens a thread and starts answering on it — what ask, retry and edit share."""
+
+    def __init__(
+        self,
+        chat_stream: ChatStreamDep,
+        chat_runner: ChatRunnerDep,
+        engine: AnswerEngineDep,
+        session_factory: ChatSessionFactoryDep,
+        settings: SettingsDep,
+        suggester: QuestionSuggesterDep,
+    ) -> None:
+        self._stream = chat_stream
+        self._runner = chat_runner
+        self._engine = engine
+        self._session_factory = session_factory
+        self._settings = settings
+        self._suggester = suggester
+
+    def refuse_if_busy(self, session_id: uuid.UUID) -> None:
+        """Refuse a second run on a session that already has one."""
+        if self._runner.session_is_busy(session_id):
+            raise ApiError(
+                status.HTTP_409_CONFLICT,
+                CHAT_SESSION_BUSY,
+                "This conversation is already generating an answer.",
+            )
+
+    async def start(
+        self,
+        chat_session: ChatSession,
+        message_id: uuid.UUID,
+        question: str,
+        source_ids: list[uuid.UUID] | None,
+        user_id: uuid.UUID,
+        *,
+        titler: SessionTitlerProtocol | None = None,
+    ) -> AskResponse:
+        thread_id = uuid.uuid4()
+        await self._stream.set_meta(
+            thread_id,
+            {"session_id": str(chat_session.id), "notebook_id": str(chat_session.notebook_id)},
+        )
+        await self._runner.start(
+            thread_id,
+            build_producer(
+                engine=self._engine,
+                session_factory=self._session_factory,
+                session_id=chat_session.id,
+                message_id=message_id,
+                question=question,
+                notebook_id=chat_session.notebook_id,
+                source_ids=source_ids,
+                model_name=self._settings.llm.model,
+                titler=titler,
+                suggester=self._suggester,
+                user_id=user_id,
+            ),
+            session_id=chat_session.id,
+            user_id=user_id,
+        )
+        return AskResponse(thread_id=thread_id, session_id=chat_session.id)
+
+
+RunStarterDep = Annotated[RunStarter, Depends()]
 
 
 @router.post(
@@ -367,37 +427,24 @@ async def ask(
     current_user: CurrentUser,
     chat_repo: ChatDep,
     session: SessionDep,
-    chat_stream: ChatStreamDep,
-    chat_runner: ChatRunnerDep,
-    engine: AnswerEngineDep,
-    session_factory: ChatSessionFactoryDep,
-    settings: SettingsDep,
+    runs: RunStarterDep,
     titler: SessionTitlerDep,
-    suggester: QuestionSuggesterDep,
 ) -> AskResponse:
     """Start an answer and hand back the thread it will be written to."""
     chat_session = await _resolve_session(chat_repo, current_user, notebook, body.session_id)
-    _refuse_if_busy(chat_runner, chat_session.id)
+    runs.refuse_if_busy(chat_session.id)
     needs_title = chat_session.title is None and not await chat_repo.has_answer(chat_session.id)
     message = await chat_repo.append_question(
         chat_session, body.message, parent_answer_id=chat_session.active_answer_id
     )
     await session.commit()
-
-    return await _start_run(
-        chat_stream=chat_stream,
-        chat_runner=chat_runner,
-        engine=engine,
-        session_factory=session_factory,
-        settings=settings,
-        notebook_id=notebook.id,
-        chat_session_id=chat_session.id,
-        message_id=message.id,
-        question=body.message,
-        source_ids=body.source_ids,
+    return await runs.start(
+        chat_session,
+        message.id,
+        body.message,
+        body.source_ids,
+        current_user.id,
         titler=titler if needs_title else None,
-        suggester=suggester,
-        user_id=current_user.id,
     )
 
 
@@ -412,30 +459,13 @@ async def retry_answer(
     body: RetryRequest,
     current_user: CurrentUser,
     chat_repo: ChatDep,
-    chat_stream: ChatStreamDep,
-    chat_runner: ChatRunnerDep,
-    engine: AnswerEngineDep,
-    session_factory: ChatSessionFactoryDep,
-    settings: SettingsDep,
-    suggester: QuestionSuggesterDep,
+    runs: RunStarterDep,
 ) -> AskResponse:
     """Answer an existing question again, as a new variant of it."""
     message, chat_session = await _owned_message(chat_repo, current_user, message_id)
-    _refuse_if_busy(chat_runner, chat_session.id)
-    return await _start_run(
-        chat_stream=chat_stream,
-        chat_runner=chat_runner,
-        engine=engine,
-        session_factory=session_factory,
-        settings=settings,
-        notebook_id=chat_session.notebook_id,
-        chat_session_id=chat_session.id,
-        message_id=message.id,
-        question=message.content,
-        source_ids=body.source_ids,
-        titler=None,
-        suggester=suggester,
-        user_id=current_user.id,
+    runs.refuse_if_busy(chat_session.id)
+    return await runs.start(
+        chat_session, message.id, message.content, body.source_ids, current_user.id
     )
 
 
@@ -451,32 +481,15 @@ async def edit_question(
     current_user: CurrentUser,
     chat_repo: ChatDep,
     session: SessionDep,
-    chat_stream: ChatStreamDep,
-    chat_runner: ChatRunnerDep,
-    engine: AnswerEngineDep,
-    session_factory: ChatSessionFactoryDep,
-    settings: SettingsDep,
-    suggester: QuestionSuggesterDep,
+    runs: RunStarterDep,
 ) -> AskResponse:
     """Ask a question again with new text, and answer the edit (D41)."""
     message, chat_session = await _owned_message(chat_repo, current_user, message_id)
-    _refuse_if_busy(chat_runner, chat_session.id)
+    runs.refuse_if_busy(chat_session.id)
     edited = await chat_repo.edit_question(chat_session, message, body.message)
     await session.commit()
-    return await _start_run(
-        chat_stream=chat_stream,
-        chat_runner=chat_runner,
-        engine=engine,
-        session_factory=session_factory,
-        settings=settings,
-        notebook_id=chat_session.notebook_id,
-        chat_session_id=chat_session.id,
-        message_id=edited.id,
-        question=body.message,
-        source_ids=body.source_ids,
-        titler=None,
-        suggester=suggester,
-        user_id=current_user.id,
+    return await runs.start(
+        chat_session, edited.id, body.message, body.source_ids, current_user.id
     )
 
 
@@ -577,58 +590,6 @@ async def _events(
             yield f"id: {event.id}\nevent: {event.event}\ndata: {event.data}\n\n"
             if ChatStream.is_terminal(event.event):
                 return
-
-
-async def _start_run(
-    *,
-    chat_stream: ChatStream,
-    chat_runner: ChatRunnerDep,
-    engine: AnswerEngineDep,
-    session_factory: ChatSessionFactoryDep,
-    settings: SettingsDep,
-    notebook_id: uuid.UUID,
-    chat_session_id: uuid.UUID,
-    message_id: uuid.UUID,
-    question: str,
-    source_ids: list[uuid.UUID] | None,
-    titler: SessionTitlerDep,
-    suggester: QuestionSuggesterDep | None = None,
-    user_id: uuid.UUID,
-) -> AskResponse:
-    """Open a thread and start answering `message_id` on it."""
-    thread_id = uuid.uuid4()
-    await chat_stream.set_meta(
-        thread_id, {"session_id": str(chat_session_id), "notebook_id": str(notebook_id)}
-    )
-    await chat_runner.start(
-        thread_id,
-        build_producer(
-            engine=engine,
-            session_factory=session_factory,
-            session_id=chat_session_id,
-            message_id=message_id,
-            question=question,
-            notebook_id=notebook_id,
-            source_ids=source_ids,
-            model_name=settings.llm.model,
-            titler=titler,
-            suggester=suggester,
-            user_id=user_id,
-        ),
-        session_id=chat_session_id,
-        user_id=user_id,
-    )
-    return AskResponse(thread_id=thread_id, session_id=chat_session_id)
-
-
-def _refuse_if_busy(chat_runner: ChatRunnerDep, session_id: uuid.UUID) -> None:
-    """Refuse a second run on a session that already has one."""
-    if chat_runner.session_is_busy(session_id):
-        raise ApiError(
-            status.HTTP_409_CONFLICT,
-            CHAT_SESSION_BUSY,
-            "This conversation is already generating an answer.",
-        )
 
 
 async def _owned_message(
