@@ -26,10 +26,9 @@ from rag.schemas import (
     WebLoaderMethod,
 )
 from repo.ingestion_job import IngestionJobRepository
-from repo.llm_calls import LlmCallRepository
 from repo.sources import SourceRepository
+from services.ledger import record_usage
 from services.llm.embeddings import MeteredEmbeddingService
-from services.llm.schemas import LLMUsage
 from services.llm.usage import ListUsageSink
 from services.storage import ObjectStorage
 from services.suggestions import (
@@ -112,6 +111,20 @@ async def ingest_source(ctx, source_id: str) -> None:
             notebook_id=source.notebook_id,
         )
 
+        async def give_up(error: Exception) -> None:
+            """Fail the source for good: no retry can fix it."""
+            await db_session.rollback()
+            await source_repo.set_status(
+                source, status=SourceStatus.FAILED, error_message=str(error)
+            )
+            await ingestion_job_repo.finish(
+                ingestion_job,
+                status=IngestionJobStatus.DEAD,
+                error_message=str(error),
+                error_type=type(error).__name__,
+            )
+            await db_session.commit()
+
         deadline = _deadline_seconds(settings)
         try:
             with tempfile.TemporaryDirectory(prefix="workbooklm-ingest-") as tmpdir:
@@ -150,42 +163,25 @@ async def ingest_source(ctx, source_id: str) -> None:
             log.info(
                 "ingest.completed",
                 chunk_count=len(chunks),
-                duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                duration_ms=_elapsed_ms(started),
             )
             await _request_starters(ctx, db_session, source.notebook_id, settings)
         except (LoaderError, ChunkerError) as e:
             log.error("ingest.failed", exc_info=True)
-            await db_session.rollback()
-            await source_repo.set_status(source, status=SourceStatus.FAILED, error_message=str(e))
-            await ingestion_job_repo.finish(
-                ingestion_job,
-                status=IngestionJobStatus.DEAD,
-                error_message=str(e),
-                error_type=type(e).__name__,
-            )
-            await db_session.commit()
+            await give_up(e)
 
         except Exception as e:
             max_tries = settings.queue.max_tries
-            await db_session.rollback()
             if job_try >= max_tries:
-                await source_repo.set_status(
-                    source, status=SourceStatus.FAILED, error_message=str(e)
-                )
-                await ingestion_job_repo.finish(
-                    ingestion_job,
-                    status=IngestionJobStatus.DEAD,
-                    error_message=str(e),
-                    error_type=type(e).__name__,
-                )
-                await db_session.commit()
+                await give_up(e)
                 log.error(
                     "ingest.failed",
                     max_tries=max_tries,
-                    duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                    duration_ms=_elapsed_ms(started),
                     exc_info=True,
                 )
-                raise e
+                raise
+            await db_session.rollback()
             await ingestion_job_repo.finish(
                 ingestion_job,
                 status=IngestionJobStatus.FAILED,
@@ -201,8 +197,8 @@ async def ingest_source(ctx, source_id: str) -> None:
             )
             raise Retry(defer=settings.queue.retry_delay_seconds * job_try) from e
         finally:
-            await _record_usage(
-                database, usage.records, job_id=ingestion_job.id, user_id=owner_id
+            await record_usage(
+                database.session, usage.records, job_id=ingestion_job.id, user_id=owner_id
             )
 
 
@@ -279,26 +275,6 @@ async def _request_starters(ctx, db_session, notebook_id: uuid.UUID, settings: S
     )
 
 
-async def _record_usage(
-    database,
-    records: list[LLMUsage],
-    *,
-    job_id: uuid.UUID,
-    user_id: uuid.UUID | None,
-) -> None:
-    """Batch-insert one attempt's usage into `llm_calls`."""
-    if not records:
-        return
-    try:
-        async with database.session() as session:
-            await LlmCallRepository(session).add_many(records, user_id=user_id, job_id=job_id)
-            await session.commit()
-    except Exception as exc:  # noqa: BLE001 - a lost ledger batch must not fail the job
-        log.warning(
-            "llm_calls.write_failed", error_type=type(exc).__name__, calls=len(records)
-        )
-
-
 def _deadline_seconds(settings: Settings) -> float:
     """The job's own budget: a little under arq's `timeout`, so this one fires first."""
     timeout = settings.queue.job_timeout_seconds
@@ -306,13 +282,12 @@ def _deadline_seconds(settings: Settings) -> float:
 
 
 def _chunk_config(settings: Settings) -> ChunkConfig:
-    """`IngestionSettings` → the engine's own config object."""
-    return ChunkConfig(
-        chunk_size=settings.ingestion.chunk_size,
-        chunk_overlap=settings.ingestion.chunk_overlap,
-        min_chunk_size=settings.ingestion.min_chunk_size,
-        tokenizer=settings.ingestion.tokenizer,
-    )
+    """`IngestionSettings` → the engine's own config object, field for field."""
+    return ChunkConfig(**settings.ingestion.model_dump(include=set(ChunkConfig.model_fields)))
+
+
+def _elapsed_ms(started: float) -> float:
+    return round((time.perf_counter() - started) * 1000, 2)
 
 
 def _fetch_config(settings: Settings) -> WebFetchConfig:

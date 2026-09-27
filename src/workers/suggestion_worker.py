@@ -9,7 +9,7 @@ from common.tracing import operation_span
 from config import Settings
 from models.notebook import Notebook
 from rag.generation.suggester import LLMQuestionSuggester
-from repo.llm_calls import LlmCallRepository
+from services.ledger import record_usage
 from services.llm.client import LLMClient
 from services.llm.usage import ListUsageSink
 from services.suggestions import processed_source_ids, starter_fingerprint
@@ -66,7 +66,7 @@ async def refresh_starter_questions(ctx, notebook_id: str) -> None:
             questions = await LLMQuestionSuggester(llm).astarters(
                 [chunk.text for chunk in chunks], count=settings.suggestions.starter_count
             )
-            await _record_usage(database, usage, owner_id)
+            await record_usage(database.session, usage.records, user_id=owner_id)
             if not questions:
                 log.warning("starters.empty", sampled_chunks=len(chunks))
                 return
@@ -81,14 +81,3 @@ async def refresh_starter_questions(ctx, notebook_id: str) -> None:
             duration_ms=round((time.perf_counter() - started) * 1000, 2),
         )
 
-
-async def _record_usage(database, usage: ListUsageSink, owner_id: uuid.UUID | None) -> None:
-    """The starter call on the owner's bill, like an ingest's embeddings. Never raises."""
-    if not usage.records:
-        return
-    try:
-        async with database.session() as session:
-            await LlmCallRepository(session).add_many(usage.records, user_id=owner_id)
-            await session.commit()
-    except Exception as exc:  # noqa: BLE001 - a lost ledger batch must not fail the job
-        log.warning("llm_calls.write_failed", error_type=type(exc).__name__)

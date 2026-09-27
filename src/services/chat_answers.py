@@ -19,7 +19,6 @@ from models.source import Source
 from rag.generation.titler import fallback_title
 from rag.schemas import ChatTurn, StatusStage
 from repo.chat import ChatRepository, CitationDraft
-from repo.llm_calls import LlmCallRepository
 from services.answer_timings import AnswerTimings, elapsed_ms
 from services.chat_runner import AnswerProducer, StopSignal
 from services.chat_stream import (
@@ -32,7 +31,7 @@ from services.chat_stream import (
     EVENT_TITLE,
     EVENT_TOKEN,
 )
-from services.llm.schemas import LLMUsage
+from services.ledger import record_usage
 from services.llm.usage import ListUsageSink, UsageSink
 
 log = structlog.get_logger(__name__)
@@ -238,7 +237,7 @@ def build_producer(
                 if title_task is not None and not title_task.done():
                     title_task.cancel()
                     await asyncio.gather(title_task, return_exceptions=True)
-                await _record_usage(
+                await record_usage(
                     session_factory, run.usage.records, user_id=user_id, session_id=session_id
                 )
                 _report_timings(
@@ -271,7 +270,7 @@ def build_producer(
                     "questions": suggestions,
                 }
 
-        await _record_usage(
+        await record_usage(
             session_factory,
             run.usage.records,
             user_id=user_id,
@@ -349,27 +348,6 @@ async def _record_verdicts(
             "chat.citation.verdicts_write_failed",
             citations=len(verdicts),
             answer_id=str(answer_id),
-        )
-
-
-async def _record_usage(
-    session_factory: SessionFactory,
-    records: list[LLMUsage],
-    *,
-    user_id: uuid.UUID | None,
-    session_id: uuid.UUID,
-    answer_id: uuid.UUID | None = None,
-) -> None:
-    """Batch-insert one answer's usage into `llm_calls` (§8.3)."""
-    if records:
-        await _best_effort(
-            session_factory,
-            lambda session: LlmCallRepository(session).add_many(
-                list(records), user_id=user_id, session_id=session_id, answer_id=answer_id
-            ),
-            "llm_calls.write_failed",
-            calls=len(records),
-            answer_id=str(answer_id) if answer_id else None,
         )
 
 
