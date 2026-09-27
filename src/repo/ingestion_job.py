@@ -51,12 +51,7 @@ class IngestionJobRepository:
         error_message: str | None = None,
         error_type: str | None = None,
     ) -> None:
-        """Move one attempt's row to its outcome — `completed`, `failed`, or `dead`.
-
-        Updates the row created by `create()` rather than inserting a new one: an
-        attempt gets exactly one row (D26), which is what makes `list_for_source`
-        actually describe attempt history. The caller commits.
-        """
+        """Move one attempt's row to its outcome — `completed`, `failed`, or `dead`."""
         ingestion_job.status = status
         ingestion_job.error_message = error_message
         ingestion_job.error_type = error_type

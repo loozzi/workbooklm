@@ -1,11 +1,4 @@
 # /src/repo/llm_calls.py
-"""Writing the cost ledger, and reading it back as usage reports (§4.1, §6.2, §8.3).
-
-The records arrive as `LLMUsage` objects from `services/llm/` — the shape `rag/` can
-produce without knowing a database exists (D14). The linkage only the caller knows at
-write time (`user_id`, `answer_id`, `job_id`) is passed alongside, not stamped on the
-records, because the same batch goes to one message or one job as a whole.
-"""
 
 import uuid
 from collections.abc import Iterable, Sequence
@@ -38,8 +31,9 @@ class LlmCallRepository:
         session_id: uuid.UUID | None = None,
         job_id: uuid.UUID | None = None,
     ) -> list[LlmCall]:
-        """One row per record, flushed together — one round trip per answer or job,
-        however many calls it made (§8.3)."""
+        """One row per record, flushed together — one round trip per answer or job, however
+        many calls it made (§8.3).
+        """
         rows = [
             LlmCall(
                 user_id=user_id,
@@ -68,13 +62,9 @@ class LlmCallRepository:
         return rows
 
 
-# ── reading it back ───────────────────────────────────────────────────────────
-
-
 @dataclass(frozen=True)
 class UsageTotals:
-    """One group's share of the ledger. `cost_usd` sums the priced calls only;
-    `unpriced_calls` says how many were left out, so a total is never quietly low."""
+    """One group's share of the ledger."""
 
     calls: int
     input_tokens: int
@@ -85,16 +75,14 @@ class UsageTotals:
 
 @dataclass(frozen=True)
 class UsageGroup:
-    """Totals for one key — an operation, a notebook, a session. `key` is None for
-    rows whose notebook or session no longer exists (the ledger's keys are ON DELETE
-    SET NULL), and `label` is its current name, when it still has one."""
+    """Totals for one key — an operation, a notebook, a session."""
 
     key: object
     label: str | None
     totals: UsageTotals
 
 
-_MICRO = Decimal("0.000001")  # the column's scale: NUMERIC(12, 6)
+_MICRO = Decimal("0.000001")
 
 
 def _metrics() -> list:
@@ -108,11 +96,7 @@ def _metrics() -> list:
 
 
 def quantize_cost(value: object) -> Decimal:
-    """A summed `cost_usd` as the column's own decimal; NULL (nothing priced) is 0.
-
-    Through str: SQLite hands a NUMERIC sum back as a float, and Decimal(float)
-    would carry its binary noise into a money figure.
-    """
+    """A summed `cost_usd` as the column's own decimal; NULL (nothing priced) is 0."""
     return Decimal(str(value or 0)).quantize(_MICRO)
 
 
@@ -128,13 +112,7 @@ def _totals(row: Sequence) -> UsageTotals:
 
 
 class LlmUsageReader:
-    """Aggregates a scope of the ledger — which rows is the caller's decision.
-
-    The scope arrives as a `Select` built elsewhere (`api.auth.visible_llm_calls`
-    for an account, a notebook filter for a notebook), so the question of whose
-    rows these are is never answered in this file. Every method narrows the same
-    scope by the same window, which is what makes the groups add up to the total.
-    """
+    """Aggregates a scope of the ledger — which rows is the caller's decision."""
 
     def __init__(
         self,
@@ -162,8 +140,9 @@ class LlmUsageReader:
         return await self._groups(query, labelled=False)
 
     async def by_notebook(self) -> list[UsageGroup]:
-        """Per notebook, a deleted notebook's spend under `key=None` — one bucket for
-        all of them, since nothing is left to tell them apart."""
+        """Per notebook, a deleted notebook's spend under `key=None` — one bucket for all of
+        them, since nothing is left to tell them apart.
+        """
         query = (
             self.scope.with_only_columns(LlmCall.notebook_id, Notebook.name, *_metrics())
             .outerjoin(Notebook, Notebook.id == LlmCall.notebook_id)
@@ -181,8 +160,9 @@ class LlmUsageReader:
         return await self._groups(query, labelled=True)
 
     async def by_user(self) -> list[UsageGroup]:
-        """Per account, labelled with its email; `key=None` gathers deleted accounts
-        and the calls no account made (eval, CLI) — the admin report's other bucket."""
+        """Per account, labelled with its email; `key=None` gathers deleted accounts and the
+        calls no account made (eval, CLI) — the admin report's other bucket.
+        """
         query = (
             self.scope.with_only_columns(LlmCall.user_id, User.email, *_metrics())
             .outerjoin(User, User.id == LlmCall.user_id)
@@ -204,8 +184,5 @@ class LlmUsageReader:
             )
             for row in rows
         ]
-        # Most expensive first, then busiest: "where did the money go" is the
-        # question every one of these lists answers. In Python because the groups
-        # are few, and a portable ORDER BY on a nullable sum is fiddlier than this.
         groups.sort(key=lambda g: (g.totals.cost_usd, g.totals.calls), reverse=True)
         return groups

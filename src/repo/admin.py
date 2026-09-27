@@ -1,11 +1,4 @@
 # /src/repo/admin.py
-"""The cross-account reads behind `/admin/*` (§6.1–6.2).
-
-Nothing here decides who may read it: every caller is a route that already required
-`AdminUser`. The joins on `users.id` below attach a label — an owner's or an actor's
-email — to rows that are all returned anyway; none of them narrows a result to a
-caller, which is the comparison CLAUDE.md rule 6 keeps inside `api/auth.py`.
-"""
 
 import uuid
 from collections.abc import Sequence
@@ -43,8 +36,9 @@ class NotebookOverview:
 
 @dataclass(frozen=True)
 class AuditEntry:
-    """`target_owner_email` is None when the target had no owner or the owner's
-    account is gone (`target_owner_id` is ON DELETE SET NULL) — the row stays."""
+    """`target_owner_email` is None when the target had no owner or the owner's account is gone
+    (`target_owner_id` is ON DELETE SET NULL) — the row stays.
+    """
 
     action: AdminAction
     admin_email: str
@@ -81,12 +75,7 @@ class AdminReader:
         self.db_session = db_session
 
     async def users(self, only: uuid.UUID | None = None) -> list[UserOverview]:
-        """Every account, oldest first — or just `only`, for a PATCH's response.
-
-        Counts and spend are GROUP BY subqueries joined once, not correlated per
-        row: the list is every account, and one aggregate pass beats one probe
-        per user. Spend is all time; the usage page is where windows live.
-        """
+        """Every account, oldest first — or just `only`, for a PATCH's response."""
         notebooks = (
             select(Notebook.user_id.label("owner"), func.count().label("n"))
             .group_by(Notebook.user_id)
@@ -132,11 +121,7 @@ class AdminReader:
         ]
 
     async def audit(self, flt: AuditFilter, *, limit: int) -> tuple[int, list[AuditEntry]]:
-        """One page of the log, newest first, and how many rows the filter matches.
-
-        The count uses the same conditions as the page, so `total` can never
-        disagree with the rows it describes.
-        """
+        """One page of the log, newest first, and how many rows the filter matches."""
         conditions = flt.conditions()
         total = await self.db_session.scalar(
             select(func.count()).select_from(AdminAction).where(*conditions)
