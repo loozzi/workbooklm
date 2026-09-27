@@ -1,13 +1,4 @@
 # /src/api/routes/admin.py
-"""`/admin/*` — every account, notebook, dollar and audit row, for an administrator
-(§6.1–6.2, D19).
-
-Every handler takes `AdminUser`; the one write (`PATCH /admin/users/{id}`) hands its
-decision to `api.auth.change_user`, so the rules about who may change whom stay in the
-file that holds the rest of the permission surface. The reads here write no audit
-row: listing metadata is what the admin area is for, and D19's trail is for reaching
-into another account's *content*, which `owned_notebook` already records.
-"""
 
 import uuid
 from datetime import datetime
@@ -48,8 +39,7 @@ class UserRef(BaseModel):
 
 
 class AdminUserResponse(BaseModel):
-    """An account as the admin area lists it. Named `…Response` so it does not shadow
-    `api.auth.AdminUser`, the dependency every handler here takes."""
+    """An account as the admin area lists it."""
 
     id: uuid.UUID
     email: str
@@ -78,8 +68,7 @@ class AdminUserResponse(BaseModel):
 
 
 class UserChange(BaseModel):
-    """Both optional, at least one required. `extra="forbid"` so a typo such as
-    `{"active": false}` is a 422, not a silent no-op that reads as success."""
+    """Both optional, at least one required."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -104,8 +93,9 @@ class AdminNotebook(BaseModel):
 
 
 class AdminUsageGroup(UsageFigures):
-    """`key` is a user id, a model or an operation; `null` under `group_by=user` is
-    spend by a deleted account or by no account at all (eval, CLI)."""
+    """`key` is a user id, a model or an operation; `null` under `group_by=user` is spend by a
+    deleted account or by no account at all (eval, CLI).
+    """
 
     key: str | None
     label: str | None
@@ -156,8 +146,7 @@ async def update_user(
     session: SessionDep,
     settings: SettingsDep,
 ) -> AdminUserResponse:
-    """Set another account's role and/or status. A deactivation takes effect on the
-    target's very next request — no waiting for their token to expire (§5.6)."""
+    """Set another account's role and/or status."""
     target = await session.get(User, user_id)
     if target is None:
         raise ApiError(status.HTTP_404_NOT_FOUND, USER_NOT_FOUND, "No such user.")
@@ -198,12 +187,7 @@ async def system_usage(
     since: SinceQuery = None,
     until: UntilQuery = None,
 ) -> AdminUsageReport:
-    """The whole ledger, by account, model or pipeline step.
-
-    An omitted `since` is labelled with the first account's creation — the start of
-    the system as far as the ledger can tell. The ledger's own first row would do
-    too, but an empty ledger has none, and the window would collapse to a point.
-    """
+    """The whole ledger, by account, model or pipeline step."""
     start = await session.scalar(select(func.min(User.created_at)))
     window = usage_window(since, until, start)
     reader = LlmUsageReader(session, all_llm_calls(), since=aware(since), until=aware(until))
@@ -240,8 +224,7 @@ async def audit_log(
     until: UntilQuery = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
 ) -> AuditLog:
-    """The `admin_actions` trail, newest first. Read-only by design: no route deletes
-    a row, and the acting admin's account cannot be deleted out from under it."""
+    """The `admin_actions` trail, newest first."""
     total, entries = await AdminReader(session).audit(
         AuditFilter(
             admin_user_id=admin_user_id,

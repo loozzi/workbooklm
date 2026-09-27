@@ -14,14 +14,7 @@ router = APIRouter(tags=["identity"])
 
 
 class CurrentUserResponse(BaseModel):
-    """The caller's own profile.
-
-    `firebase_uid` is deliberately absent: it is an internal join key, and a client
-    that never sees it cannot come to depend on the identity provider.
-
-    A notebook count belongs here per the API contract and lands with Phase 2, when
-    the notebooks table exists.
-    """
+    """The caller's own profile."""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -43,6 +36,7 @@ class CurrentUserResponse(BaseModel):
     summary="The signed-in user",
 )
 async def me(user: CurrentUser) -> CurrentUserResponse:
-    """Also the endpoint that provisions a user on their first ever request — there
-    is no registration endpoint, so first sign-in is the first authenticated call."""
+    """Also the endpoint that provisions a user on their first ever request — there is no
+    registration endpoint, so first sign-in is the first authenticated call.
+    """
     return CurrentUserResponse.model_validate(user)

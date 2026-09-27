@@ -1,11 +1,4 @@
 # /src/api/routes/chunks.py
-"""Reading chunks back by id — the passage behind a citation.
-
-A citation stores point IDs, not text (D34: the text lives in Qdrant under exactly
-those IDs, and copying it into every transcript row would multiply the table by the
-corpus). This is the one read that turns an ID back into the passage a claim rests
-on, so a client can show *where* in the document an answer came from.
-"""
 
 import uuid
 from typing import Annotated
@@ -19,17 +12,11 @@ from api.errors import ErrorResponse
 
 router = APIRouter(tags=["chunks"])
 
-# A citation card asks for one claim's chunks; an answer rarely cites more than ten
-# in all. The cap keeps a crafted request from turning this into a corpus export.
 MAX_CHUNK_IDS = 20
 
 
 class ChunkResponse(BaseModel):
-    """One stored chunk as a reader needs it: the text and where it sits.
-
-    No vector, no `char_start`/`char_end`: those serve retrieval and evaluation, not
-    a person reading the passage.
-    """
+    """One stored chunk as a reader needs it: the text and where it sits."""
 
     chunk_id: uuid.UUID
     source_id: uuid.UUID
@@ -58,15 +45,7 @@ async def get_chunks(
     vector_store: VectorStoreDep,
     ids: Annotated[list[uuid.UUID], Query(min_length=1, max_length=MAX_CHUNK_IDS)],
 ) -> ChunkListResponse:
-    """The chunks behind these IDs, in the order asked for.
-
-    Scoped to the notebook inside Qdrant (`VectorStore.get_chunks`), so an ID from
-    another notebook reads nothing rather than being refused — the same answer as an
-    ID that does not exist, which is what a 404 elsewhere would also say. An ID
-    whose source was deleted, or re-ingested into fewer chunks, is simply missing
-    from `items`: the citation outlives its passage, and the client shows the claim
-    alone.
-    """
+    """The chunks behind these IDs, in the order asked for."""
     chunks = await vector_store.get_chunks(notebook.id, ids)
     return ChunkListResponse(
         items=[

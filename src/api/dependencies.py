@@ -15,10 +15,6 @@ from services.identity import IdentityVerifier
 from services.queue import QueueClient
 
 if TYPE_CHECKING:
-    # Type-only: services.chat_answers reaches repo.chat, which imports SessionDep
-    # from this module. Importing it for real here would close that loop at import
-    # time. Nothing below needs the runtime object — these dependencies only read
-    # what lifespan already put on app.state.
     from services.chat_answers import (
         AnswerEngineProtocol,
         FollowupSuggesterProtocol,
@@ -30,12 +26,7 @@ from services.storage import ObjectStorage
 
 @runtime_checkable
 class ManagedClient(Protocol):
-    """What every infrastructure wrapper in services/ (and VectorStore) has in common.
-
-    The lifespan opens and closes them through this shape, and /health probes them
-    through it, so adding a dependency means registering it in one place rather than
-    editing both.
-    """
+    """What every infrastructure wrapper in services/ (and VectorStore) has in common."""
 
     async def connect(self) -> None: ...
 
@@ -44,7 +35,6 @@ class ManagedClient(Protocol):
     async def ping(self) -> bool: ...
 
 
-# Health-check name -> attribute on app.state. The names are what /health reports.
 MANAGED_CLIENTS: dict[str, str] = {
     "chat_stream": "chat_stream",
     "postgres": "database",
@@ -74,11 +64,7 @@ def get_pagination_params(
 
 
 def get_settings_from_state(request: Request) -> Settings:
-    """Settings as the app was built with — not get_settings() directly.
-
-    create_app() accepts injected settings, and a handler reading the cached global
-    instead would silently disagree with the clients the lifespan actually opened.
-    """
+    """Settings as the app was built with — not get_settings() directly."""
     return request.app.state.settings
 
 
@@ -102,25 +88,14 @@ def get_chat_runner(request: Request) -> ChatRunner:
 
 
 def get_answer_engine(request: Request) -> "AnswerEngineProtocol":
-    """The thing that turns a question into events.
-
-    Read off app.state rather than constructed here so a test can install a scripted
-    one, and so replacing the placeholder with GenerationService is a single line in
-    `_build_clients`.
-    """
+    """The thing that turns a question into events."""
     return request.app.state.answer_engine
 
 
 def get_session_titler(request: Request) -> "SessionTitlerProtocol":
-    """Names a session from its first question.
-
-    Falls back to cutting the question when lifespan installed none — which is every
-    test app, since tests run without lifespan: a scripted engine has no `title`, and
-    a real model must never be reached from the unit suite.
-    """
+    """Names a session from its first question."""
     titler = getattr(request.app.state, "session_titler", None)
     if titler is None or not hasattr(titler, "title"):
-        # Imported here: services.chat_answers imports this module (see above).
         from services.chat_answers import TruncatingTitler
 
         return TruncatingTitler()
@@ -128,21 +103,12 @@ def get_session_titler(request: Request) -> "SessionTitlerProtocol":
 
 
 def get_question_suggester(request: Request) -> "FollowupSuggesterProtocol | None":
-    """Offers follow-up questions after an answer, or None when nothing should.
-
-    None rather than a do-nothing stand-in: a test app installs none, and a run with
-    no suggester simply sends no `suggestions` event — which is also what the
-    placeholder engine and `suggestions.followup_count = 0` mean.
-    """
+    """Offers follow-up questions after an answer, or None when nothing should."""
     return getattr(request.app.state, "question_suggester", None)
 
 
 def get_chat_session_factory(request: Request) -> "SessionFactory":
-    """Opens a database session for a background run.
-
-    Not `get_session`: that one is closed when the request ends, and a chat run
-    deliberately outlives its request.
-    """
+    """Opens a database session for a background run."""
     return request.app.state.chat_session_factory
 
 
@@ -150,11 +116,7 @@ def get_queue(request: Request) -> QueueClient:
     return request.app.state.queue
 
 async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
-    """One session per request, closed when the request ends.
-
-    Committing is the caller's job — Database holds no business logic and neither
-    does this.
-    """
+    """One session per request, closed when the request ends."""
     async with request.app.state.database.session() as session:
         yield session
 
