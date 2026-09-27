@@ -278,7 +278,7 @@ def test_retrieved_chunks_are_reported_under_the_openinference_document_conventi
 
 
 async def test_every_model_call_is_recorded_into_the_run_s_usage():
-    """The sink `build_producer` writes to `llm_calls` (§8.3). No history, so no
+    """The sink `AnswerJob` writes to `llm_calls` (§8.3). No history, so no
     condense call; rewrite is off by default — the query embedding, generation and
     the verifier's embedding are the three calls, in that order."""
     run = AnswerRun()

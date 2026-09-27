@@ -3,24 +3,20 @@
 import asyncio
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass, field, replace
-from typing import Protocol
+from collections.abc import AsyncIterator, Awaitable, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Protocol
 
 import structlog
 from openinference.semconv.trace import SpanAttributes
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.tracing import SpanHandle, current_span
 from models.chat import ChatMessage, ChatSession
-from models.source import Source
 from rag.generation.titler import fallback_title
-from rag.schemas import ChatTurn, Citation, StatusStage
+from rag.schemas import Citation, StatusStage
 from repo.chat import ChatRepository, CitationDraft
 from services.answer_timings import AnswerTimings, elapsed_ms
-from services.chat_runner import AnswerProducer, StopSignal
+from services.chat_runner import StopSignal
 from services.chat_stream import (
     EVENT_ANSWERED,
     EVENT_CITATION,
@@ -30,20 +26,20 @@ from services.chat_stream import (
     EVENT_TITLE,
     EVENT_TOKEN,
 )
-from services.ledger import record_usage
+from services.ledger import SessionFactory, best_effort, record_usage
 from services.llm.usage import ListUsageSink, UsageSink
 
 log = structlog.get_logger(__name__)
 
-SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
-
 TITLE_WAIT_SECONDS = 10.0
 SUGGESTIONS_WAIT_SECONDS = 15.0
+
+Event = tuple[str, dict]
 
 
 @dataclass
 class AnswerRun:
-    """The scratch pad one run and its producer share, beside the event stream."""
+    """The scratch pad one run and its engine share, beside the event stream."""
 
     retrieved_chunks: list[dict] | None = None
     passages: list[str] = field(default_factory=list)
@@ -54,18 +50,14 @@ class AnswerRun:
 class AnswerEngineProtocol(Protocol):
     """Produces one answer as a stream of events."""
 
-    def answer(self, question: str, **kwargs: object) -> AsyncIterator[tuple[str, dict]]: ...
+    def answer(self, question: str, **kwargs: object) -> AsyncIterator[Event]: ...
 
 
 class SessionTitlerProtocol(Protocol):
     """Names a session from its first question. Must not raise for a model failure."""
 
     async def title(
-        self,
-        question: str,
-        *,
-        notebook_id: uuid.UUID | None = None,
-        usage: UsageSink | None = None,
+        self, question: str, *, notebook_id: uuid.UUID | None = None, usage: UsageSink | None = None
     ) -> str: ...
 
 
@@ -90,354 +82,246 @@ class TruncatingTitler:
         return fallback_title(question)
 
 
-class PlaceholderAnswerEngine:
+class PlaceholderAnswerEngine(TruncatingTitler):
     """A stand-in that echoes the question back, one word at a time."""
 
-    async def answer(self, question: str, **_: object) -> AsyncIterator[tuple[str, dict]]:
+    async def answer(self, question: str, **_: object) -> AsyncIterator[Event]:
         yield EVENT_STATUS, {"stage": "generating"}
         for word in f"You asked: {question}".split():
             yield EVENT_TOKEN, {"text": f"{word} "}
 
-    async def title(self, question: str, **_: object) -> str:
-        return fallback_title(question)
 
+@dataclass(kw_only=True)
+class AnswerJob:
+    """One question's run: the engine's events, then `answered`, `suggestions` and `done`."""
 
-def build_producer(
-    *,
-    engine: AnswerEngineProtocol,
-    session_factory: SessionFactory,
-    session_id: uuid.UUID,
-    message_id: uuid.UUID,
-    question: str,
-    notebook_id: uuid.UUID | None = None,
-    source_ids: Sequence[uuid.UUID] | None = None,
-    model_name: str | None = None,
-    titler: SessionTitlerProtocol | None = None,
-    suggester: FollowupSuggesterProtocol | None = None,
-    user_id: uuid.UUID | None = None,
-) -> AnswerProducer:
-    """Wrap an engine so the finished answer is persisted and `done` carries its id."""
+    # A failure before `answered` propagates (the runner turns it into `error`); after it,
+    # the answer is saved, so the run still ends in `done`.
 
-    async def produce(stop: StopSignal) -> AsyncIterator[tuple[str, dict]]:
+    engine: AnswerEngineProtocol
+    session_factory: SessionFactory
+    session_id: uuid.UUID
+    message_id: uuid.UUID
+    question: str
+    notebook_id: uuid.UUID | None = None
+    source_ids: Sequence[uuid.UUID] | None = None
+    model_name: str | None = None
+    titler: SessionTitlerProtocol | None = None
+    suggester: FollowupSuggesterProtocol | None = None
+    user_id: uuid.UUID | None = None
+
+    run: AnswerRun = field(default_factory=AnswerRun, init=False)
+    answer_id: uuid.UUID | None = field(default=None, init=False)
+    stopped: bool = field(default=False, init=False)
+    _text: list[str] = field(default_factory=list, init=False)
+    _citations: dict[int, CitationDraft] = field(default_factory=dict, init=False)
+    _verdicts: dict[int, tuple[float, bool]] = field(default_factory=dict, init=False)
+    _title_task: asyncio.Task[str] | None = field(default=None, init=False)
+    _suggest_task: asyncio.Task[list[str]] | None = field(default=None, init=False)
+
+    async def __call__(self, stop: StopSignal) -> AsyncIterator[Event]:
         started = time.perf_counter()
-        root_span = current_span()
-        root_span.set(
+        span = current_span()
+        span.set(
             **{
-                SpanAttributes.INPUT_VALUE: question,
-                "workbooklm.session_id": str(session_id),
-                "workbooklm.notebook_id": str(notebook_id),
+                SpanAttributes.INPUT_VALUE: self.question,
+                "workbooklm.session_id": str(self.session_id),
+                "workbooklm.notebook_id": str(self.notebook_id),
             }
         )
-        text_parts: list[str] = []
-        citations: dict[int, CitationDraft] = {}
-        verdicts: dict[int, tuple[float, bool]] = {}
-        run = AnswerRun()
-        title_task = (
-            asyncio.create_task(
-                titler.title(question, notebook_id=notebook_id, usage=run.usage)
+        if self.titler is not None:
+            self._title_task = asyncio.create_task(
+                self.titler.title(self.question, notebook_id=self.notebook_id, usage=self.run.usage)
             )
-            if titler is not None
-            else None
-        )
-        answer_id: uuid.UUID | None = None
-        title: str | None = None
-        stopped = False
-        suggest_task: asyncio.Task[list[str]] | None = None
+
         finished = False
-
-        async def persist() -> list[tuple[str, dict]]:
-            """Save the answer as it stands; return the events that announce it."""
-            nonlocal answer_id, title, stopped, suggest_task
-            persist_started = time.perf_counter()
-            root_span.set(**{SpanAttributes.OUTPUT_VALUE: "".join(text_parts).strip()})
-            settled = await _settle_title(title_task, question) if title_task else None
-            stopped = stop.requested
-            async with session_factory() as session:
-                repo = ChatRepository(session)
-                drafts = await _drop_unknown_sources(session, list(citations.values()))
-                chat_session = await session.get(ChatSession, session_id)
-                message = await session.get(ChatMessage, message_id)
-                answer = await repo.append_answer(
-                    chat_session,
-                    message,
-                    "".join(text_parts).strip(),
-                    model_name=model_name,
-                    citations=drafts,
-                    retrieved_chunks=run.retrieved_chunks,
-                    stopped=stopped,
-                )
-                if settled is not None and chat_session.title is None:
-                    chat_session.title = settled
-                    title = settled
-                await session.commit()
-                answer_id = answer.id
-            run.timings.persist_ms = elapsed_ms(persist_started)
-
-            answer_text = "".join(text_parts).strip()
-            if suggester is not None and not stopped and answer_text:
-                suggest_task = asyncio.create_task(
-                    suggester.suggest_followups(
-                        question,
-                        answer_text,
-                        run.passages,
-                        notebook_id=notebook_id,
-                        usage=run.usage,
-                    )
-                )
-
-            announced = [
-                (EVENT_ANSWERED, {"session_id": str(session_id), "answer_id": str(answer_id)})
-            ]
-            if title is not None:
-                announced.append(
-                    (EVENT_TITLE, {"session_id": str(session_id), "title": title})
-                )
-            return announced
-
         try:
-            history_started = time.perf_counter()
-            async with session_factory() as session:
-                history = await _history(session, session_id, message_id)
-            run.timings.history_ms = elapsed_ms(history_started)
-
-            async for event, data in engine.answer(
-                question,
-                notebook_id=notebook_id,
-                history=history,
-                source_ids=source_ids,
-                run=run,
-            ):
-                if event == EVENT_TOKEN:
-                    text_parts.append(str(data.get("text", "")))
-                    if run.timings.ttft_ms is None:
-                        run.timings.ttft_ms = elapsed_ms(started)
-                elif event == EVENT_CITATION:
-                    draft = _to_draft(data)
-                    if draft.ordinal in citations:
-                        verdicts[draft.ordinal] = (draft.confidence, draft.verified)
-                    else:
-                        citations[draft.ordinal] = draft
-                elif (
-                    event == EVENT_STATUS
-                    and data.get("stage") == StatusStage.VERIFYING
-                    and answer_id is None
-                ):
-                    for announcement in await persist():
-                        yield announcement
-                yield event, data
-                if stop.requested:
-                    break
-
-            if answer_id is None:
-                for announcement in await persist():
-                    yield announcement
+            async for event in self._stream(stop, started, span):
+                yield event
             finished = True
         except Exception:
-            if answer_id is None:
-                if title_task is not None and not title_task.done():
-                    title_task.cancel()
-                    await asyncio.gather(title_task, return_exceptions=True)
+            if self.answer_id is None:
+                await _cancel(self._title_task)
                 await record_usage(
-                    session_factory, run.usage.records, user_id=user_id, session_id=session_id
+                    self.session_factory,
+                    self.run.usage.records,
+                    user_id=self.user_id,
+                    session_id=self.session_id,
                 )
-                _report_timings(
-                    run.timings,
-                    started,
-                    root_span,
-                    outcome="failed",
-                    session_id=session_id,
-                    notebook_id=notebook_id,
-                )
+                self._report(started, span, "failed")
                 raise
             log.warning("chat.after_answered_failed", exc_info=True)
             finished = True
         finally:
-            if title_task is not None and not title_task.done():
-                title_task.cancel()
-            if not finished and suggest_task is not None and not suggest_task.done():
-                suggest_task.cancel()
+            if self._title_task is not None and not self._title_task.done():
+                self._title_task.cancel()
+            if not finished and self._suggest_task is not None:
+                self._suggest_task.cancel()
 
-        await _record_verdicts(session_factory, answer_id, verdicts)
-        if suggest_task is not None:
-            if stop.requested and not suggest_task.done():
-                suggest_task.cancel()
-            suggestions = await _settle_suggestions(suggest_task)
-            if suggestions:
-                await _record_suggestions(session_factory, answer_id, suggestions)
-                yield EVENT_SUGGESTIONS, {
-                    "session_id": str(session_id),
-                    "answer_id": str(answer_id),
-                    "questions": suggestions,
-                }
+        async for event in self._finish(stop, started, span):
+            yield event
+
+    async def _stream(
+        self, stop: StopSignal, started: float, span: SpanHandle
+    ) -> AsyncIterator[Event]:
+        """The engine's events, with `answered` inserted once the answer is saved."""
+        history_started = time.perf_counter()
+        async with self.session_factory() as session:
+            history = await ChatRepository(session).conversation(self.session_id, self.message_id)
+        self.run.timings.history_ms = elapsed_ms(history_started)
+
+        async for name, data in self.engine.answer(
+            self.question,
+            notebook_id=self.notebook_id,
+            history=history,
+            source_ids=self.source_ids,
+            run=self.run,
+        ):
+            if name == EVENT_TOKEN:
+                self._text.append(str(data.get("text", "")))
+                if self.run.timings.ttft_ms is None:
+                    self.run.timings.ttft_ms = elapsed_ms(started)
+            elif name == EVENT_CITATION:
+                draft = CitationDraft.of(Citation.model_validate(data))
+                if draft.ordinal in self._citations:  # the scored copy of a pending citation
+                    self._verdicts[draft.ordinal] = (draft.confidence, draft.verified)
+                else:
+                    self._citations[draft.ordinal] = draft
+            elif name == EVENT_STATUS and data.get("stage") == StatusStage.VERIFYING:
+                # The text is final: save it now so scores never hold up `answered`.
+                for event in await self._persist(stop, span):
+                    yield event
+            yield name, data
+            if stop.requested:
+                break
+
+        if self.answer_id is None:
+            for event in await self._persist(stop, span):
+                yield event
+
+    async def _persist(self, stop: StopSignal, span: SpanHandle) -> list[Event]:
+        """Save the answer as it stands; return `answered` (and `title`) to announce it."""
+        if self.answer_id is not None:
+            return []
+        started = time.perf_counter()
+        text = "".join(self._text).strip()
+        span.set(**{SpanAttributes.OUTPUT_VALUE: text})
+        title = None
+        if self._title_task is not None:
+            generated = await _settle(self._title_task, TITLE_WAIT_SECONDS, "session_title")
+            title = (generated or "").strip() or fallback_title(self.question)
+        self.stopped = stop.requested
+
+        async with self.session_factory() as session:
+            chat_session = await session.get(ChatSession, self.session_id)
+            answer = await ChatRepository(session).append_answer(
+                chat_session,
+                await session.get(ChatMessage, self.message_id),
+                text,
+                model_name=self.model_name,
+                citations=list(self._citations.values()),
+                retrieved_chunks=self.run.retrieved_chunks,
+                stopped=self.stopped,
+            )
+            if chat_session.title is not None:
+                title = None
+            elif title is not None:
+                chat_session.title = title
+            await session.commit()
+            self.answer_id = answer.id
+        self.run.timings.persist_ms = elapsed_ms(started)
+
+        if self.suggester is not None and not self.stopped and text:
+            self._suggest_task = asyncio.create_task(
+                self.suggester.suggest_followups(
+                    self.question,
+                    text,
+                    self.run.passages,
+                    notebook_id=self.notebook_id,
+                    usage=self.run.usage,
+                )
+            )
+
+        ids = {"session_id": str(self.session_id), "answer_id": str(self.answer_id)}
+        events: list[Event] = [(EVENT_ANSWERED, ids)]
+        if title is not None:
+            events.append((EVENT_TITLE, {"session_id": ids["session_id"], "title": title}))
+        return events
+
+    async def _finish(
+        self, stop: StopSignal, started: float, span: SpanHandle
+    ) -> AsyncIterator[Event]:
+        """Late citation scores, follow-up chips and the usage ledger, then `done`."""
+        ids = {"session_id": str(self.session_id), "answer_id": str(self.answer_id)}
+        if self._verdicts:
+            await best_effort(
+                self.session_factory,
+                lambda s: ChatRepository(s).record_verdicts(self.answer_id, self._verdicts),
+                "chat.citation.verdicts_write_failed",
+                citations=len(self._verdicts),
+                answer_id=ids["answer_id"],
+            )
+
+        if self._suggest_task is not None:
+            if stop.requested:
+                self._suggest_task.cancel()
+            questions = await _settle(
+                self._suggest_task, SUGGESTIONS_WAIT_SECONDS, "chat.suggestions"
+            )
+            questions = [q for q in questions or [] if isinstance(q, str) and q.strip()]
+            if questions:
+                await best_effort(
+                    self.session_factory,
+                    lambda s: ChatRepository(s).record_suggestions(self.answer_id, questions),
+                    "chat.suggestions.write_failed",
+                    answer_id=ids["answer_id"],
+                )
+                yield EVENT_SUGGESTIONS, {**ids, "questions": questions}
 
         await record_usage(
-            session_factory,
-            run.usage.records,
-            user_id=user_id,
-            session_id=session_id,
-            answer_id=answer_id,
+            self.session_factory,
+            self.run.usage.records,
+            user_id=self.user_id,
+            session_id=self.session_id,
+            answer_id=self.answer_id,
         )
-
-        _report_timings(
-            run.timings,
-            started,
-            root_span,
-            outcome="stopped" if stopped else "answered",
-            session_id=session_id,
-            notebook_id=notebook_id,
-        )
+        self._report(started, span, "stopped" if self.stopped else "answered")
         yield EVENT_DONE, {
-            "session_id": str(session_id),
-            "answer_id": str(answer_id),
-            "generation_time_ms": int(round(run.timings.total_ms, 1)),
-            "model_name": model_name,
-            "chunks_used_count": len(run.retrieved_chunks or []),
-            "stopped": stopped,
+            **ids,
+            "generation_time_ms": int(round(self.run.timings.total_ms, 1)),
+            "model_name": self.model_name,
+            "chunks_used_count": len(self.run.retrieved_chunks or []),
+            "stopped": self.stopped,
         }
 
-    return produce
-
-
-def _report_timings(
-    timings: AnswerTimings,
-    started: float,
-    span: SpanHandle,
-    *,
-    outcome: str,
-    session_id: uuid.UUID,
-    notebook_id: uuid.UUID | None,
-) -> None:
-    """Close the clock and publish the breakdown: one log line, and the root span."""
-    timings.total_ms = elapsed_ms(started)
-    fields = timings.fields()
-    log.info(
-        "chat.answer.timings",
-        outcome=outcome,
-        session_id=str(session_id),
-        notebook_id=str(notebook_id) if notebook_id is not None else None,
-        **fields,
-    )
-    span.set(**{f"workbooklm.latency.{name}": value for name, value in fields.items()})
-
-
-async def _best_effort(
-    session_factory: SessionFactory,
-    write: Callable[[AsyncSession], Awaitable[object]],
-    failure: str,
-    **log_fields: object,
-) -> None:
-    """Run one write in its own transaction. Never raises: a lost write must not fail the run."""
-    try:
-        async with session_factory() as session:
-            await write(session)
-            await session.commit()
-    except Exception as exc:  # noqa: BLE001
-        log.warning(failure, error_type=type(exc).__name__, **log_fields)
-
-
-async def _record_verdicts(
-    session_factory: SessionFactory,
-    answer_id: uuid.UUID,
-    verdicts: dict[int, tuple[float, bool]],
-) -> None:
-    """Write the citation scores that arrived after the answer was saved."""
-    if verdicts:
-        await _best_effort(
-            session_factory,
-            lambda session: ChatRepository(session).record_verdicts(answer_id, verdicts),
-            "chat.citation.verdicts_write_failed",
-            citations=len(verdicts),
-            answer_id=str(answer_id),
+    def _report(self, started: float, span: SpanHandle, outcome: str) -> None:
+        """Close the clock and publish the breakdown: one log line, and the root span."""
+        self.run.timings.total_ms = elapsed_ms(started)
+        fields = self.run.timings.fields()
+        log.info(
+            "chat.answer.timings",
+            outcome=outcome,
+            session_id=str(self.session_id),
+            notebook_id=str(self.notebook_id) if self.notebook_id is not None else None,
+            **fields,
         )
+        span.set(**{f"workbooklm.latency.{name}": value for name, value in fields.items()})
 
 
-async def _settle_suggestions(task: "asyncio.Task[list[str]]") -> list[str]:
-    """The follow-up questions, or none when they cannot be had in time. Never raises."""
+async def _settle(task: Awaitable[Any], timeout: float, what: str) -> Any | None:
+    """The task's result, or None when it failed, was cancelled or ran out of time."""
     try:
-        questions = await asyncio.wait_for(task, timeout=SUGGESTIONS_WAIT_SECONDS)
+        return await asyncio.wait_for(task, timeout=timeout)
     except asyncio.CancelledError:
-        return []
+        if asyncio.current_task().cancelling():  # we are being cancelled, not just the task
+            raise
+        return None
     except Exception as exc:  # noqa: BLE001 - TimeoutError included
-        log.warning("chat.suggestions.unavailable", error_type=type(exc).__name__)
-        return []
-    return [q for q in questions if isinstance(q, str) and q.strip()]
+        log.warning(f"{what}.unavailable", error_type=type(exc).__name__)
+        return None
 
 
-async def _record_suggestions(
-    session_factory: SessionFactory, answer_id: uuid.UUID, questions: list[str]
-) -> None:
-    """Write the chips onto the saved answer."""
-    await _best_effort(
-        session_factory,
-        lambda session: ChatRepository(session).record_suggestions(answer_id, questions),
-        "chat.suggestions.write_failed",
-        answer_id=str(answer_id),
-    )
-
-
-async def _settle_title(task: "asyncio.Task[str]", question: str) -> str:
-    """The generated title, or the question cut to fit when it cannot be had in time."""
-    try:
-        title = await asyncio.wait_for(task, timeout=TITLE_WAIT_SECONDS)
-    except Exception as exc:  # noqa: BLE001 - TimeoutError included, see above
-        log.warning("session_title.unavailable", error_type=type(exc).__name__)
-        return fallback_title(question)
-    return title.strip() or fallback_title(question)
-
-
-async def _history(
-    session: AsyncSession, session_id: uuid.UUID, message_id: uuid.UUID
-) -> list[ChatTurn]:
-    """The conversation leading up to this question, as `rag/` types, newest turn last."""
-    repo = ChatRepository(session)
-    message = await session.get(ChatMessage, message_id)
-    if message is None:  # pragma: no cover - the route committed it
-        return []
-    turns: list[ChatTurn] = []
-    for turn in await repo.branch_to(session_id, message.parent_answer_id):
-        if turn.answer is None or not turn.answer.content.strip():
-            continue
-        turns += [
-            ChatTurn(role="user", content=turn.question.content),
-            ChatTurn(role="assistant", content=turn.answer.content),
-        ]
-    return turns
-
-
-async def _drop_unknown_sources(
-    session: AsyncSession, citations: list[CitationDraft]
-) -> list[CitationDraft]:
-    """Null out `source_id`s that no longer exist, instead of losing the answer."""
-    wanted = {source_id for draft in citations for _, source_id in draft.chunks if source_id}
-    if not wanted:
-        return citations
-
-    rows = await session.execute(select(Source.id).where(Source.id.in_(wanted)))
-    known = set(rows.scalars().all())
-    missing = wanted - known
-    if not missing:
-        return citations
-
-    log.warning("chat.citation.unknown_source", count=len(missing))
-    return [
-        replace(
-            draft,
-            chunks=[
-                (chunk_id, source_id if source_id in known else None)
-                for chunk_id, source_id in draft.chunks
-            ],
-        )
-        for draft in citations
-    ]
-
-
-def _to_draft(data: dict) -> CitationDraft:
-    """A `citation` event as the row it becomes."""
-    citation = Citation.model_validate(data)
-    return CitationDraft(
-        ordinal=citation.index,
-        claim=citation.claim,
-        confidence=citation.confidence,
-        verified=citation.verified,
-        chunks=list(zip(citation.source_chunk_ids, citation.source_ids, strict=True)),
-    )
+async def _cancel(task: asyncio.Task | None) -> None:
+    if task is not None and not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

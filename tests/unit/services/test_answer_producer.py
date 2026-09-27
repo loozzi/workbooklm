@@ -1,5 +1,5 @@
 # /tests/unit/services/test_answer_producer.py
-"""What `build_producer` does around an engine: read the conversation, write the answer.
+"""What `AnswerJob` does around an engine: read the conversation, write the answer.
 
 The engine is a scripted fake — what is under test is the run's own bookkeeping, not
 what a model says. The database is the real in-memory one, because the two things
@@ -24,7 +24,7 @@ from models.source import Source, SourceStatus, SourceType
 from models.user import User
 from repo.chat import ChatRepository
 from repo.llm_calls import LlmCallRepository
-from services.chat_answers import build_producer
+from services.chat_answers import AnswerJob
 from services.chat_runner import StopSignal
 from services.llm.schemas import LLMUsage
 
@@ -139,7 +139,7 @@ async def answered(repo: ChatRepository, chat_session: ChatSession, question: st
 async def a_conversation(session: AsyncSession, notebook: Notebook, question: str):
     """A session with one answered turn behind it, then `question` asked.
 
-    Returns the session and the pending question, because `build_producer` now takes
+    Returns the session and the pending question, because `AnswerJob` now takes
     the id of the question it is answering — the same argument a retry passes, which
     is what makes the two one code path.
     """
@@ -161,7 +161,7 @@ async def test_the_engine_receives_the_notebook_and_the_conversation(
     engine = RecordingEngine()
 
     await run(
-        build_producer(
+        AnswerJob(
             engine=engine,
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -188,7 +188,7 @@ async def test_the_question_being_answered_is_not_repeated_in_the_history(
     engine = RecordingEngine()
 
     await run(
-        build_producer(
+        AnswerJob(
             engine=engine,
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -211,7 +211,7 @@ async def test_the_first_question_of_a_conversation_has_an_empty_history(
     engine = RecordingEngine()
 
     await run(
-        build_producer(
+        AnswerJob(
             engine=engine,
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -240,7 +240,7 @@ async def test_a_question_whose_run_failed_is_left_out_of_the_history(
     engine = RecordingEngine()
 
     await run(
-        build_producer(
+        AnswerJob(
             engine=engine,
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -267,7 +267,7 @@ async def test_an_answer_stopped_before_its_first_token_is_left_out_with_its_que
     engine = RecordingEngine()
 
     await run(
-        build_producer(
+        AnswerJob(
             engine=engine,
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -290,7 +290,7 @@ async def test_the_retrieval_snapshot_is_persisted_and_counted_in_done(
     snapshot = [{"chunk_id": str(uuid.uuid4()), "score": 0.9} for _ in range(3)]
 
     events = await run(
-        build_producer(
+        AnswerJob(
             engine=RecordingEngine(snapshot=snapshot),
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -326,7 +326,7 @@ async def test_each_cited_chunk_keeps_its_own_source(
     }
 
     await run(
-        build_producer(
+        AnswerJob(
             engine=RecordingEngine(citation=citation),
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -395,7 +395,7 @@ async def test_every_call_of_an_answer_is_written_to_the_ledger_with_its_message
     chat_session_id = chat_session.id
 
     events = await run(
-        build_producer(
+        AnswerJob(
             engine=BillingEngine(notebook.id),
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -426,7 +426,7 @@ async def test_a_failed_run_still_writes_the_calls_it_made(
     owner = notebook.user_id  # read before any expire_all()
     chat_session, message = await a_conversation(session, notebook, "and the second one?")
     chat_session_id = chat_session.id
-    producer = build_producer(
+    producer = AnswerJob(
         engine=BillingEngine(notebook.id, fail=True),
         session_factory=session_factory,
         session_id=chat_session.id,
@@ -459,7 +459,7 @@ async def test_a_ledger_that_cannot_be_written_does_not_cost_the_answer(
     chat_session, message = await a_conversation(session, notebook, "and the second one?")
 
     events = await run(
-        build_producer(
+        AnswerJob(
             engine=BillingEngine(notebook.id),
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -479,7 +479,7 @@ async def test_ledger_rows_outlive_the_notebook_they_were_spent_on(
     owner, notebook_id = notebook.user_id, notebook.id  # read before any expire_all()
     chat_session, message = await a_conversation(session, notebook, "and the second one?")
     await run(
-        build_producer(
+        AnswerJob(
             engine=BillingEngine(notebook.id),
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -506,7 +506,7 @@ async def test_the_answer_is_saved_and_announced_before_its_citations_are_scored
     session: AsyncSession, notebook: Notebook, sources: list[Source], session_factory
 ):
     chat_session, message = await a_conversation(session, notebook, "why?")
-    producer = build_producer(
+    producer = AnswerJob(
         engine=VerifyingEngine(sources),
         session_factory=session_factory,
         session_id=chat_session.id,
@@ -546,7 +546,7 @@ async def test_a_failure_after_answered_still_ends_the_thread_with_done(
     """The client already acted on `answered`; an `error` now would contradict it."""
     chat_session, message = await a_conversation(session, notebook, "why?")
     events = await run(
-        build_producer(
+        AnswerJob(
             engine=VerifyingEngine(sources, fail_after_verifying=True),
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -577,7 +577,7 @@ async def test_every_answer_logs_one_line_with_every_stage(
     chat_session, message = await a_conversation(session, notebook, "why?")
     with capture_logs() as logs:
         events = await run(
-            build_producer(
+            AnswerJob(
                 engine=VerifyingEngine(sources),
                 session_factory=session_factory,
                 session_id=chat_session.id,
@@ -608,7 +608,7 @@ async def test_a_failed_answer_is_still_counted_in_the_budget(
     chat_session, message = await a_conversation(session, notebook, "why?")
     with capture_logs() as logs, pytest.raises(RuntimeError):
         await run(
-            build_producer(
+            AnswerJob(
                 engine=FailingEngine(),
                 session_factory=session_factory,
                 session_id=chat_session.id,
@@ -655,7 +655,7 @@ async def test_followups_are_sent_before_done_and_saved_on_the_answer(
     chat_session, message = await a_conversation(session, notebook, "why?")
     suggester = FakeSuggester(["And then?", "Why not?"])
     events = await run(
-        build_producer(
+        AnswerJob(
             engine=PassageEngine(),
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -690,7 +690,7 @@ async def test_a_failing_suggester_costs_the_chips_not_the_answer(
 ):
     chat_session, message = await a_conversation(session, notebook, "why?")
     events = await run(
-        build_producer(
+        AnswerJob(
             engine=PassageEngine(),
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -715,7 +715,7 @@ async def test_a_stopped_answer_gets_no_followups(
     suggester = FakeSuggester(["And then?"])
     stop = StopSignal()
     stop.request()
-    producer = build_producer(
+    producer = AnswerJob(
         engine=PassageEngine(),
         session_factory=session_factory,
         session_id=chat_session.id,
@@ -736,7 +736,7 @@ async def test_citation_scores_are_saved_before_the_chips_are_awaited(
     """The wait belongs to the chips: a reload while they are generated must already
     show the checkmarks."""
     chat_session, message = await a_conversation(session, notebook, "why?")
-    producer = build_producer(
+    producer = AnswerJob(
         engine=VerifyingEngine(sources),
         session_factory=session_factory,
         session_id=chat_session.id,

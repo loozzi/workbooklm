@@ -33,7 +33,7 @@ from api.errors import (
 from common.pagination import Page
 from models.chat import ChatMessage, ChatSession
 from repo.chat import ChatDep, HistoryTurn
-from services.chat_answers import SessionTitlerProtocol, build_producer
+from services.chat_answers import AnswerJob, SessionTitlerProtocol
 from services.chat_stream import ChatStream
 
 router = APIRouter(tags=["chat"], responses=error_responses(401))
@@ -205,7 +205,7 @@ class RunStarter:
         )
         await self._runner.start(
             thread_id,
-            build_producer(
+            AnswerJob(
                 engine=self._engine,
                 session_factory=self._session_factory,
                 session_id=chat_session.id,
