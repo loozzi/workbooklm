@@ -26,7 +26,7 @@ from api.errors import (
     error_responses,
 )
 from common.pagination import Page
-from models.source import SourceStatus, SourceType
+from models.source import Source, SourceStatus, SourceType
 from repo.sources import SourceDep
 from services.sources import SourceIntakeDep
 from services.storage import ObjectStorage
@@ -104,10 +104,7 @@ class NotebookIngestStatus(BaseModel):
             notebook_id=notebook_id,
             sources=items,
             counts=counts,
-            in_progress=any(
-                item.status in (SourceStatus.PENDING, SourceStatus.PROCESSING)
-                for item in items
-            ),
+            in_progress=any(item.status in IN_FLIGHT_STATUSES for item in items),
         )
 
 
@@ -122,6 +119,13 @@ class SourceUploadResponse(BaseModel):
 
     source_id: uuid.UUID
     status: SourceStatus
+
+
+async def _visible_source(repo: SourceDep, user: CurrentUser, source_id: uuid.UUID) -> Source:
+    source = await repo.get_by_id(visible_sources(user), source_id)
+    if not source:
+        raise ApiError(status.HTTP_404_NOT_FOUND, SOURCE_NOT_FOUND, "Source not found")
+    return source
 
 
 @router.post(
@@ -171,14 +175,10 @@ async def list_sources(
     sources = await source_repo.list_page(
         scope,
         limit=page_params.page_size,
-        offset=(page_params.page - 1) * page_params.page_size,
+        offset=page_params.offset,
     )
-    return Page[SourceResponse](
-        items=[SourceResponse.model_validate(source) for source in sources],
-        total=await source_repo.count(scope),
-        page=page_params.page,
-        page_size=page_params.page_size,
-    )
+    items = [SourceResponse.model_validate(source) for source in sources]
+    return Page[SourceResponse].of(items, await source_repo.count(scope), page_params)
 
 
 @router.get(
@@ -206,13 +206,7 @@ async def get_source(
     source_repo: SourceDep,
 ):
     """Get a source by its ID."""
-    source = await source_repo.get_by_id(visible_sources(current_user), source_id)
-    if not source:
-        raise ApiError(
-            status_code=status.HTTP_404_NOT_FOUND,
-            code=SOURCE_NOT_FOUND,
-            message="Source not found",
-        )
+    source = await _visible_source(source_repo, current_user, source_id)
 
     return SourceResponse.model_validate(source)
 
@@ -229,13 +223,7 @@ async def download_source(
     inline: bool = False,
 ):
     """Redirect to a short-lived presigned URL for the source's original file."""
-    source = await source_repo.get_by_id(visible_sources(current_user), source_id)
-    if not source:
-        raise ApiError(
-            status_code=status.HTTP_404_NOT_FOUND,
-            code=SOURCE_NOT_FOUND,
-            message="Source not found",
-        )
+    source = await _visible_source(source_repo, current_user, source_id)
 
     if source.source_type == SourceType.WEB and source.file_size_bytes == 0:
         raise ApiError(
@@ -265,13 +253,7 @@ async def delete_source(
     queue: QueueDep,
 ):
     """Delete a source, its chunks in Qdrant and its files in object storage."""
-    source = await source_repo.get_by_id(visible_sources(current_user), source_id)
-    if not source:
-        raise ApiError(
-            status_code=status.HTTP_404_NOT_FOUND,
-            code=SOURCE_NOT_FOUND,
-            message="Source not found",
-        )
+    source = await _visible_source(source_repo, current_user, source_id)
 
     await vector_store.delete_source(source.notebook_id, source.id)
     await storage.delete_prefix(ObjectStorage.prefix_for(source.notebook_id, source.id))
@@ -300,9 +282,7 @@ async def reingest_source(
     queue: QueueDep,
 ) -> SourceUploadResponse:
     """Re-enqueue ingestion for a source that is not currently being ingested."""
-    source = await source_repo.get_by_id(visible_sources(current_user), source_id)
-    if not source:
-        raise ApiError(status.HTTP_404_NOT_FOUND, SOURCE_NOT_FOUND, "Source not found")
+    source = await _visible_source(source_repo, current_user, source_id)
 
     if source.status in IN_FLIGHT_STATUSES:
         raise ApiError(

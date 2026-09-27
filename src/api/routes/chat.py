@@ -260,14 +260,10 @@ async def list_chat_sessions(
     sessions = await chat_repo.list_page(
         scope,
         limit=page_params.page_size,
-        offset=(page_params.page - 1) * page_params.page_size,
+        offset=page_params.offset,
     )
-    return Page[ChatSessionResponse](
-        items=[ChatSessionResponse.model_validate(item) for item in sessions],
-        total=await chat_repo.count(scope),
-        page=page_params.page,
-        page_size=page_params.page_size,
-    )
+    items = [ChatSessionResponse.model_validate(item) for item in sessions]
+    return Page[ChatSessionResponse].of(items, await chat_repo.count(scope), page_params)
 
 
 @router.get(
@@ -284,10 +280,7 @@ async def list_chat_messages(
     await _owned_session(chat_repo, current_user, session_id)
     messages = _flatten(await chat_repo.load_history(session_id))
     return Page[ChatMessageResponse](
-        items=messages,
-        total=len(messages),
-        page=1,
-        page_size=max(len(messages), 1),
+        items=messages, total=len(messages), page=1, page_size=max(len(messages), 1)
     )
 
 
@@ -391,13 +384,12 @@ async def most_cited_sources(
     ranked = await chat_repo.most_cited_sources(
         notebook.id,
         limit=page_params.page_size,
-        offset=(page_params.page - 1) * page_params.page_size,
+        offset=page_params.offset,
     )
-    return Page[CitedSourceResponse](
-        items=[CitedSourceResponse(source_id=sid, times_cited=n) for sid, n in ranked],
-        total=await chat_repo.count_cited_sources(notebook.id),
-        page=page_params.page,
-        page_size=page_params.page_size,
+    return Page[CitedSourceResponse].of(
+        [CitedSourceResponse(source_id=sid, times_cited=n) for sid, n in ranked],
+        await chat_repo.count_cited_sources(notebook.id),
+        page_params,
     )
 
 

@@ -111,20 +111,16 @@ async def list_notebooks(
     notebooks = await notebook_repo.list_page(
         scope,
         limit=page_params.page_size,
-        offset=(page_params.page - 1) * page_params.page_size,
+        offset=page_params.offset,
     )
     total = await notebook_repo.count(scope)
-    return Page[NotebookListItem](
-        items=[
-            NotebookListItem.model_validate(
-                {**NotebookResponse.model_validate(nb).model_dump(), "last_active_at": active}
-            )
-            for nb, active in notebooks
-        ],
-        total=total,
-        page=page_params.page,
-        page_size=page_params.page_size,
-    )
+    items = [
+        NotebookListItem.model_validate(
+            {**NotebookResponse.model_validate(nb).model_dump(), "last_active_at": active}
+        )
+        for nb, active in notebooks
+    ]
+    return Page[NotebookListItem].of(items, total, page_params)
 
 
 @router.get(

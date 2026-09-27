@@ -13,6 +13,10 @@ class PageParams:
     page: int = 1
     page_size: int = 10
 
+    @property
+    def offset(self) -> int:
+        return (self.page - 1) * self.page_size
+
 
 class Page[T](BaseModel):
     """A page of items, plus what a client needs in order to ask for the next one."""
@@ -21,6 +25,10 @@ class Page[T](BaseModel):
     total: int
     page: int
     page_size: int
+
+    @classmethod
+    def of(cls, items: Sequence[T], total: int, params: PageParams) -> "Page[T]":
+        return cls(items=items, total=total, page=params.page, page_size=params.page_size)
 
     @computed_field  # type: ignore[prop-decorator]
     @property
