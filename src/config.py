@@ -63,7 +63,6 @@ class QueueSettings(BaseModel):
 class QdrantSettings(BaseModel):
     host: str = "localhost"
     port: int = 6333
-    grpc_port: int = 6334
     use_tls: bool = False
     api_key: OptStr = None
     collection_prefix: str = "notebook_"
@@ -230,7 +229,6 @@ class AgentSettings(BaseModel):
     max_searches: int = Field(default=3, ge=1)
     recursion_limit: int = Field(default=25, ge=5)
     context_token_budget: int = Field(default=6000, ge=1000)
-    subagents_enabled: bool = Field(default=False)
 
 
 class SuggestionSettings(BaseModel):

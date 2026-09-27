@@ -21,7 +21,6 @@ class AnswerTimings:
     rewrite_ms: float = 0.0
     embed_ms: float = 0.0
     search_ms: float = 0.0
-    rerank_ms: float = 0.0
     first_token_ms: float | None = None
     generate_ms: float = 0.0
     verify_ms: float = 0.0

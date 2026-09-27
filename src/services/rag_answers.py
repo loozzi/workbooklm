@@ -285,7 +285,6 @@ def _retrieval_attributes(result: RetrievalResult) -> dict:
         "workbooklm.retrieval.rewrite_ms": result.timings.rewrite_ms,
         "workbooklm.retrieval.embed_ms": result.timings.embed_ms,
         "workbooklm.retrieval.search_ms": result.timings.search_ms,
-        "workbooklm.retrieval.rerank_ms": result.timings.rerank_ms,
     }
     for position, scored in enumerate(result.chunks):
         prefix = f"{SpanAttributes.RETRIEVAL_DOCUMENTS}.{position}."

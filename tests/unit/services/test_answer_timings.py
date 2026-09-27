@@ -20,6 +20,5 @@ def test_fields_round_and_keep_none_distinct_from_zero():
     fields = AnswerTimings(search_ms=4.56789).fields()
 
     assert fields["search_ms"] == 4.6
-    assert fields["rerank_ms"] == 0.0
     assert fields["ttft_ms"] is None
     assert fields["first_token_ms"] is None

@@ -233,13 +233,10 @@ class StageTimings(BaseModel):
     rewrite_ms: float = 0.0
     embed_ms: float = 0.0
     search_ms: float = 0.0
-    rerank_ms: float = 0.0
 
     @property
     def total_ms(self) -> float:
-        return (
-            self.condense_ms + self.rewrite_ms + self.embed_ms + self.search_ms + self.rerank_ms
-        )
+        return self.condense_ms + self.rewrite_ms + self.embed_ms + self.search_ms
 
 
 class RetrievalResult(BaseModel):

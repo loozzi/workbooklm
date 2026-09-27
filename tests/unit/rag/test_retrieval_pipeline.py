@@ -195,7 +195,6 @@ async def test_timings_are_recorded_in_milliseconds():
 
     assert result.timings.search_ms > 0
     # Stages that did not run stay at zero rather than being absent.
-    assert result.timings.rerank_ms == 0.0
     assert result.timings.total_ms >= result.timings.search_ms
 
 
