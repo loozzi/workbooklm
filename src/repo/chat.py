@@ -60,15 +60,12 @@ class ChatRepository(Repository):
             .limit(limit)
             .offset(offset)
         )
-        result = await self.db_session.execute(query)
-        return result.scalars().all()
+        return (await self.db_session.scalars(query)).all()
 
     async def get_session(
         self, scope: Select[tuple[ChatSession]], session_id: uuid.UUID
     ) -> ChatSession | None:
-        query = scope.where(ChatSession.id == session_id)
-        result = await self.db_session.execute(query)
-        return result.scalar_one_or_none()
+        return await self.db_session.scalar(scope.where(ChatSession.id == session_id))
 
     async def create_session(
         self, notebook_id: uuid.UUID, *, title: str | None = None
@@ -169,8 +166,8 @@ class ChatRepository(Repository):
     async def _existing_sources(self, source_ids: set[uuid.UUID]) -> set[uuid.UUID]:
         if not source_ids:
             return set()
-        rows = await self.db_session.execute(select(Source.id).where(Source.id.in_(source_ids)))
-        return set(rows.scalars().all())
+        rows = await self.db_session.scalars(select(Source.id).where(Source.id.in_(source_ids)))
+        return set(rows)
 
     async def conversation(self, session_id: uuid.UUID, message_id: uuid.UUID) -> list[ChatTurn]:
         """The answered turns leading up to `message_id`, as `rag/` types, oldest first."""
@@ -223,14 +220,13 @@ class ChatRepository(Repository):
         """Follow a branch down to its tip, taking the most recent answer each step."""
         current = answer
         while True:
-            deeper = await self.db_session.execute(
+            nxt = await self.db_session.scalar(
                 select(ChatAnswer)
                 .join(ChatMessage, ChatMessage.id == ChatAnswer.message_id)
                 .where(ChatMessage.parent_answer_id == current.id)
                 .order_by(ChatAnswer.created_at.desc(), ChatAnswer.id.desc())
                 .limit(1)
             )
-            nxt = deeper.scalar_one_or_none()
             if nxt is None:
                 return current
             current = nxt
@@ -249,13 +245,13 @@ class ChatRepository(Repository):
         """Fill in `confidence`/`verified` on citations already written, by ordinal."""
         if not verdicts:
             return
-        rows = await self.db_session.execute(
+        rows = await self.db_session.scalars(
             select(ChatCitation).where(
                 ChatCitation.answer_id == answer_id,
                 ChatCitation.ordinal.in_(list(verdicts)),
             )
         )
-        for citation in rows.scalars():
+        for citation in rows:
             citation.confidence, citation.verified = verdicts[citation.ordinal]
         await self.db_session.flush()
 
@@ -293,20 +289,14 @@ class ChatRepository(Repository):
 
         tip = path[-1].answer.id if path and path[-1].answer else None
         questions = (
-            (
-                await self.db_session.execute(
-                    select(ChatMessage).where(
-                        ChatMessage.session_id == session_id,
-                        ChatMessage.parent_answer_id == tip
-                        if tip is not None
-                        else ChatMessage.parent_answer_id.is_(None),
-                        ~ChatMessage.answers.any(),
-                    )
+            await self.db_session.scalars(
+                select(ChatMessage).where(
+                    ChatMessage.session_id == session_id,
+                    ChatMessage.parent_answer_id.is_not_distinct_from(tip),
+                    ~ChatMessage.answers.any(),
                 )
             )
-            .scalars()
-            .all()
-        )
+        ).all()
         if questions:
             latest = max(questions, key=lambda question: (question.created_at, question.id))
             path.append(
@@ -318,20 +308,13 @@ class ChatRepository(Repository):
         self, session_id: uuid.UUID, question: ChatMessage
     ) -> list[ChatMessage]:
         """The answered siblings of an unanswered `question`, and itself, oldest first."""
-        parent = (
-            ChatMessage.parent_answer_id == question.parent_answer_id
-            if question.parent_answer_id is not None
-            else ChatMessage.parent_answer_id.is_(None)
-        )
-        siblings = (
-            await self.db_session.execute(
-                select(ChatMessage).where(
-                    ChatMessage.session_id == session_id,
-                    parent,
-                    ChatMessage.answers.any() | (ChatMessage.id == question.id),
-                )
+        siblings = await self.db_session.scalars(
+            select(ChatMessage).where(
+                ChatMessage.session_id == session_id,
+                ChatMessage.parent_answer_id.is_not_distinct_from(question.parent_answer_id),
+                ChatMessage.answers.any() | (ChatMessage.id == question.id),
             )
-        ).scalars()
+        )
         return sorted(siblings, key=lambda sibling: (sibling.created_at, sibling.id))
 
     async def branch_to(
@@ -341,26 +324,16 @@ class ChatRepository(Repository):
         if answer_id is None:
             return []
         questions = (
-            (
-                await self.db_session.execute(
-                    select(ChatMessage).where(ChatMessage.session_id == session_id)
-                )
+            await self.db_session.scalars(
+                select(ChatMessage).where(ChatMessage.session_id == session_id)
             )
-            .scalars()
-            .all()
-        )
-        answers = (
-            (
-                await self.db_session.execute(
-                    select(ChatAnswer)
-                    .join(ChatMessage, ChatMessage.id == ChatAnswer.message_id)
-                    .where(ChatMessage.session_id == session_id)
-                    .order_by(ChatAnswer.variant_index)
-                    .options(selectinload(ChatAnswer.citations).selectinload(ChatCitation.chunks))
-                )
-            )
-            .scalars()
-            .all()
+        ).all()
+        answers = await self.db_session.scalars(
+            select(ChatAnswer)
+            .join(ChatMessage, ChatMessage.id == ChatAnswer.message_id)
+            .where(ChatMessage.session_id == session_id)
+            .order_by(ChatAnswer.variant_index)
+            .options(selectinload(ChatAnswer.citations).selectinload(ChatCitation.chunks))
         )
 
         by_question: dict[uuid.UUID, list[ChatAnswer]] = {}
@@ -393,9 +366,7 @@ class ChatRepository(Repository):
         return path
 
     def _cited_in_notebook(self, notebook_id: uuid.UUID) -> Select:
-        """Citation chunks of one notebook that still name a source — the rows both the ranking
-        and its count are taken over, so the two cannot disagree.
-        """
+        """Citation chunks of one notebook that still name a source; ranking and count share it."""
         return (
             select(ChatCitationChunk.source_id)
             .join(ChatCitation, ChatCitation.id == ChatCitationChunk.citation_id)
@@ -409,9 +380,7 @@ class ChatRepository(Repository):
         )
 
     async def count_cited_sources(self, notebook_id: uuid.UUID) -> int:
-        """How many distinct sources the notebook's answers cite — `total` for the paged
-        ranking, which the page's own length cannot stand in for.
-        """
+        """How many distinct sources the notebook's answers cite — `total` for the ranking."""
         query = select(func.count()).select_from(
             self._cited_in_notebook(notebook_id).group_by(ChatCitationChunk.source_id).subquery()
         )
