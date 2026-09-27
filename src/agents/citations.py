@@ -1,21 +1,14 @@
 # /src/agents/citations.py
 
 from collections.abc import Iterable, Sequence
-from functools import lru_cache
 
 import structlog
-import tiktoken
 from pydantic import BaseModel
 
 from rag.schemas import Chunk, ScoredChunk
+from rag.tokens import encoding
 
 log = structlog.get_logger(__name__)
-
-
-@lru_cache(maxsize=4)
-def _encoding(name: str) -> tiktoken.Encoding:
-    """Built once per tokenizer name: `get_encoding` reads the BPE ranks from disk."""
-    return tiktoken.get_encoding(name)
 
 
 class NumberedSource(BaseModel):
@@ -39,7 +32,7 @@ class CitationNumbering:
         self._max_searches = max_searches
         self._searches = 0
         self._tokens_left = context_token_budget
-        self._encoding = _encoding(tokenizer)
+        self._encoding = encoding(tokenizer)
 
     @property
     def searches(self) -> int:
