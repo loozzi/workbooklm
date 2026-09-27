@@ -37,9 +37,7 @@ from rag.schemas import (
 )
 from services.answer_timings import AnswerTimings, elapsed_ms
 from services.chat_answers import AnswerRun
-from services.chat_stream import (
-    EVENT_STATUS,
-)
+from services.chat_stream import EVENT_STATUS
 from services.llm.client import LLMClient
 from services.llm.embeddings import MeteredEmbeddingService
 from services.llm.schemas import Operation
@@ -116,15 +114,11 @@ class ModelAnswerEngine:
         )
 
     def _embedder(
-        self,
-        inner: EmbeddingService,
-        operation: Operation,
-        notebook_id: uuid.UUID | None,
-        usage: UsageSink | None,
+        self, operation: Operation, notebook_id: uuid.UUID | None, usage: UsageSink | None
     ) -> EmbeddingService:
         """The shared embedding service, metered into this answer's sink."""
         return MeteredEmbeddingService(
-            inner,
+            self._embedding_service,
             operation=operation,
             provider=self._settings.embedding.provider,
             model_name=self._settings.embedding.model,
@@ -136,16 +130,8 @@ class ModelAnswerEngine:
 class RagAnswerEngine(ModelAnswerEngine):
     """Retrieval + generation behind the `AnswerEngineProtocol` the gateway reads."""
 
-    def __init__(
-        self,
-        *,
-        verification_embedding_service: EmbeddingService | None = None,
-        **kwargs: object,
-    ) -> None:
+    def __init__(self, **kwargs: object) -> None:
         super().__init__(**kwargs)  # type: ignore[arg-type]
-        self._verification_embedding_service = (
-            verification_embedding_service or self._embedding_service
-        )
         self._generation_config = generation_config(self._settings)
         if self._retrieval_config.sparse_enabled and self._sparse_encoder is None:
             log.warning(
@@ -167,30 +153,27 @@ class RagAnswerEngine(ModelAnswerEngine):
         if notebook_id is None:
             raise ValueError("RagAnswerEngine.answer requires a notebook_id")
 
-        usage = run.usage if run is not None else None
+        run = run or AnswerRun()
+        usage, timings = run.usage, run.timings
         llm = self._client(notebook_id, usage)
         turns = list(history)
-        timings = run.timings if run is not None else AnswerTimings()
 
         yield EVENT_STATUS, {"stage": "retrieving"}
         started = time.perf_counter()
         result = await self._retrieve(
             llm,
-            self._embedder(self._embedding_service, "embed_query", notebook_id, usage),
+            self._embedder("embed_query", notebook_id, usage),
             notebook_id,
             question,
             turns,
             source_ids,
         )
         timings.record_retrieval(result.timings, elapsed_ms(started))
-        if run is not None:
-            run.retrieved_chunks = _snapshot(result)
-            run.passages = [scored.chunk.text for scored in result.chunks]
+        run.retrieved_chunks = _snapshot(result)
+        run.passages = [scored.chunk.text for scored in result.chunks]
 
         verifier = CitationVerifier(
-            self._embedder(
-                self._verification_embedding_service, "embed_verify", notebook_id, usage
-            ),
+            self._embedder("embed_verify", notebook_id, usage),
             embedding_dimension=self._settings.embedding.dimensions,
             similarity_threshold=self._settings.inference.verification_threshold,
         )

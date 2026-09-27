@@ -18,7 +18,7 @@ from rag.retrieval.pipeline import RetrievalPipeline
 from rag.schemas import ChatTurn
 from services.chat_answers import AnswerRun
 from services.llm.callbacks import UsageCallbackHandler
-from services.llm.usage import ListUsageSink, UsageSink
+from services.llm.usage import UsageSink
 from services.rag_answers import ModelAnswerEngine
 
 log = structlog.get_logger(__name__)
@@ -43,7 +43,7 @@ class AgentAnswerEngine(ModelAnswerEngine):
         if notebook_id is None:
             raise ValueError("AgentAnswerEngine.answer requires a notebook_id")
 
-        usage: UsageSink = run.usage if run is not None else ListUsageSink()
+        usage = (run or AnswerRun()).usage
         agent_settings = self._settings.agent
         queue: asyncio.Queue[Any] = asyncio.Queue()
 
@@ -108,9 +108,7 @@ class AgentAnswerEngine(ModelAnswerEngine):
     def _pipeline(self, notebook_id: uuid.UUID, usage: UsageSink) -> RetrievalPipeline:
         """This answer's pipeline: no condenser and no rewriter."""
         return RetrievalPipeline(
-            embedding_service=self._embedder(
-                self._embedding_service, "embed_query", notebook_id, usage
-            ),
+            embedding_service=self._embedder("embed_query", notebook_id, usage),
             vector_store=self._vector_store,
             embedding_dimension=self._settings.embedding.dimensions,
             sparse_encoder=self._sparse_encoder,

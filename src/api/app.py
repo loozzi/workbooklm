@@ -73,17 +73,13 @@ def _build_answer_engine(
         )
         return PlaceholderAnswerEngine()
 
-    embedding_service = build_embedding_service(settings)
     return RagAnswerEngine(
         settings=settings,
         chat_model=chat_model,
         embedding_service=TracedEmbeddingService(
-            embedding_service, model_name=settings.embedding.model
+            build_embedding_service(settings), model_name=settings.embedding.model
         ),
         vector_store=TracedVectorStore(vector_store),
-        verification_embedding_service=TracedEmbeddingService(
-            embedding_service, model_name=settings.embedding.model, span_name="verify.embed"
-        ),
         sparse_encoder=build_sparse_encoder(settings),
     )
 

@@ -150,14 +150,13 @@ def trace_session(
 class TracedEmbeddingService:
     """An `EmbeddingService` whose calls each become an EMBEDDING span."""
 
-    def __init__(self, inner: Any, model_name: str, span_name: str = "embed") -> None:
+    def __init__(self, inner: Any, model_name: str) -> None:
         self._inner = inner
         self._model_name = model_name
-        self._span_name = span_name
 
     async def aembed(self, text: str, dimension: int) -> list[float]:
         with operation_span(
-            self._span_name,
+            "embed",
             kind=OpenInferenceSpanKindValues.EMBEDDING,
             **{
                 SpanAttributes.EMBEDDING_MODEL_NAME: self._model_name,
@@ -168,7 +167,7 @@ class TracedEmbeddingService:
 
     async def abatch_embed(self, texts: Sequence[str], dimension: int) -> list[list[float]]:
         with operation_span(
-            f"{self._span_name}.batch",
+            "embed.batch",
             kind=OpenInferenceSpanKindValues.EMBEDDING,
             **{
                 SpanAttributes.EMBEDDING_MODEL_NAME: self._model_name,
