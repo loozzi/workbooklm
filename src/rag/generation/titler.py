@@ -5,7 +5,7 @@ import re
 import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from rag.generation.prompts.title import TITLE_SYSTEM_PROMPT
+from rag.generation.prompts import TITLE_SYSTEM_PROMPT
 from services.llm.client import LLMClient
 
 log = structlog.get_logger(__name__)

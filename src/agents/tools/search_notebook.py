@@ -21,7 +21,7 @@ from openinference.semconv.trace import OpenInferenceSpanKindValues, SpanAttribu
 
 from agents.citations import CitationNumbering, NumberedSource
 from common.tracing import operation_span
-from rag.generation.prompts.qa_citation import format_source
+from rag.generation.prompts import format_source
 from rag.retrieval.pipeline import RetrievalPipeline
 from rag.schemas import RetrievalConfig
 from services.chat_stream import EVENT_STATUS

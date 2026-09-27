@@ -14,7 +14,7 @@ import uuid
 import pytest
 from langchain_core.messages import AIMessageChunk
 
-from rag.generation.prompts.qa_citation import NO_CONTEXT_ANSWER
+from rag.generation.prompts import NO_CONTEXT_ANSWER
 from rag.generation.service import GenerationService
 from rag.generation.verifier import CitationVerifier
 from rag.schemas import (

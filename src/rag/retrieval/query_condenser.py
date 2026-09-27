@@ -1,25 +1,17 @@
 # /src/rag/retrieval/query_condenser.py
 
-from functools import lru_cache
 from typing import Protocol
 
 import structlog
-import tiktoken
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from rag.generation.prompts.condense import CONDENSE_SYSTEM_PROMPT
+from rag.generation.prompts import CONDENSE_SYSTEM_PROMPT
 from rag.schemas import ChatTurn
+from rag.tokens import encoding as _encoding
 from services.llm.client import LLMClient
 
 log = structlog.get_logger(__name__)
 
-_TOKENIZER = "cl100k_base"
-
-
-@lru_cache(maxsize=1)
-def _encoding() -> tiktoken.Encoding:
-    """Built once per process: `get_encoding` reads the BPE ranks from disk."""
-    return tiktoken.get_encoding(_TOKENIZER)
 
 
 class QueryCondenserProtocol(Protocol):

@@ -1,13 +1,13 @@
 # /src/rag/ingestion/chunkers/recursive.py
 
 import re
-from functools import lru_cache
 from typing import Literal
 
 import tiktoken
 
-from rag.ingestion.chunkers.base import ChunkerProtocol, rooted_section_path
+from rag.ingestion.chunkers.base import rooted_section_path
 from rag.schemas import Chunk, ChunkConfig, ChunkerError, ContentBlock, LoadedDocument
+from rag.tokens import encoding
 
 PARAGRAPH_RE = re.compile(r"\n\s*\n")
 SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
@@ -17,17 +17,15 @@ JOIN = "\n\n"
 Span = tuple[str, int, int]
 
 
-@lru_cache(maxsize=8)
 def _encoding(name: str) -> tiktoken.Encoding:
-    """The tokenizer named by `ChunkConfig.tokenizer`, built once per process."""
     try:
-        return tiktoken.get_encoding(name)
+        return encoding(name)
     except Exception as exc:
         raise ChunkerError(f"Unknown tokenizer {name!r}: {exc}") from exc
 
 
-class RecursiveChunker(ChunkerProtocol):
-    """Implements ChunkerProtocol for every source type (architecture.md §5.1)."""
+class RecursiveChunker:
+    """Token-bounded recursive splitting, for every source type."""
 
     def __init__(self, source_type: Literal["pdf", "web", "text"]) -> None:
         self._source_type = source_type

@@ -7,7 +7,7 @@ from collections.abc import Sequence
 import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from rag.generation.prompts.suggest import FOLLOWUP_SYSTEM_PROMPT, STARTER_SYSTEM_PROMPT
+from rag.generation.prompts import FOLLOWUP_SYSTEM_PROMPT, STARTER_SYSTEM_PROMPT
 from services.llm.client import LLMClient
 from services.llm.schemas import Operation
 

@@ -3,10 +3,8 @@
 import time
 from collections.abc import AsyncIterator, Sequence
 from contextlib import aclosing
-from functools import lru_cache
 
 import structlog
-import tiktoken
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
 from rag.generation.citations import (
@@ -15,12 +13,12 @@ from rag.generation.citations import (
     prefetch_finished,
     scores_as_they_land,
 )
-from rag.generation.prompts.qa_citation import (
+from rag.generation.prompts import (
     NO_CONTEXT_ANSWER,
+    QA_SYSTEM_PROMPT,
     QA_USER_TEMPLATE,
     format_context,
 )
-from rag.generation.prompts.qa_system import QA_SYSTEM_PROMPT
 from rag.generation.verifier import CitationVerifier
 from rag.schemas import (
     AnswerStreamEvent,
@@ -36,14 +34,11 @@ from rag.schemas import (
     StatusStage,
     TokenEvent,
 )
+from rag.tokens import encoding as _encoding
 from services.llm.client import LLMClient
 
 log = structlog.get_logger(__name__)
 
-@lru_cache(maxsize=4)
-def _encoding(name: str) -> tiktoken.Encoding:
-    """Built once per tokenizer name: `get_encoding` reads the BPE ranks from disk."""
-    return tiktoken.get_encoding(name)
 
 
 class GenerationService:

@@ -6,8 +6,7 @@ from typing import Literal, Protocol
 import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from rag.generation.prompts.hyde import HYDE_SYSTEM_PROMPT
-from rag.generation.prompts.multi_query import MULTI_QUERY_SYSTEM_PROMPT
+from rag.generation.prompts import HYDE_SYSTEM_PROMPT, MULTI_QUERY_SYSTEM_PROMPT
 from services.llm.client import LLMClient
 
 log = structlog.get_logger(__name__)
