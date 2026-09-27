@@ -69,7 +69,7 @@ graph TB
 | `src/repo/` | sqlalchemy, `src/models/`, `api.dependencies.SessionDep` (for its `Annotated` DI alias) | `src/rag/`, `src/api/routes` |
 | `src/services/` | sqlalchemy, redis/arq, boto3, firebase-admin, `src/repo/`, `src/rag/` (the answer engine); `sources.py` also `api.dependencies`/`api.errors`, because intake raises the API's error codes | `src/api/routes` |
 | `src/services/llm/` | langchain, tiktoken, `config.Settings` as an argument | everything else in the project — it is a leaf, because `rag/` imports it. Not `deepagents`/`langgraph` either |
-| `src/services/agent_answers.py`, `src/services/agent/` *(planned, D47)* | deepagents, langgraph, `src/rag/`, `src/services/llm/`, `src/common/tracing` | the only modules allowed `deepagents`/`langgraph`; `src/rag/` never imports them |
+| `src/services/agent_answers.py`, `src/agents/` *(D47, partly built)* | deepagents, langgraph, `src/rag/`, `src/services/llm/`, `src/common/tracing` | the only modules allowed `deepagents`/`langgraph`; `src/rag/` never imports them |
 | `src/common/` | structlog, opentelemetry/phoenix, `config` | `src/rag/` must not import it |
 | `src/api/` | `src/rag/`, `src/models/`, `src/repo/`, `src/services/`, `src/common/`, fastapi | `src/workers/` |
 | `src/workers/` | `src/rag/`, `src/models/`, `src/repo/`, `src/services/`, `src/common/`, arq | `src/api/` |
@@ -298,7 +298,7 @@ How to add the things most likely to be added.
 | **A new candidate source** (the Phase 8 graph) | Return `list[ScoredChunk]` and let RRF fusion merge it in | Inject facts into the prompt directly — that bypasses citation verification |
 | **An identity provider** (Auth0, Cognito) | Implement `IdentityVerifier`, add an `auth.provider` value, construct it in `build_identity_verifier` | Let the provider's vocabulary — claims, custom fields, SDK types — leak past that file |
 | **A role** (e.g. `reviewer`) | Extend the `UserRole` enum + migration, add a dependency next to `require_admin` | Compare `user.role` inside a route handler. The check belongs in `api/auth.py` or it will be missing from the next route |
-| **An agent tool** *(once D47 is built)* | A factory in `services/agent/tools.py` that closes over the run's scope and exposes only the arguments the model should choose; read-only unless a decision record says otherwise | Give a tool a `notebook_id`, `source_ids` or `user_id` argument. The model — and any instruction inside a source — would then pick the scope |
+| **An agent tool** | A factory in `agents/tools/` (as `search_notebook.py` does) that closes over the run's scope and exposes only the arguments the model should choose; read-only unless a decision record says otherwise | Give a tool a `notebook_id`, `source_ids` or `user_id` argument. The model — and any instruction inside a source — would then pick the scope |
 | **Sharing a notebook** | A `notebook_members` join table, consulted inside `owned_notebook` | Add a second ownership check anywhere else — the boundary is the point |
 
 Two general rules are doing the work in that table. **Anything that contributes evidence must contribute chunks** — the constraint that keeps grounding intact as the system grows, and the reason the graph layer required no changes to generation or verification. And **anything that decides permission lives in `api/auth.py`** — the constraint that keeps authorization from becoming twenty near-identical checks, one of which is wrong.
