@@ -2,10 +2,10 @@
 
 import hashlib
 import uuid
-from typing import Annotated, Protocol
+from typing import Annotated
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from fastapi import Depends, status
+from fastapi import Depends, UploadFile, status
 
 from api.dependencies import QueueDep, SessionDep, SettingsDep, StorageDep
 from api.errors import (
@@ -71,17 +71,6 @@ def normalize_url(raw: str) -> str:
     return normalized
 
 
-class UploadedFile(Protocol):
-    """What this service needs of an upload — which `fastapi.UploadFile` satisfies."""
-
-    filename: str | None
-    content_type: str | None
-    size: int | None
-
-    async def read(self, size: int = -1) -> bytes: ...
-    async def seek(self, offset: int) -> None: ...
-
-
 class SourceIntakeService:
     """Validates, stores and registers one submitted source — a file or a URL."""
 
@@ -99,7 +88,7 @@ class SourceIntakeService:
         self.queue = queue
         self.settings = settings
 
-    async def accept_upload(self, notebook_id: uuid.UUID, file: UploadedFile) -> Source:
+    async def accept_upload(self, notebook_id: uuid.UUID, file: UploadFile) -> Source:
         """Run every check, store the bytes, write the row, enqueue the job."""
         size = await self._file_size(file)
         self._reject_oversized(size)
@@ -148,7 +137,7 @@ class SourceIntakeService:
         return source
 
     @staticmethod
-    async def _file_size(file: UploadedFile) -> int:
+    async def _file_size(file: UploadFile) -> int:
         """The declared size, or the measured one when the client declared none."""
         if file.size is not None:
             return int(file.size)
@@ -202,7 +191,7 @@ class SourceIntakeService:
         self,
         *,
         notebook_id: uuid.UUID,
-        file: UploadedFile,
+        file: UploadFile,
         content: bytes,
         content_hash: str,
         source_type: SourceType,
@@ -236,15 +225,4 @@ class SourceIntakeService:
         return source
 
 
-def get_source_intake(
-    session: SessionDep,
-    source_repo: SourceDep,
-    storage: StorageDep,
-    queue: QueueDep,
-    settings: SettingsDep,
-) -> SourceIntakeService:
-    """Dependency to get the source intake service."""
-    return SourceIntakeService(session, source_repo, storage, queue, settings)
-
-
-SourceIntakeDep = Annotated[SourceIntakeService, Depends(get_source_intake)]
+SourceIntakeDep = Annotated[SourceIntakeService, Depends(SourceIntakeService)]
