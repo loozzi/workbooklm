@@ -27,7 +27,7 @@ from api.errors import (
     CHAT_SESSION_NOT_FOUND,
     CHAT_THREAD_NOT_FOUND,
     ApiError,
-    ErrorResponse,
+    error_responses,
 )
 from common.pagination import Page
 from models.chat import ChatMessage, ChatSession
@@ -35,7 +35,7 @@ from repo.chat import ChatDep, HistoryTurn
 from services.chat_answers import build_producer
 from services.chat_stream import ChatStream
 
-router = APIRouter(tags=["chat"])
+router = APIRouter(tags=["chat"], responses=error_responses(401))
 
 BLOCK_MS = 15_000
 
@@ -171,10 +171,7 @@ class CitedSourceResponse(BaseModel):
     "/notebooks/{notebook_id}/chat/sessions",
     response_model=ChatSessionResponse,
     status_code=status.HTTP_201_CREATED,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-    },
+    responses=error_responses(404),
 )
 async def create_chat_session(
     notebook: OwnedNotebook,
@@ -191,10 +188,7 @@ async def create_chat_session(
 @router.get(
     "/notebooks/{notebook_id}/chat/sessions",
     response_model=Page[ChatSessionResponse],
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-    },
+    responses=error_responses(404),
 )
 async def list_chat_sessions(
     notebook: OwnedNotebook,
@@ -219,10 +213,7 @@ async def list_chat_sessions(
 @router.get(
     "/chat/sessions/{session_id}/messages",
     response_model=Page[ChatMessageResponse],
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-    },
+    responses=error_responses(404),
 )
 async def list_chat_messages(
     session_id: uuid.UUID,
@@ -292,10 +283,7 @@ def _flatten(history: list[HistoryTurn]) -> list[ChatMessageResponse]:
 @router.patch(
     "/chat/sessions/{session_id}",
     response_model=ChatSessionResponse,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-    },
+    responses=error_responses(404),
 )
 async def rename_chat_session(
     session_id: uuid.UUID,
@@ -315,10 +303,7 @@ async def rename_chat_session(
 @router.delete(
     "/chat/sessions/{session_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-    },
+    responses=error_responses(404),
 )
 async def delete_chat_session(
     session_id: uuid.UUID,
@@ -335,10 +320,7 @@ async def delete_chat_session(
 @router.get(
     "/notebooks/{notebook_id}/chat/cited-sources",
     response_model=Page[CitedSourceResponse],
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-    },
+    responses=error_responses(404),
 )
 async def most_cited_sources(
     notebook: OwnedNotebook,
@@ -377,10 +359,7 @@ async def _owned_session(
     "/notebooks/{notebook_id}/chat",
     response_model=AskResponse,
     status_code=status.HTTP_202_ACCEPTED,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-    },
+    responses=error_responses(404),
 )
 async def ask(
     notebook: OwnedNotebook,
@@ -426,11 +405,7 @@ async def ask(
     "/chat/messages/{message_id}/retry",
     response_model=AskResponse,
     status_code=status.HTTP_202_ACCEPTED,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-        status.HTTP_409_CONFLICT: {"model": ErrorResponse},
-    },
+    responses=error_responses(404, 409),
 )
 async def retry_answer(
     message_id: uuid.UUID,
@@ -468,11 +443,7 @@ async def retry_answer(
     "/chat/messages/{message_id}/edit",
     response_model=AskResponse,
     status_code=status.HTTP_202_ACCEPTED,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-        status.HTTP_409_CONFLICT: {"model": ErrorResponse},
-    },
+    responses=error_responses(404, 409),
 )
 async def edit_question(
     message_id: uuid.UUID,
@@ -512,10 +483,7 @@ async def edit_question(
 @router.patch(
     "/chat/sessions/{session_id}/active-question",
     response_model=ChatSessionResponse,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-    },
+    responses=error_responses(404),
 )
 async def set_active_question(
     session_id: uuid.UUID,
@@ -542,10 +510,7 @@ async def set_active_question(
 @router.patch(
     "/chat/sessions/{session_id}/active-answer",
     response_model=ChatSessionResponse,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-    },
+    responses=error_responses(404),
 )
 async def set_active_answer(
     session_id: uuid.UUID,
@@ -576,8 +541,7 @@ async def set_active_answer(
     "/chat/threads/{thread_id}/events",
     responses={
         status.HTTP_200_OK: {"content": {"text/event-stream": {}}},
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+        **error_responses(404),
     },
 )
 async def thread_events(
@@ -714,10 +678,7 @@ async def _authorize_thread(
 @router.delete(
     "/chat/threads/{thread_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-    },
+    responses=error_responses(404),
 )
 async def stop_thread(
     thread_id: uuid.UUID,

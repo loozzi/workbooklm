@@ -23,7 +23,7 @@ from api.errors import (
     SOURCE_NOT_FOUND,
     SOURCE_UNAVAILABLE,
     ApiError,
-    ErrorResponse,
+    error_responses,
 )
 from common.pagination import Page
 from models.source import SourceStatus, SourceType
@@ -49,7 +49,7 @@ def _inline_type(storage_key: str) -> str:
     return _INLINE_TYPES.get(PurePosixPath(storage_key).suffix.lower(), "text/plain; charset=utf-8")
 
 
-router = APIRouter(tags=["sources"])
+router = APIRouter(tags=["sources"], responses=error_responses(401))
 
 IN_FLIGHT_STATUSES = frozenset({SourceStatus.PENDING, SourceStatus.PROCESSING})
 
@@ -128,15 +128,7 @@ class SourceUploadResponse(BaseModel):
     "/notebooks/{notebook_id}/sources",
     response_model=SourceUploadResponse,
     status_code=status.HTTP_202_ACCEPTED,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-        status.HTTP_409_CONFLICT: {"model": ErrorResponse},
-        status.HTTP_411_LENGTH_REQUIRED: {"model": ErrorResponse},
-        status.HTTP_413_CONTENT_TOO_LARGE: {"model": ErrorResponse},
-        status.HTTP_422_UNPROCESSABLE_CONTENT: {"model": ErrorResponse},
-    },
+    responses=error_responses(403, 404, 409, 411, 413, 422),
 )
 async def upload_source(
     file: UploadFile,
@@ -152,12 +144,7 @@ async def upload_source(
     "/notebooks/{notebook_id}/add-url",
     response_model=SourceUploadResponse,
     status_code=status.HTTP_202_ACCEPTED,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-        status.HTTP_409_CONFLICT: {"model": ErrorResponse},
-        status.HTTP_422_UNPROCESSABLE_CONTENT: {"model": ErrorResponse},
-    },
+    responses=error_responses(404, 409, 422),
 )
 async def add_url(
     body: AddUrlRequest,
@@ -172,11 +159,7 @@ async def add_url(
 @router.get(
     "/notebooks/{notebook_id}/sources",
     response_model=Page[SourceResponse],
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-    },
+    responses=error_responses(403, 404),
 )
 async def list_sources(
     notebook: OwnedNotebook,
@@ -201,11 +184,7 @@ async def list_sources(
 @router.get(
     "/notebooks/{notebook_id}/sources/status",
     response_model=NotebookIngestStatus,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-    },
+    responses=error_responses(403, 404),
 )
 async def notebook_ingest_status(
     notebook: OwnedNotebook,
@@ -219,10 +198,7 @@ async def notebook_ingest_status(
 @router.get(
     "/sources/{source_id}",
     response_model=SourceResponse,
-    responses={
-        status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-    },
+    responses=error_responses(403, 404),
 )
 async def get_source(
     source_id: uuid.UUID,
@@ -243,11 +219,7 @@ async def get_source(
 
 @router.get(
     "/sources/{source_id}/download",
-    responses={
-        status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-        status.HTTP_409_CONFLICT: {"model": ErrorResponse},
-    },
+    responses=error_responses(403, 404, 409),
 )
 async def download_source(
     source_id: uuid.UUID,
@@ -281,10 +253,7 @@ async def download_source(
 @router.delete(
     "/sources/{source_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    responses={
-        status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-    },
+    responses=error_responses(403, 404),
 )
 async def delete_source(
     source_id: uuid.UUID,
@@ -321,11 +290,7 @@ async def delete_source(
     "/sources/{source_id}/reingest",
     response_model=SourceUploadResponse,
     status_code=status.HTTP_202_ACCEPTED,
-    responses={
-        status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-        status.HTTP_409_CONFLICT: {"model": ErrorResponse},
-    },
+    responses=error_responses(403, 404, 409),
 )
 async def reingest_source(
     source_id: uuid.UUID,

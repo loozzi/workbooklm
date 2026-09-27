@@ -42,7 +42,7 @@ USAGE_INVALID_WINDOW = "USAGE_INVALID_WINDOW"
 class ErrorDetail(BaseModel):
     code: str
     message: str
-    details: dict[str, Any] | None = None 
+    details: dict[str, Any] | None = None
 
 
 class ErrorResponse(BaseModel):
@@ -51,16 +51,17 @@ class ErrorResponse(BaseModel):
     error: ErrorDetail
 
 
+def error_responses(*status_codes: int) -> dict[int | str, dict[str, Any]]:
+    """OpenAPI `responses` documenting these statuses as `ErrorResponse`."""
+    return {code: {"model": ErrorResponse} for code in status_codes}
+
+
 class ApiError(Exception):
     """An error with a machine-readable code, raised anywhere and rendered once."""
 
     def __init__(
-            self, 
-            status_code: int, 
-            code: str, 
-            message: str, 
-            details: dict[str, Any] | None = None
-        ) -> None:
+        self, status_code: int, code: str, message: str, details: dict[str, Any] | None = None
+    ) -> None:
         super().__init__(f"{code}: {message}")
         self.status_code = status_code
         self.code = code

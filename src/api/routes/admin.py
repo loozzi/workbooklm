@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 
 from api.auth import AdminUser, all_llm_calls, change_user
 from api.dependencies import SessionDep, SettingsDep
-from api.errors import USER_NOT_FOUND, ApiError, ErrorResponse
+from api.errors import USER_NOT_FOUND, ApiError, error_responses
 from api.routes.usage import (
     SinceQuery,
     UntilQuery,
@@ -25,13 +25,7 @@ from models.user import User, UserRole
 from repo.admin import AdminReader, AuditFilter, UserOverview
 from repo.llm_calls import LlmUsageReader
 
-router = APIRouter(prefix="/admin", tags=["admin"])
-
-_FORBIDDEN = {
-    status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-    status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
-}
-
+router = APIRouter(prefix="/admin", tags=["admin"], responses=error_responses(401, 403))
 
 class UserRef(BaseModel):
     id: uuid.UUID
@@ -124,7 +118,7 @@ class AuditLog(BaseModel):
     actions: list[AdminActionResponse]
 
 
-@router.get("/users", response_model=list[AdminUserResponse], responses=_FORBIDDEN)
+@router.get("/users", response_model=list[AdminUserResponse])
 async def list_users(_: AdminUser, session: SessionDep) -> list[AdminUserResponse]:
     """Every account, oldest first, with its notebook count and all-time spend."""
     return [AdminUserResponse.of(o) for o in await AdminReader(session).users()]
@@ -133,11 +127,7 @@ async def list_users(_: AdminUser, session: SessionDep) -> list[AdminUserRespons
 @router.patch(
     "/users/{user_id}",
     response_model=AdminUserResponse,
-    responses={
-        **_FORBIDDEN,
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-        status.HTTP_409_CONFLICT: {"model": ErrorResponse},
-    },
+    responses=error_responses(404, 409),
 )
 async def update_user(
     user_id: uuid.UUID,
@@ -158,7 +148,7 @@ async def update_user(
     return AdminUserResponse.of(overview)
 
 
-@router.get("/notebooks", response_model=list[AdminNotebook], responses=_FORBIDDEN)
+@router.get("/notebooks", response_model=list[AdminNotebook])
 async def list_notebooks(_: AdminUser, session: SessionDep) -> list[AdminNotebook]:
     """Every notebook, whoever owns it, most recently changed first."""
     return [
@@ -178,7 +168,7 @@ async def list_notebooks(_: AdminUser, session: SessionDep) -> list[AdminNoteboo
 @router.get(
     "/usage",
     response_model=AdminUsageReport,
-    responses={**_FORBIDDEN, status.HTTP_422_UNPROCESSABLE_CONTENT: {"model": ErrorResponse}},
+    responses=error_responses(422),
 )
 async def system_usage(
     _: AdminUser,
@@ -212,7 +202,7 @@ async def system_usage(
 @router.get(
     "/audit",
     response_model=AuditLog,
-    responses={**_FORBIDDEN, status.HTTP_422_UNPROCESSABLE_CONTENT: {"model": ErrorResponse}},
+    responses=error_responses(422),
 )
 async def audit_log(
     _: AdminUser,

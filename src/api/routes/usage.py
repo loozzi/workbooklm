@@ -11,11 +11,11 @@ from sqlalchemy import select
 
 from api.auth import CurrentUser, OwnedNotebook, visible_llm_calls
 from api.dependencies import SessionDep
-from api.errors import USAGE_INVALID_WINDOW, ApiError, ErrorResponse
+from api.errors import USAGE_INVALID_WINDOW, ApiError, error_responses
 from models.llm_call import LlmCall
 from repo.llm_calls import LlmUsageReader, UsageGroup, UsageTotals
 
-router = APIRouter(tags=["usage"])
+router = APIRouter(tags=["usage"], responses=error_responses(401))
 
 
 class UsageFigures(BaseModel):
@@ -113,11 +113,7 @@ def _operations(groups: list[UsageGroup]) -> list[OperationUsage]:
 @router.get(
     "/notebooks/{notebook_id}/usage",
     response_model=NotebookUsageReport,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-        status.HTTP_422_UNPROCESSABLE_CONTENT: {"model": ErrorResponse},
-    },
+    responses=error_responses(404, 422),
 )
 async def notebook_usage(
     notebook: OwnedNotebook,
@@ -148,10 +144,7 @@ async def notebook_usage(
 @router.get(
     "/me/usage",
     response_model=AccountUsageReport,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_422_UNPROCESSABLE_CONTENT: {"model": ErrorResponse},
-    },
+    responses=error_responses(422),
 )
 async def account_usage(
     current_user: CurrentUser,

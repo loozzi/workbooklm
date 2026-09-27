@@ -21,7 +21,7 @@ from api.dependencies import (
     StorageDep,
     VectorStoreDep,
 )
-from api.errors import ErrorResponse
+from api.errors import error_responses
 from common.pagination import Page
 from repo.notebooks import NotebookDep
 from services.storage import ObjectStorage
@@ -31,7 +31,7 @@ from services.suggestions import (
     starter_fingerprint,
 )
 
-router = APIRouter(tags=["notebooks"])
+router = APIRouter(tags=["notebooks"], responses=error_responses(401))
 
 
 class NotebookResponse(BaseModel):
@@ -77,10 +77,8 @@ class NotebookDetailResponse(NotebookResponse):
     "/notebooks",
     response_model=NotebookResponse,
     status_code=status.HTTP_201_CREATED,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_403_FORBIDDEN: {"model": ErrorResponse}
-    })
+    responses=error_responses(403),
+)
 async def create_notebook(
     current_user: CurrentUser,
     notebook_data: NotebookCreateRequest,
@@ -100,10 +98,8 @@ async def create_notebook(
 @router.get(
     "/notebooks",
     response_model=Page[NotebookListItem],
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_403_FORBIDDEN: {"model": ErrorResponse}
-    })
+    responses=error_responses(403),
+)
 async def list_notebooks(
     current_user: CurrentUser,
     page_params: PageParamsDep,
@@ -134,11 +130,8 @@ async def list_notebooks(
 @router.get(
     "/notebooks/{notebook_id}",
     response_model=NotebookDetailResponse,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse}
-    })
+    responses=error_responses(403, 404),
+)
 async def get_notebook(notebook: OwnedNotebook) -> NotebookDetailResponse:
     """Retrieve details of a specific notebook owned by the current user."""
     return NotebookDetailResponse.model_validate(notebook)
@@ -147,11 +140,8 @@ async def get_notebook(notebook: OwnedNotebook) -> NotebookDetailResponse:
 @router.get(
     "/notebooks/{notebook_id}/starter-questions",
     response_model=StarterQuestionsResponse,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse}
-    })
+    responses=error_responses(403, 404),
+)
 async def get_starter_questions(
     notebook: OwnedNotebook,
     session: SessionDep,
@@ -173,11 +163,8 @@ async def get_starter_questions(
 @router.patch(
     "/notebooks/{notebook_id}",
     response_model=NotebookDetailResponse,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse}
-    })
+    responses=error_responses(403, 404),
+)
 async def update_notebook(
     notebook_data: NotebookUpdateRequest,
     notebook: OwnedNotebook,
@@ -195,11 +182,8 @@ async def update_notebook(
 @router.delete(
     "/notebooks/{notebook_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse}
-    })
+    responses=error_responses(403, 404),
+)
 async def delete_notebook(
     notebook: OwnedNotebook,
     current_user: CurrentUser,

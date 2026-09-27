@@ -3,14 +3,14 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, Query
 from pydantic import BaseModel
 
 from api.auth import OwnedNotebook
 from api.dependencies import VectorStoreDep
-from api.errors import ErrorResponse
+from api.errors import error_responses
 
-router = APIRouter(tags=["chunks"])
+router = APIRouter(tags=["chunks"], responses=error_responses(401))
 
 MAX_CHUNK_IDS = 20
 
@@ -35,10 +35,7 @@ class ChunkListResponse(BaseModel):
 @router.get(
     "/notebooks/{notebook_id}/chunks",
     response_model=ChunkListResponse,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-    },
+    responses=error_responses(404),
 )
 async def get_chunks(
     notebook: OwnedNotebook,

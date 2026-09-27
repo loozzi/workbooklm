@@ -7,10 +7,10 @@ from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict
 
 from api.auth import CurrentUser
-from api.errors import ErrorResponse
+from api.errors import error_responses
 from models.user import UserRole
 
-router = APIRouter(tags=["identity"])
+router = APIRouter(tags=["identity"], responses=error_responses(401))
 
 
 class CurrentUserResponse(BaseModel):
@@ -32,7 +32,7 @@ class CurrentUserResponse(BaseModel):
 @router.get(
     "/me",
     response_model=CurrentUserResponse,
-    responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}},
+    responses=error_responses(403),
     summary="The signed-in user",
 )
 async def me(user: CurrentUser) -> CurrentUserResponse:
