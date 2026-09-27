@@ -1,19 +1,29 @@
 # /src/config.py
 
 from functools import lru_cache
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import quote_plus
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-def _blank_to_none(value: str | None) -> str | None:
-    """An empty key in .env means "absent", not an empty string."""
-    return value or None
+def _stripped(transform) -> BeforeValidator:
+    return BeforeValidator(lambda v: transform(v.strip()) if isinstance(v, str) else v)
 
 
-LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+# An empty key in .env means "absent", not an empty string.
+OptStr = Annotated[str | None, BeforeValidator(lambda value: value or None)]
+LogLevel = Annotated[
+    Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"], _stripped(str.upper)
+]
 
 
 class DatabaseSettings(BaseModel):
@@ -55,10 +65,8 @@ class QdrantSettings(BaseModel):
     port: int = 6333
     grpc_port: int = 6334
     use_tls: bool = False
-    api_key: str | None = None
+    api_key: OptStr = None
     collection_prefix: str = "notebook_"
-
-    _api_key_blank = field_validator("api_key", mode="before")(_blank_to_none)
 
     @property
     def url(self) -> str:
@@ -68,16 +76,12 @@ class QdrantSettings(BaseModel):
 class StorageSettings(BaseModel):
     """Object storage speaking the S3 protocol: MinIO in dev, real S3 in prod."""
 
-    endpoint: str | None = None
-    access_key: str | None = "minioadmin"
-    secret_key: str | None = "minioadmin"
+    endpoint: OptStr = None
+    access_key: OptStr = "minioadmin"
+    secret_key: OptStr = "minioadmin"
     bucket: str = "workbooklm-uploads"
     region: str = "us-east-1"
     presign_expires: int = 3600
-
-    _endpoint_blank = field_validator("endpoint", mode="before")(_blank_to_none)
-    _access_key_blank = field_validator("access_key", mode="before")(_blank_to_none)
-    _secret_key_blank = field_validator("secret_key", mode="before")(_blank_to_none)
 
 
 EmbeddingProvider = Literal["ollama", "openai", "cloudflare"]
@@ -110,22 +114,16 @@ class OllamaEmbeddingSettings(BaseModel):
 
 
 class OpenAIEmbeddingSettings(BaseModel):
-    api_key: str | None = None
-    base_url: str | None = None
-
-    _api_key_blank = field_validator("api_key", mode="before")(_blank_to_none)
-    _base_url_blank = field_validator("base_url", mode="before")(_blank_to_none)
+    api_key: OptStr = None
+    base_url: OptStr = None
 
 
 class CloudflareEmbeddingSettings(BaseModel):
     """Workers AI. The token needs the "Workers AI: Read" permission on the account."""
 
-    account_id: str | None = None
-    api_token: str | None = None
+    account_id: OptStr = None
+    api_token: OptStr = None
     base_url: str = "https://api.cloudflare.com/client/v4"
-
-    _account_id_blank = field_validator("account_id", mode="before")(_blank_to_none)
-    _api_token_blank = field_validator("api_token", mode="before")(_blank_to_none)
 
 
 class EmbeddingSettings(BaseModel):
@@ -205,20 +203,16 @@ class SparseEmbeddingSettings(BaseModel):
     model: str = "Qdrant/bm25"
     language: str = "english"
     disable_stemmer: bool = False
-    cache_dir: str | None = None
-
-    _cache_dir_blank = field_validator("cache_dir", mode="before")(_blank_to_none)
+    cache_dir: OptStr = None
 
 
 class LLMSettings(BaseModel):
     provider: Literal["openai", "ollama", "gemini"] = "openai"
     base_url: str | None = "https://api.openai.com/v1"
     model: str = "gpt-4o"
-    api_key: str | None = None
+    api_key: OptStr = None
     temperature: float = 0.0
     max_tokens: int = 4096
-
-    _api_key_blank = field_validator("api_key", mode="before")(_blank_to_none)
 
 
 class ChatSettings(BaseModel):
@@ -254,23 +248,18 @@ class AuthSettings(BaseModel):
 
     enabled: bool = True
     provider: Literal["firebase", "dev"] = "firebase"
-    firebase_project_id: str | None = None
-    firebase_credentials_path: str | None = None
+    firebase_project_id: OptStr = None
+    firebase_credentials_path: OptStr = None
     bootstrap_admin_emails: list[str] = Field(default_factory=list)
     last_seen_throttle_seconds: int = 300
     admin_audit_enabled: bool = True
-
-    _project_id_blank = field_validator("firebase_project_id", mode="before")(_blank_to_none)
-    _credentials_blank = field_validator("firebase_credentials_path", mode="before")(
-        _blank_to_none
-    )
 
     @field_validator("bootstrap_admin_emails", mode="before")
     @classmethod
     def _split_and_normalize(cls, value: object) -> object:
         """Accept "a@x.com, b@y.com" as well as a JSON list — a .env holds strings."""
         if isinstance(value, str):
-            value = [part for part in value.split(",")]
+            value = value.split(",")
         if isinstance(value, list):
             return [str(item).strip().lower() for item in value if str(item).strip()]
         return value
@@ -294,7 +283,7 @@ class IngestionSettings(BaseModel):
     chunk_overlap: int = 64
     min_chunk_size: int = 50
     tokenizer: str = "cl100k_base"
-    
+
     @property
     def max_file_size_bytes(self) -> int:
         """The limit as the handler needs it."""
@@ -331,16 +320,14 @@ class TracingSettings(BaseModel):
     enabled: bool = False
     endpoint: str = "http://localhost:6006"
     project_name: str = "workbooklm"
-    api_key: str | None = None
-
-    _api_key_blank = field_validator("api_key", mode="before")(_blank_to_none)
+    api_key: OptStr = None
 
 
 class LoggingSettings(BaseModel):
     """How every process in the system writes its logs."""
 
     level: LogLevel = "INFO"
-    format: Literal["auto", "json", "console"] = "auto"
+    format: Annotated[Literal["auto", "json", "console"], _stripped(str.lower)] = "auto"
 
     library_levels: dict[str, LogLevel] = Field(
         default_factory=lambda: {
@@ -351,27 +338,6 @@ class LoggingSettings(BaseModel):
         }
     )
 
-    @field_validator("level", mode="before")
-    @classmethod
-    def _uppercase_level(cls, value: object) -> object:
-        """`LEVEL=debug` is what an operator writes; `Literal` wants "DEBUG"."""
-        return value.strip().upper() if isinstance(value, str) else value
-
-    @field_validator("format", mode="before")
-    @classmethod
-    def _lowercase_format(cls, value: object) -> object:
-        return value.strip().lower() if isinstance(value, str) else value
-
-    @field_validator("library_levels", mode="before")
-    @classmethod
-    def _uppercase_library_levels(cls, value: object) -> object:
-        if isinstance(value, dict):
-            return {
-                str(name): (level.strip().upper() if isinstance(level, str) else level)
-                for name, level in value.items()
-            }
-        return value
-
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -380,7 +346,7 @@ class Settings(BaseSettings):
         env_nested_delimiter="__",
         env_prefix="WORKBOOKLM_",
         extra="ignore",
-        frozen=True
+        frozen=True,
     )
 
     environment: Literal["dev", "test", "prod"] = "dev"
