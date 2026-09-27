@@ -27,6 +27,7 @@ from rag.schemas import (
 )
 from repo.ingestion_job import IngestionJobRepository
 from repo.sources import SourceRepository
+from services.answer_timings import elapsed_ms
 from services.ledger import record_usage
 from services.llm.embeddings import MeteredEmbeddingService
 from services.llm.usage import ListUsageSink
@@ -44,50 +45,36 @@ _DEADLINE_MARGIN_SECONDS = 15
 
 async def ingest_source(ctx, source_id: str) -> None:
     """Take one source from `pending` to `processed`, or to a readable failure."""
+    job_try = ctx.get("job_try", 1)
     structlog.contextvars.clear_contextvars()
     structlog.contextvars.bind_contextvars(
-        job_id=ctx.get("job_id"),
-        job_try=ctx.get("job_try", 1),
-        source_id=source_id,
+        job_id=ctx.get("job_id"), job_try=job_try, source_id=source_id
     )
     started = time.perf_counter()
+    settings: Settings = ctx["settings"]
+    database = ctx["database"]
 
-    database = ctx.get("database")
-    storage = ctx.get("storage")
-    ingestion_service = ctx.get("ingestion_service")
-    embedding_service = ctx.get("embedding_service")
-    settings: Settings | None = ctx.get("settings")
-
-    if any(
-        component is None
-        for component in [database, storage, ingestion_service, embedding_service, settings]
-    ):
-        log.error("ingest.context_incomplete")
-        raise ValueError("One or more required components are not available in the context.")
     async with operation_span(
         "ingest.source",
-        **{"workbooklm.source_id": source_id, "workbooklm.job_try": str(ctx.get("job_try", 1))},
+        **{"workbooklm.source_id": source_id, "workbooklm.job_try": str(job_try)},
     ), database.session() as db_session:
-        source_repo = SourceRepository(db_session)
-        ingestion_job_repo = IngestionJobRepository(db_session)
-        source = await source_repo.get_source_by_id(uuid.UUID(source_id))
-
+        sources = SourceRepository(db_session)
+        jobs = IngestionJobRepository(db_session)
+        source = await sources.get_source_by_id(uuid.UUID(source_id))
         if not source:
             log.warning("ingest.source_missing")
             return
 
         structlog.contextvars.bind_contextvars(notebook_id=str(source.notebook_id))
         log.info("ingest.started", source_type=source.source_type.value)
-        root_span = current_span()
-        root_span.set(
+        span = current_span()
+        span.set(
             **{
                 SpanAttributes.INPUT_VALUE: source.filename,
                 "workbooklm.notebook_id": str(source.notebook_id),
             }
         )
-
-        job_try = ctx.get("job_try", 1)
-        ingestion_job = await ingestion_job_repo.create(
+        job = await jobs.create(
             IngestionJob(
                 source_id=source.id,
                 status=IngestionJobStatus.RUNNING,
@@ -96,110 +83,95 @@ async def ingest_source(ctx, source_id: str) -> None:
                 started_at=datetime.now(UTC),
             )
         )
-        await source_repo.set_status(source, status=SourceStatus.PROCESSING)
+        await sources.set_status(source, status=SourceStatus.PROCESSING)
         await db_session.commit()
-
         notebook = await db_session.get(Notebook, source.notebook_id)
         owner_id = notebook.user_id if notebook is not None else None
         usage = ListUsageSink()
-        metered_embedder = MeteredEmbeddingService(
-            embedding_service,
-            operation="embed_documents",
-            provider=settings.embedding.provider,
-            model_name=settings.embedding.model,
-            sink=usage,
-            notebook_id=source.notebook_id,
-        )
 
-        async def give_up(error: Exception) -> None:
-            """Fail the source for good: no retry can fix it."""
+        async def fail(error: Exception, *, dead: bool) -> None:
             await db_session.rollback()
-            await source_repo.set_status(
-                source, status=SourceStatus.FAILED, error_message=str(error)
-            )
-            await ingestion_job_repo.finish(
-                ingestion_job,
-                status=IngestionJobStatus.DEAD,
+            if dead:
+                await sources.set_status(
+                    source, status=SourceStatus.FAILED, error_message=str(error)
+                )
+            await jobs.finish(
+                job,
+                status=IngestionJobStatus.DEAD if dead else IngestionJobStatus.FAILED,
                 error_message=str(error),
                 error_type=type(error).__name__,
             )
             await db_session.commit()
 
-        deadline = _deadline_seconds(settings)
         try:
-            with tempfile.TemporaryDirectory(prefix="workbooklm-ingest-") as tmpdir:
-                budget = asyncio.timeout(deadline)
-                try:
-                    async with budget:
-                        file_path, metadata = await _materialize(
-                            source,
-                            directory=Path(tmpdir),
-                            storage=storage,
-                            source_repo=source_repo,
-                            settings=settings,
-                        )
-                        await db_session.commit()
-
-                        chunks = await ingestion_service.ingest(
-                            file_path,
-                            metadata,
-                            _chunk_config(settings),
-                            notebook_id=source.notebook_id,
-                            embedding_service=metered_embedder,
-                        )
-                except TimeoutError as e:
-                    if not budget.expired():
-                        raise
-                    raise TimeoutError(
-                        f"Ingestion did not finish within {deadline:.0f}s "
-                        "(queue.job_timeout_seconds)."
-                    ) from e
-
-            await source_repo.record_chunks(source, chunk_count=len(chunks))
-            await source_repo.set_status(source, status=SourceStatus.PROCESSED)
-            await ingestion_job_repo.finish(ingestion_job, status=IngestionJobStatus.COMPLETED)
+            chunk_count = await _ingest(ctx, source, sources, db_session, usage)
+            await sources.record_chunks(source, chunk_count=chunk_count)
+            await sources.set_status(source, status=SourceStatus.PROCESSED)
+            await jobs.finish(job, status=IngestionJobStatus.COMPLETED)
             await db_session.commit()
-            root_span.set(**{SpanAttributes.OUTPUT_VALUE: f"{len(chunks)} chunks"})
-            log.info(
-                "ingest.completed",
-                chunk_count=len(chunks),
-                duration_ms=_elapsed_ms(started),
-            )
+            span.set(**{SpanAttributes.OUTPUT_VALUE: f"{chunk_count} chunks"})
+            log.info("ingest.completed", chunk_count=chunk_count, duration_ms=_ms(started))
             await _request_starters(ctx, db_session, source.notebook_id, settings)
         except (LoaderError, ChunkerError) as e:
             log.error("ingest.failed", exc_info=True)
-            await give_up(e)
-
+            await fail(e, dead=True)
         except Exception as e:
             max_tries = settings.queue.max_tries
             if job_try >= max_tries:
-                await give_up(e)
+                await fail(e, dead=True)
                 log.error(
-                    "ingest.failed",
-                    max_tries=max_tries,
-                    duration_ms=_elapsed_ms(started),
-                    exc_info=True,
+                    "ingest.failed", max_tries=max_tries, duration_ms=_ms(started), exc_info=True
                 )
                 raise
-            await db_session.rollback()
-            await ingestion_job_repo.finish(
-                ingestion_job,
-                status=IngestionJobStatus.FAILED,
-                error_message=str(e),
-                error_type=type(e).__name__,
-            )
-            await db_session.commit()
+            await fail(e, dead=False)
+            defer = settings.queue.retry_delay_seconds * job_try
             log.warning(
-                "ingest.retry_scheduled",
-                max_tries=max_tries,
-                defer_seconds=settings.queue.retry_delay_seconds * job_try,
-                exc_info=True,
+                "ingest.retry_scheduled", max_tries=max_tries, defer_seconds=defer, exc_info=True
             )
-            raise Retry(defer=settings.queue.retry_delay_seconds * job_try) from e
+            raise Retry(defer=defer) from e
         finally:
-            await record_usage(
-                database.session, usage.records, job_id=ingestion_job.id, user_id=owner_id
-            )
+            await record_usage(database.session, usage.records, job_id=job.id, user_id=owner_id)
+
+
+async def _ingest(
+    ctx, source: Source, sources: SourceRepository, db_session, usage: ListUsageSink
+) -> int:
+    """Fetch or download the source and index it, within the job's deadline; the chunk count."""
+    settings: Settings = ctx["settings"]
+    embedder = MeteredEmbeddingService(
+        ctx["embedding_service"],
+        operation="embed_documents",
+        provider=settings.embedding.provider,
+        model_name=settings.embedding.model,
+        sink=usage,
+        notebook_id=source.notebook_id,
+    )
+    deadline = _deadline_seconds(settings)
+    with tempfile.TemporaryDirectory(prefix="workbooklm-ingest-") as tmpdir:
+        try:
+            async with asyncio.timeout(deadline) as budget:
+                file_path, metadata = await _materialize(
+                    source,
+                    directory=Path(tmpdir),
+                    storage=ctx["storage"],
+                    source_repo=sources,
+                    settings=settings,
+                )
+                await db_session.commit()
+                chunks = await ctx["ingestion_service"].ingest(
+                    file_path,
+                    metadata,
+                    _chunk_config(settings),
+                    notebook_id=source.notebook_id,
+                    embedding_service=embedder,
+                )
+        except TimeoutError as e:
+            if not budget.expired():
+                raise
+            raise TimeoutError(
+                f"Ingestion did not finish within {deadline:.0f}s (queue.job_timeout_seconds)."
+            ) from e
+    return len(chunks)
 
 
 async def _materialize(
@@ -286,8 +258,8 @@ def _chunk_config(settings: Settings) -> ChunkConfig:
     return ChunkConfig(**settings.ingestion.model_dump(include=set(ChunkConfig.model_fields)))
 
 
-def _elapsed_ms(started: float) -> float:
-    return round((time.perf_counter() - started) * 1000, 2)
+def _ms(started: float) -> float:
+    return round(elapsed_ms(started), 2)
 
 
 def _fetch_config(settings: Settings) -> WebFetchConfig:
