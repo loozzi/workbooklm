@@ -3,7 +3,7 @@
 import asyncio
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field, replace
 from typing import Protocol
@@ -321,22 +321,32 @@ def _report_timings(
     span.set(**{f"workbooklm.latency.{name}": value for name, value in fields.items()})
 
 
+async def _best_effort(
+    session_factory: SessionFactory,
+    write: Callable[[AsyncSession], Awaitable[object]],
+    failure: str,
+    **log_fields: object,
+) -> None:
+    """Run one write in its own transaction. Never raises: a lost write must not fail the run."""
+    try:
+        async with session_factory() as session:
+            await write(session)
+            await session.commit()
+    except Exception as exc:  # noqa: BLE001
+        log.warning(failure, error_type=type(exc).__name__, **log_fields)
+
+
 async def _record_verdicts(
     session_factory: SessionFactory,
     answer_id: uuid.UUID,
     verdicts: dict[int, tuple[float, bool]],
 ) -> None:
-    """Write the citation scores that arrived after the answer was saved. Never raises."""
-    if not verdicts:
-        return
-    try:
-        async with session_factory() as session:
-            await ChatRepository(session).record_verdicts(answer_id, verdicts)
-            await session.commit()
-    except Exception as exc:  # noqa: BLE001 - see above
-        log.warning(
+    """Write the citation scores that arrived after the answer was saved."""
+    if verdicts:
+        await _best_effort(
+            session_factory,
+            lambda session: ChatRepository(session).record_verdicts(answer_id, verdicts),
             "chat.citation.verdicts_write_failed",
-            error_type=type(exc).__name__,
             citations=len(verdicts),
             answer_id=str(answer_id),
         )
@@ -350,19 +360,14 @@ async def _record_usage(
     session_id: uuid.UUID,
     answer_id: uuid.UUID | None = None,
 ) -> None:
-    """Batch-insert one answer's usage into `llm_calls`. Never raises (§8.3)."""
-    if not records:
-        return
-    try:
-        async with session_factory() as session:
-            await LlmCallRepository(session).add_many(
+    """Batch-insert one answer's usage into `llm_calls` (§8.3)."""
+    if records:
+        await _best_effort(
+            session_factory,
+            lambda session: LlmCallRepository(session).add_many(
                 list(records), user_id=user_id, session_id=session_id, answer_id=answer_id
-            )
-            await session.commit()
-    except Exception as exc:  # noqa: BLE001 - a lost ledger batch must not fail the run
-        log.warning(
+            ),
             "llm_calls.write_failed",
-            error_type=type(exc).__name__,
             calls=len(records),
             answer_id=str(answer_id) if answer_id else None,
         )
@@ -383,17 +388,13 @@ async def _settle_suggestions(task: "asyncio.Task[list[str]]") -> list[str]:
 async def _record_suggestions(
     session_factory: SessionFactory, answer_id: uuid.UUID, questions: list[str]
 ) -> None:
-    """Write the chips onto the saved answer. Never raises, like `_record_verdicts`."""
-    try:
-        async with session_factory() as session:
-            await ChatRepository(session).record_suggestions(answer_id, questions)
-            await session.commit()
-    except Exception as exc:  # noqa: BLE001 - chips lost, answer kept
-        log.warning(
-            "chat.suggestions.write_failed",
-            error_type=type(exc).__name__,
-            answer_id=str(answer_id),
-        )
+    """Write the chips onto the saved answer."""
+    await _best_effort(
+        session_factory,
+        lambda session: ChatRepository(session).record_suggestions(answer_id, questions),
+        "chat.suggestions.write_failed",
+        answer_id=str(answer_id),
+    )
 
 
 async def _settle_title(task: "asyncio.Task[str]", question: str) -> str:
