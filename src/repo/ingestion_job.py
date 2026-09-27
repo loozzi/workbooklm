@@ -5,16 +5,13 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.ingestion_job import IngestionJob, IngestionJobStatus
+from repo.base import Repository
 
 
-class IngestionJobRepository:
+class IngestionJobRepository(Repository):
     """Reads and writes ingestion job attempts on one caller-owned session."""
-
-    def __init__(self, db_session: AsyncSession) -> None:
-        self.db_session = db_session
 
     async def list_for_source(self, source_id: uuid.UUID) -> Sequence[IngestionJob]:
         """Return every attempt for a source, oldest first."""

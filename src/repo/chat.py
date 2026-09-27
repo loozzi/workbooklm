@@ -3,15 +3,12 @@
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Annotated
 
-from fastapi import Depends
 from sqlalchemy import Select, func, select
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from api.dependencies import SessionDep
 from models.chat import ChatAnswer, ChatCitation, ChatCitationChunk, ChatMessage, ChatSession
+from repo.base import Repository, repository_dep
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,11 +32,8 @@ class HistoryTurn:
     question_variants: Sequence[ChatMessage] = ()
 
 
-class ChatRepository:
+class ChatRepository(Repository):
     """Reads and writes chat on one caller-owned session."""
-
-    def __init__(self, db_session: AsyncSession) -> None:
-        self.db_session = db_session
 
     def in_notebook(self, notebook_id: uuid.UUID) -> Select[tuple[ChatSession]]:
         """The chat sessions of one notebook, as a statement for `list_page`/`count`."""
@@ -56,11 +50,6 @@ class ChatRepository:
         )
         result = await self.db_session.execute(query)
         return result.scalars().all()
-
-    async def count(self, scope: Select[tuple[ChatSession]]) -> int:
-        query = select(func.count()).select_from(scope.order_by(None).subquery())
-        result = await self.db_session.execute(query)
-        return result.scalar_one()
 
     async def get_session(
         self, scope: Select[tuple[ChatSession]], session_id: uuid.UUID
@@ -406,9 +395,4 @@ class ChatRepository:
         return [(row.source_id, row.times) for row in result.all()]
 
 
-def get_chat_repository(session: SessionDep) -> ChatRepository:
-    """Dependency to get the chat repository."""
-    return ChatRepository(session)
-
-
-ChatDep = Annotated[ChatRepository, Depends(get_chat_repository)]
+ChatDep = repository_dep(ChatRepository)

@@ -3,15 +3,13 @@
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Any
 
-from fastapi import Depends
 from sqlalchemy import ColumnElement, Select, func, select
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.dependencies import SessionDep
 from models.chat import ChatSession
 from models.notebook import Notebook
+from repo.base import Repository, repository_dep
 
 
 def _last_active() -> ColumnElement[datetime]:
@@ -25,11 +23,8 @@ def _last_active() -> ColumnElement[datetime]:
     return func.coalesce(last_session, Notebook.created_at)
 
 
-class NotebookRepository:
+class NotebookRepository(Repository):
     """Reads and writes notebooks on one caller-owned session."""
-
-    def __init__(self, db_session: AsyncSession) -> None:
-        self.db_session = db_session
 
     async def list_page(
         self, scope: Select[tuple[Notebook]], *, limit: int, offset: int
@@ -44,12 +39,6 @@ class NotebookRepository:
         )
         result = await self.db_session.execute(query)
         return [(notebook, active) for notebook, active in result.all()]
-
-    async def count(self, scope: Select[tuple[Notebook]]) -> int:
-        """How many rows `scope` matches, ignoring paging."""
-        query = select(func.count()).select_from(scope.order_by(None).subquery())
-        result = await self.db_session.execute(query)
-        return result.scalar_one()
 
     async def create(
         self, *, user_id: uuid.UUID, name: str, description: str | None
@@ -73,9 +62,4 @@ class NotebookRepository:
         await self.db_session.flush()
 
 
-def get_notebook_repository(session: SessionDep) -> NotebookRepository:
-    """Dependency to get the notebook repository."""
-    return NotebookRepository(session)
-
-
-NotebookDep = Annotated[NotebookRepository, Depends(get_notebook_repository)]
+NotebookDep = repository_dep(NotebookRepository)

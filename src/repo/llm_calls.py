@@ -13,14 +13,12 @@ from models.chat import ChatSession
 from models.llm_call import LlmCall, LlmCallStatus
 from models.notebook import Notebook
 from models.user import User
+from repo.base import Repository
 from services.llm.schemas import LLMUsage
 
 
-class LlmCallRepository:
+class LlmCallRepository(Repository):
     """Batch-inserts usage records on one caller-owned session. The caller commits."""
-
-    def __init__(self, db_session: AsyncSession) -> None:
-        self.db_session = db_session
 
     async def add_many(
         self,

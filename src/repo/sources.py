@@ -2,22 +2,18 @@
 
 import uuid
 from collections.abc import Sequence
-from typing import Annotated, Any
+from typing import Any
 
-from fastapi import Depends
 from sqlalchemy import Row, Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.dependencies import SessionDep
 from models.notebook import Notebook
 from models.source import Source, SourceStatus
+from repo.base import Repository, repository_dep
 
 
-class SourceRepository:
+class SourceRepository(Repository):
     """Reads and writes sources on one caller-owned session."""
-
-    def __init__(self, db_session: AsyncSession) -> None:
-        self.db_session = db_session
 
     async def list_page(
         self, scope: Select[tuple[Source]], *, limit: int, offset: int
@@ -80,12 +76,6 @@ class SourceRepository:
         """Delete a source. The caller commits."""
         await session.delete(source)
         await session.flush()
-
-    async def count(self, scope: Select[tuple[Source]]) -> int:
-        """How many rows `scope` matches, ignoring paging."""
-        query = select(func.count()).select_from(scope.order_by(None).subquery())
-        result = await self.db_session.execute(query)
-        return result.scalar_one()
 
     async def count_for_notebook(self, notebook_id: uuid.UUID) -> int:
         """How many sources belong to a notebook, ignoring paging."""
@@ -183,9 +173,4 @@ class SourceRepository:
         await self.db_session.flush()
 
 
-def get_source_repository(session: SessionDep) -> SourceRepository:
-    """A dependency that yields a SourceRepository on the caller's session."""
-    return SourceRepository(session)
-
-
-SourceDep = Annotated[SourceRepository, Depends(get_source_repository)]
+SourceDep = repository_dep(SourceRepository)

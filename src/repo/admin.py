@@ -7,7 +7,6 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import ColumnElement, func, select
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from models.admin_action import AdminAction, AdminActionTarget
@@ -15,6 +14,7 @@ from models.llm_call import LlmCall
 from models.notebook import Notebook
 from models.source import Source
 from models.user import User
+from repo.base import Repository
 from repo.llm_calls import quantize_cost
 
 
@@ -68,11 +68,8 @@ class AuditFilter:
         return conditions
 
 
-class AdminReader:
+class AdminReader(Repository):
     """Read-only, on one caller-owned session."""
-
-    def __init__(self, db_session: AsyncSession) -> None:
-        self.db_session = db_session
 
     async def users(self, only: uuid.UUID | None = None) -> list[UserOverview]:
         """Every account, oldest first — or just `only`, for a PATCH's response."""
