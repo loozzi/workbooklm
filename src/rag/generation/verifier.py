@@ -2,10 +2,11 @@
 
 import asyncio
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Sequence
 
 import structlog
 
+from rag.generation.citations import SENTENCE_BREAK, sentence_claim
 from rag.retrieval.embeddings import EmbeddingService
 from rag.schemas import Citation, ScoredChunk
 
@@ -20,15 +21,6 @@ def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
     if left_norm == 0.0 or right_norm == 0.0:
         return 0.0
     return dot / (left_norm * right_norm)
-
-
-def known_vectors(chunks: Sequence[ScoredChunk], dimension: int) -> dict[str, list[float]]:
-    """Chunk text -> its stored dense vector, for the chunks that came with one."""
-    return {
-        scored.chunk.text: scored.dense_vector
-        for scored in chunks
-        if scored.dense_vector is not None and len(scored.dense_vector) == dimension
-    }
 
 
 class CitationVerifier:
@@ -46,11 +38,9 @@ class CitationVerifier:
 
     def session(self, context: Sequence[ScoredChunk] = ()) -> "VerificationSession":
         """A fresh embedding cache for one streamed answer. Close it with `aclose`."""
-        session = VerificationSession(
-            self._embedding_service, self._embedding_dimension, self._threshold
+        return VerificationSession(
+            self._embedding_service, self._embedding_dimension, self._threshold, context
         )
-        session.seed(known_vectors(context, self._embedding_dimension))
-        return session
 
 
 class VerificationSession:
@@ -61,17 +51,57 @@ class VerificationSession:
         embedding_service: EmbeddingService,
         embedding_dimension: int,
         similarity_threshold: float,
+        context: Sequence[ScoredChunk] = (),
     ) -> None:
         self._embedding_service = embedding_service
         self._embedding_dimension = embedding_dimension
         self._threshold = similarity_threshold
+        self._sources = [scored.chunk for scored in context]
         self._slots: dict[str, tuple[asyncio.Task[list[list[float]]], int]] = {}
         self._tasks: list[asyncio.Task[list[list[float]]]] = []
-        self._known: dict[str, list[float]] = {}
+        # Chunks read back from Qdrant carry their vector: no embedding call for them (D46).
+        self._known: dict[str, list[float]] = {
+            scored.chunk.text: scored.dense_vector
+            for scored in context
+            if scored.dense_vector is not None
+            and len(scored.dense_vector) == embedding_dimension
+        }
 
-    def seed(self, vectors: Mapping[str, list[float]]) -> None:
-        """Vectors for texts that need no embedding call (see `known_vectors`)."""
-        self._known.update(vectors)
+    def prefetch_sentences(self, unfinished: str) -> str:
+        """Start embedding every sentence `unfinished` completes; return the rest."""
+        *finished, rest = SENTENCE_BREAK.split(unfinished)
+        for sentence in finished:
+            claim, markers = sentence_claim(sentence)
+            chunk_texts = [self._source_text(m) for m in sorted(markers)]
+            chunk_texts = [text for text in chunk_texts if text is not None]
+            if claim and chunk_texts:
+                self.prefetch([claim, *chunk_texts])
+        return rest
+
+    async def scores(
+        self, citations: Sequence[Citation], claims: dict[int, list[str]]
+    ) -> AsyncIterator[Citation]:
+        """Each citation, scored, as soon as its own vectors are back."""
+        tasks = [
+            asyncio.create_task(
+                self.ascore(
+                    citation,
+                    claims.get(citation.index, []),
+                    [self._source_text(citation.index) or ""],
+                )
+            )
+            for citation in citations
+        ]
+        try:
+            for next_done in asyncio.as_completed(tasks):
+                yield await next_done
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _source_text(self, marker: int) -> str | None:
+        return self._sources[marker - 1].text if 1 <= marker <= len(self._sources) else None
 
     def prefetch(self, texts: Sequence[str]) -> None:
         """Start embedding every text not already started, in one call."""

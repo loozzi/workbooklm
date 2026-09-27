@@ -10,8 +10,6 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 from rag.generation.citations import (
     claims_by_marker,
     extract_citations,
-    prefetch_finished,
-    scores_as_they_land,
 )
 from rag.generation.prompts import (
     NO_CONTEXT_ANSWER,
@@ -88,7 +86,7 @@ class GenerationService:
                 pieces.append(text)
                 yield TokenEvent(text=text)
                 if verification is not None:
-                    unfinished = prefetch_finished(verification, unfinished + text, sources)
+                    unfinished = verification.prefetch_sentences(unfinished + text)
 
             answer_text = "".join(pieces)
             claims = claims_by_marker(answer_text)
@@ -102,9 +100,7 @@ class GenerationService:
                 return
 
             yield StatusEvent(stage=StatusStage.VERIFYING)
-            async with aclosing(
-                scores_as_they_land(verification, citations, claims, sources)
-            ) as scores:
+            async with aclosing(verification.scores(citations, claims)) as scores:
                 async for verified in scores:
                     yield CitationEvent.of(verified)
         finally:
