@@ -2,7 +2,6 @@
 
 from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
-from types import TracebackType
 from typing import Any
 
 import structlog
@@ -81,77 +80,6 @@ def _otlp_endpoint(base: str) -> str:
     return trimmed if trimmed.endswith("/v1/traces") else f"{trimmed}/v1/traces"
 
 
-class operation_span:
-    """One span around a whole unit of work, so its LLM calls become one trace."""
-
-    def __init__(
-        self,
-        name: str,
-        kind: OpenInferenceSpanKindValues = OpenInferenceSpanKindValues.CHAIN,
-        **attributes: AttributeValue | None,
-    ) -> None:
-        self._name = name
-        self._attributes: dict[str, AttributeValue] = {
-            key: value for key, value in attributes.items() if value is not None
-        }
-        self._attributes[SpanAttributes.OPENINFERENCE_SPAN_KIND] = kind.value
-        if _service is not None:
-            self._attributes.setdefault("workbooklm.service", _service)
-        self._span = None
-        self._active = None
-
-    def _context_attributes(self) -> dict[str, AttributeValue]:
-        """`session.id` / `user.id` set by an enclosing `trace_session`."""
-        return {key: value for key, value in get_attributes_from_context() if value}
-
-    def set(self, **attributes: AttributeValue | None) -> None:
-        """Record attributes that are only known once the work is done."""
-        for key, value in attributes.items():
-            if value is not None and self._active is not None:
-                self._active.set_attribute(key, value)
-
-    def __enter__(self) -> "operation_span":
-        self._span = trace.get_tracer(_TRACER).start_as_current_span(
-            self._name, attributes={**self._context_attributes(), **self._attributes}
-        )
-        self._active = self._span.__enter__()
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        if self._span is not None:
-            self._span.__exit__(exc_type, exc, traceback)
-            self._span = None
-            self._active = None
-
-    async def __aenter__(self) -> "operation_span":
-        return self.__enter__()
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        self.__exit__(exc_type, exc, traceback)
-
-
-def trace_session(
-    session_id: object | None, user_id: object | None = None
-) -> AbstractContextManager[object]:
-    """Stamp every span opened inside with `session.id` (and `user.id`)."""
-    if session_id is None and user_id is None:
-        return nullcontext()
-    return using_attributes(
-        session_id=str(session_id) if session_id is not None else "",
-        user_id=str(user_id) if user_id is not None else "",
-    )
-
-
 class SpanHandle:
     """A span to annotate later, from code that did not open it."""
 
@@ -168,6 +96,55 @@ class SpanHandle:
 def current_span() -> SpanHandle:
     """The span current right now, as a handle. A no-op span when tracing is off."""
     return SpanHandle(trace.get_current_span())
+
+
+class operation_span(SpanHandle):
+    """One span around a whole unit of work, so its LLM calls become one trace."""
+
+    def __init__(
+        self,
+        name: str,
+        kind: OpenInferenceSpanKindValues = OpenInferenceSpanKindValues.CHAIN,
+        **attributes: AttributeValue | None,
+    ) -> None:
+        super().__init__(trace.INVALID_SPAN)
+        self._name = name
+        self._attributes = {key: value for key, value in attributes.items() if value is not None}
+        self._attributes[SpanAttributes.OPENINFERENCE_SPAN_KIND] = kind.value
+        if _service is not None:
+            self._attributes.setdefault("workbooklm.service", _service)
+        self._current = None
+
+    def __enter__(self) -> "operation_span":
+        # `session.id` / `user.id` from an enclosing `trace_session`.
+        context = {key: value for key, value in get_attributes_from_context() if value}
+        self._current = trace.get_tracer(_TRACER).start_as_current_span(
+            self._name, attributes={**context, **self._attributes}
+        )
+        self._span = self._current.__enter__()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._current.__exit__(*exc_info)
+        self._span = trace.INVALID_SPAN
+
+    async def __aenter__(self) -> "operation_span":
+        return self.__enter__()
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        self.__exit__(*exc_info)
+
+
+def trace_session(
+    session_id: object | None, user_id: object | None = None
+) -> AbstractContextManager[object]:
+    """Stamp every span opened inside with `session.id` (and `user.id`)."""
+    if session_id is None and user_id is None:
+        return nullcontext()
+    return using_attributes(
+        session_id=str(session_id) if session_id is not None else "",
+        user_id=str(user_id) if user_id is not None else "",
+    )
 
 
 class TracedEmbeddingService:
