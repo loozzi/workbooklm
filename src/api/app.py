@@ -16,12 +16,15 @@ from api.routes import admin, chat, chunks, health, me, notebooks, sources, usag
 from common.logging import configure_logging
 from common.tracing import TracedEmbeddingService, TracedVectorStore, configure_tracing
 from config import Settings, get_settings
-from rag.retrieval.embeddings import EmbeddingService, embedding_fingerprint
-from rag.retrieval.sparse_encoder import SparseEncoder
 from rag.retrieval.vector_store import VectorStore
 from services.chat_answers import AnswerEngineProtocol, PlaceholderAnswerEngine
 from services.chat_runner import ChatRunner
 from services.chat_stream import ChatStream
+from services.components import (
+    build_embedding_service,
+    build_sparse_encoder,
+    build_vector_store,
+)
 from services.database import Database
 from services.identity import build_identity_verifier
 from services.llm.factory import build_chat_model
@@ -36,14 +39,7 @@ def _build_clients(app: FastAPI, settings: Settings) -> None:
     """Construct the clients. Nothing here talks to the network yet."""
     app.state.settings = settings
     app.state.database = Database(settings.database)
-    app.state.vector_store = VectorStore(
-        url=settings.qdrant.url,
-        api_key=settings.qdrant.api_key,
-        collection_prefix=settings.qdrant.collection_prefix,
-        embedding_tag=embedding_fingerprint(
-            settings.embedding.provider, settings.embedding.model, settings.embedding.dimensions
-        ),
-    )
+    app.state.vector_store = build_vector_store(settings)
     app.state.storage = ObjectStorage(settings.storage)
     app.state.queue = QueueClient(settings.queue)
     app.state.chat_stream = ChatStream(
@@ -77,24 +73,7 @@ def _build_answer_engine(
         )
         return PlaceholderAnswerEngine()
 
-    embedding_service = EmbeddingService(
-        provider=settings.embedding.provider,
-        model=settings.embedding.model,
-        base_url=settings.embedding.base_url,
-        api_key=settings.embedding.api_key,
-        account_id=settings.embedding.account_id,
-        dimensions=settings.embedding.dimensions,
-    )
-    sparse_encoder = (
-        SparseEncoder(
-            model=settings.sparse_embedding.model,
-            language=settings.sparse_embedding.language,
-            disable_stemmer=settings.sparse_embedding.disable_stemmer,
-            cache_dir=settings.sparse_embedding.cache_dir,
-        )
-        if settings.sparse_embedding.enabled
-        else None
-    )
+    embedding_service = build_embedding_service(settings)
     return RagAnswerEngine(
         settings=settings,
         chat_model=chat_model,
@@ -105,7 +84,7 @@ def _build_answer_engine(
         verification_embedding_service=TracedEmbeddingService(
             embedding_service, model_name=settings.embedding.model, span_name="verify.embed"
         ),
-        sparse_encoder=sparse_encoder,
+        sparse_encoder=build_sparse_encoder(settings),
     )
 
 
@@ -209,12 +188,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(RequestContextMiddleware)
     register_error_handlers(app)
     app.state.identity_verifier = build_identity_verifier(resolved)
-    app.include_router(admin.router)
-    app.include_router(chat.router)
-    app.include_router(chunks.router)
-    app.include_router(health.router)
-    app.include_router(me.router)
-    app.include_router(notebooks.router)
-    app.include_router(sources.router)
-    app.include_router(usage.router)
+    for module in (admin, chat, chunks, health, me, notebooks, sources, usage):
+        app.include_router(module.router)
     return app

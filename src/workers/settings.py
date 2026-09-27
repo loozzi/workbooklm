@@ -7,9 +7,11 @@ from common.logging import configure_logging
 from common.tracing import TracedEmbeddingService, TracedVectorStore, configure_tracing
 from config import Settings
 from rag.ingestion.service import IngestionService
-from rag.retrieval.embeddings import EmbeddingService, embedding_fingerprint
-from rag.retrieval.sparse_encoder import SparseEncoder
-from rag.retrieval.vector_store import VectorStore
+from services.components import (
+    build_embedding_service,
+    build_sparse_encoder,
+    build_vector_store,
+)
 from services.database import Database
 from services.llm.factory import build_chat_model
 from services.queue import QueueClient
@@ -21,6 +23,7 @@ settings = Settings()
 
 log = structlog.get_logger(__name__)
 
+
 async def startup(ctx):
     """Startup hook for the ingestion worker."""
     configure_tracing(settings, service="worker")
@@ -28,34 +31,10 @@ async def startup(ctx):
     log.info("worker.starting", environment=settings.environment)
 
     database = Database(settings.database)
-    vector_store = VectorStore(
-        url=settings.qdrant.url,
-        api_key=settings.qdrant.api_key,
-        collection_prefix=settings.qdrant.collection_prefix,
-        embedding_tag=embedding_fingerprint(
-            settings.embedding.provider, settings.embedding.model, settings.embedding.dimensions
-        ),
-    )
+    vector_store = build_vector_store(settings)
     storage = ObjectStorage(settings.storage)
-    embedding_service = EmbeddingService(
-        provider=settings.embedding.provider,
-        model=settings.embedding.model,
-        base_url=settings.embedding.base_url,
-        api_key=settings.embedding.api_key,
-        account_id=settings.embedding.account_id,
-        dimensions=settings.embedding.dimensions,
-    )
-
-    sparse_encoder = (
-        SparseEncoder(
-            model=settings.sparse_embedding.model,
-            language=settings.sparse_embedding.language,
-            disable_stemmer=settings.sparse_embedding.disable_stemmer,
-            cache_dir=settings.sparse_embedding.cache_dir,
-        )
-        if settings.sparse_embedding.enabled
-        else None
-    )
+    embedding_service = build_embedding_service(settings)
+    sparse_encoder = build_sparse_encoder(settings)
 
     await database.connect()
     await vector_store.connect()
@@ -88,16 +67,15 @@ async def startup(ctx):
 
     log.info("worker.started")
 
+
 async def shutdown(ctx):
     """Shutdown hook for the ingestion worker."""
     log.info("worker.stopping")
-    if 'database' in ctx:
-        await ctx['database'].close()
-    if 'vector_store' in ctx:
-        await ctx['vector_store'].close()
-    if 'storage' in ctx:
-        await ctx['storage'].close()
+    for name in ("database", "vector_store", "storage"):
+        if name in ctx:
+            await ctx[name].close()
     log.info("worker.stopped")
+
 
 class WorkerSettings:
     """Settings for the ingestion worker."""
@@ -107,7 +85,7 @@ class WorkerSettings:
             ingest_source,
             name="ingest_source",
             max_tries=settings.queue.max_tries,
-            timeout=settings.queue.job_timeout_seconds
+            timeout=settings.queue.job_timeout_seconds,
         ),
         func(refresh_starter_questions, name="refresh_starter_questions", max_tries=1, timeout=120),
     ]
