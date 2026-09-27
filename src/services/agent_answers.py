@@ -1,21 +1,4 @@
 # /src/services/agent_answers.py
-"""The agent answer engine: Deep Agents, with retrieval as one tool (D47, §5.7).
-
-A second `AnswerEngineProtocol` beside `RagAnswerEngine`. The gateway, persistence,
-the conversation tree and the Redis Stream do not know which one answered.
-
-Structured like `RagAnswerEngine`: long-lived collaborators on `__init__`, and
-everything per answer — the numbering, the metered embedder, the pipeline, the tool,
-the agent itself — built inside `answer`. Compiling the agent per answer costs
-milliseconds and guarantees nothing leaks from one chat into another: the tool
-closes over this answer's notebook, and the numbering is this answer's alone.
-
-No checkpointer. The conversation is a tree in Postgres (D40–D41), and a retry or an
-edit starts a new branch; a checkpointer keyed on a thread id would remember the
-branch the user just left. History is sent in full each run, as the RAG engine does.
-
-`deepagents` and `langgraph` are imported here and under `agents/` only (§3.1).
-"""
 
 import asyncio
 import uuid
@@ -49,9 +32,6 @@ from services.rag_answers import retrieval_config
 
 log = structlog.get_logger(__name__)
 
-# The main agent's name. Deep Agents stamps it on every run of the main agent as
-# `lc_agent_name`, which is how `UsageCallbackHandler` tells a subagent's turn from
-# the main agent's — so both must be given the same string.
 AGENT_NAME = "workbooklm"
 
 
@@ -68,9 +48,6 @@ class AgentAnswerEngine:
         sparse_encoder: SparseEncoder | None = None,
     ) -> None:
         self._settings = settings
-        # The app's instance, never a "provider:model" string: Deep Agents would build
-        # a fresh model from a string, without `factory.py`'s provider quirks, and an
-        # OpenAI stream built that way reports zero tokens to the ledger.
         self._chat_model = chat_model
         self._embedding_service = embedding_service
         self._vector_store = vector_store
@@ -87,18 +64,12 @@ class AgentAnswerEngine:
         run: AnswerRun | None = None,
         **_: object,
     ) -> AsyncIterator[tuple[str, dict]]:
-        """One answer as wire events: `status`es, then `token`s.
-
-        No `done` and no `error`, as for `RagAnswerEngine`. A `GraphRecursionError`
-        (the step limit, a safety net) propagates and becomes `error` in `ChatRunner`.
-        """
+        """One answer as wire events: `status`es, then `token`s."""
         if notebook_id is None:
             raise ValueError("AgentAnswerEngine.answer requires a notebook_id")
 
         usage: UsageSink = run.usage if run is not None else ListUsageSink()
         agent_settings = self._settings.agent
-        # One queue for the tool's `searching` events and the graph's parts, so they
-        # reach the wire in the order they happened (see `_merged`).
         queue: asyncio.Queue[Any] = asyncio.Queue()
 
         tool = make_search_tool(
@@ -120,8 +91,6 @@ class AgentAnswerEngine:
             name=AGENT_NAME,
         )
         config = {
-            # Propagated by LangChain into every nested run, subagents included, so
-            # every model call of this answer lands in its sink (§8.3).
             "callbacks": [
                 UsageCallbackHandler(
                     usage,
@@ -150,8 +119,6 @@ class AgentAnswerEngine:
                 yield item
         for event in translator.finish():
             yield event
-        # `translator.sources` is the answer's source list: citations, verification
-        # and the run's snapshot are built from it after the text (§5.7, §8).
 
     async def title(
         self,
@@ -178,11 +145,7 @@ class AgentAnswerEngine:
         )
 
     def _messages(self, question: str, history: Sequence[ChatTurn]) -> list[BaseMessage]:
-        """The last `history_turns` of the conversation, then the question.
-
-        The same window the RAG engine sends, so switching engines does not change
-        how much of the conversation the model sees.
-        """
+        """The last `history_turns` of the conversation, then the question."""
         turns = list(history)[-self._settings.inference.history_turns :]
         messages: list[BaseMessage] = [
             HumanMessage(turn.content) if turn.role == "user" else AIMessage(turn.content)
@@ -192,12 +155,7 @@ class AgentAnswerEngine:
         return messages
 
     def _pipeline(self, notebook_id: uuid.UUID, usage: UsageSink) -> RetrievalPipeline:
-        """This answer's pipeline: no condenser and no rewriter.
-
-        The agent writes standalone queries, and the tool turns both stages off
-        (`make_search_tool`). Leaving them out of the wiring as well means a config
-        that asked for them fails loudly in `_check_wiring` instead of spending calls.
-        """
+        """This answer's pipeline: no condenser and no rewriter."""
         return RetrievalPipeline(
             embedding_service=MeteredEmbeddingService(
                 self._embedding_service,
@@ -240,24 +198,12 @@ class _Failed:
 async def _merged(
     stream: AsyncIterator[dict[str, Any]], queue: asyncio.Queue[Any]
 ) -> AsyncIterator[Any]:
-    """The graph stream and the tool's events, in the order they happened.
-
-    The graph is pumped into the same queue the tool pushes onto, from a task of its
-    own. Reading the two sources separately would hold `searching` back until the
-    next graph part — which, for a search, is its result: the user would see
-    "searching" only once the search was over.
-
-    Closing this generator (Stop, a disconnect) cancels the pump, and with it the
-    graph run and any model call in flight. The pump is created inside the caller's
-    context, so it inherits the answer's trace span.
-    """
+    """The graph stream and the tool's events, in the order they happened."""
 
     async def pump() -> None:
         try:
             async for part in stream:
                 queue.put_nowait(_GraphPart(part))
-        # Exception, not BaseException: a CancelledError is this generator closing,
-        # and nobody is left to read a `_Failed`.
         except Exception as exc:
             queue.put_nowait(_Failed(exc))
         else:
