@@ -68,6 +68,11 @@ class ApiError(Exception):
         self.details = details
 
 
+def not_found(code: str, what: str) -> ApiError:
+    """The 404 for something that is not there, or that the caller may not see."""
+    return ApiError(404, code, f"The requested {what} could not be found.")
+
+
 async def api_error_handler(request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, ApiError)
     log.info("api.error", code=exc.code, status_code=exc.status_code)

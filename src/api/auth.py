@@ -21,6 +21,7 @@ from api.errors import (
     AUTH_TOKEN_EXPIRED,
     NOTEBOOK_NOT_FOUND,
     ApiError,
+    not_found,
 )
 from config import Settings
 from models.admin_action import AdminAction, AdminActionTarget, AdminActionType
@@ -145,7 +146,7 @@ async def owned_notebook(
         await session.commit()
         return notebook
 
-    raise ApiError(404, NOTEBOOK_NOT_FOUND, "The requested notebook could not be found.")
+    raise not_found(NOTEBOOK_NOT_FOUND, "notebook")
 
 
 OwnedNotebook = Annotated[Notebook, Depends(owned_notebook)]

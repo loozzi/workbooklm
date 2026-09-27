@@ -24,6 +24,7 @@ from api.errors import (
     SOURCE_UNAVAILABLE,
     ApiError,
     error_responses,
+    not_found,
 )
 from common.pagination import Page
 from models.source import Source, SourceStatus, SourceType
@@ -124,7 +125,7 @@ class SourceUploadResponse(BaseModel):
 async def _visible_source(repo: SourceDep, user: CurrentUser, source_id: uuid.UUID) -> Source:
     source = await repo.get_by_id(visible_sources(user), source_id)
     if not source:
-        raise ApiError(status.HTTP_404_NOT_FOUND, SOURCE_NOT_FOUND, "Source not found")
+        raise not_found(SOURCE_NOT_FOUND, "source")
     return source
 
 

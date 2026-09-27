@@ -5,13 +5,13 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, Query
 from pydantic import BaseModel, ConfigDict, model_validator
 from sqlalchemy import func, select
 
 from api.auth import AdminUser, all_llm_calls, change_user
 from api.dependencies import SessionDep, SettingsDep
-from api.errors import USER_NOT_FOUND, ApiError, error_responses
+from api.errors import USER_NOT_FOUND, error_responses, not_found
 from api.routes.usage import (
     SinceQuery,
     UntilQuery,
@@ -139,7 +139,7 @@ async def update_user(
     """Set another account's role and/or status."""
     target = await session.get(User, user_id)
     if target is None:
-        raise ApiError(status.HTTP_404_NOT_FOUND, USER_NOT_FOUND, "No such user.")
+        raise not_found(USER_NOT_FOUND, "user")
     await change_user(
         session, settings, admin=admin, target=target, role=change.role, is_active=change.is_active
     )
