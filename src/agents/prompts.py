@@ -1,17 +1,4 @@
 # /src/agents/prompts.py
-"""The agent's system prompt: `QA_SYSTEM_PROMPT`'s grounding rules, plus the tool loop.
-
-The citation rules are the same as the RAG engine's, word for word where they can be,
-because `rag/generation/citations.py` reads both engines' answers with one parser:
-`[n]` at the end of the sentence it supports, never an invented number.
-
-What is new is about the loop. *Search before answering* backs up the forcing
-middleware and the translator's no-token-before-a-source rule (§5.7) — the prompt is
-the cheap layer, those are the guarantees. *Do not narrate before a tool call* keeps
-"Let me look that up…" off the wire; the translator's buffer is the guard for the
-times a model does it anyway. *Keep the numbers* matters because `[n]` is assigned
-per run, not per search: a passage found twice keeps its first number.
-"""
 
 AGENT_SYSTEM_PROMPT = (
     "You are a research assistant answering questions about a set of documents the "
