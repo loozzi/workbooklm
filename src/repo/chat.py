@@ -8,6 +8,8 @@ from sqlalchemy import Select, func, select
 from sqlalchemy.orm import selectinload
 
 from models.chat import ChatAnswer, ChatCitation, ChatCitationChunk, ChatMessage, ChatSession
+from models.source import Source
+from rag.schemas import ChatTurn, Citation
 from repo.base import Repository, repository_dep
 
 
@@ -20,6 +22,16 @@ class CitationDraft:
     confidence: float
     verified: bool
     chunks: Sequence[tuple[uuid.UUID, uuid.UUID | None]] = field(default_factory=tuple)
+
+    @classmethod
+    def of(cls, citation: Citation) -> "CitationDraft":
+        return cls(
+            ordinal=citation.index,
+            claim=citation.claim,
+            confidence=citation.confidence,
+            verified=citation.verified,
+            chunks=tuple(zip(citation.source_chunk_ids, citation.source_ids, strict=True)),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +132,10 @@ class ChatRepository(Repository):
         stopped: bool = False,
     ) -> ChatAnswer:
         """An attempt at `message`, its citations, and the chunks behind each one."""
+        # A source deleted mid-answer is stored as a null `source_id`, not a lost answer.
+        known = await self._existing_sources(
+            {source_id for draft in citations for _, source_id in draft.chunks if source_id}
+        )
         answer = ChatAnswer(
             message_id=message.id,
             variant_index=await self._next_variant_index(message.id),
@@ -135,7 +151,9 @@ class ChatRepository(Repository):
                 confidence=draft.confidence,
                 verified=draft.verified,
                 chunks=[
-                    ChatCitationChunk(chunk_id=chunk_id, source_id=source_id)
+                    ChatCitationChunk(
+                        chunk_id=chunk_id, source_id=source_id if source_id in known else None
+                    )
                     for chunk_id, source_id in draft.chunks
                 ],
             )
@@ -147,6 +165,26 @@ class ChatRepository(Repository):
         chat_session.updated_at = func.now()
         await self.db_session.flush()
         return answer
+
+    async def _existing_sources(self, source_ids: set[uuid.UUID]) -> set[uuid.UUID]:
+        if not source_ids:
+            return set()
+        rows = await self.db_session.execute(select(Source.id).where(Source.id.in_(source_ids)))
+        return set(rows.scalars().all())
+
+    async def conversation(self, session_id: uuid.UUID, message_id: uuid.UUID) -> list[ChatTurn]:
+        """The answered turns leading up to `message_id`, as `rag/` types, oldest first."""
+        message = await self.db_session.get(ChatMessage, message_id)
+        if message is None:
+            return []
+        turns: list[ChatTurn] = []
+        for turn in await self.branch_to(session_id, message.parent_answer_id):
+            if turn.answer is not None and turn.answer.content.strip():
+                turns += [
+                    ChatTurn(role="user", content=turn.question.content),
+                    ChatTurn(role="assistant", content=turn.answer.content),
+                ]
+        return turns
 
     async def set_active_answer(self, chat_session: ChatSession, answer: ChatAnswer) -> ChatSession:
         """Switch the conversation to the branch `answer` is on."""
