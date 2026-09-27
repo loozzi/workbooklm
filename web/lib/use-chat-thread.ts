@@ -7,12 +7,11 @@ export interface WireCitation {
   claim: string;
   source_chunk_ids: string[];
   source_ids: string[];
-  source_id: string | null;
   confidence: number;
   verified: boolean;
-  // True until this citation's `citation_verified` arrives: `verified: false` then
-  // means "not scored yet", not "below the threshold". Absent from older servers.
-  pending?: boolean;
+  // True until a scored `citation` with the same `index` arrives: `verified: false`
+  // then means "not scored yet", not "below the threshold".
+  pending: boolean;
 }
 
 export interface AnsweredPayload {
@@ -137,7 +136,7 @@ export function useChatThread(
             const data = f.data ? JSON.parse(f.data) : {};
             if (f.event === "status") patch(() => ({ stage: String(data.stage ?? "") }));
             else if (f.event === "token") patch((s) => ({ text: s.text + String(data.text ?? "") }));
-            else if (f.event === "citation" || f.event === "citation_verified") {
+            else if (f.event === "citation") {
               // One per marker: the scored copy replaces the pending one, and a
               // replay after Retry re-sends both.
               const c = data as WireCitation;

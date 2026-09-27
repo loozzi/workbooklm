@@ -53,7 +53,7 @@ class ScriptedEngine(AnswerEngineProtocol):
             "index": 1,
             "claim": "A claim",
             "source_chunk_ids": [str(uuid.uuid4())],
-            "source_id": str(uuid.uuid4()),
+            "source_ids": [str(uuid.uuid4())],
             "confidence": 0.9,
             "verified": True,
         }
@@ -138,7 +138,7 @@ async def test_the_stream_replays_the_documented_events(
     assert events[1][1] == {"text": "Hello"}
     citation = dict(events[3][1])
     assert set(citation) == {
-        "index", "claim", "source_chunk_ids", "source_id", "confidence", "verified",
+        "index", "claim", "source_chunk_ids", "source_ids", "confidence", "verified",
     }
     # `answered` names the row before `done` does: the client may unlock on it.
     assert events[4][1]["answer_id"] == events[-1][1]["answer_id"]

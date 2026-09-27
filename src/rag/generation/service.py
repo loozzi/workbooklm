@@ -26,7 +26,6 @@ from rag.schemas import (
     Chunk,
     Citation,
     CitationEvent,
-    CitationVerifiedEvent,
     CitedAnswer,
     GenerationConfig,
     ScoredChunk,
@@ -97,19 +96,17 @@ class GenerationService:
             if not citations:
                 return
 
+            for citation in citations:
+                yield CitationEvent(citation=citation, pending=verification is not None)
             if verification is None:
-                for citation in citations:
-                    yield CitationEvent(citation=citation)
                 return
 
-            for citation in citations:
-                yield CitationEvent(citation=citation, pending=True)
             yield StatusEvent(stage=StatusStage.VERIFYING)
             async with aclosing(
                 scores_as_they_land(verification, citations, claims, sources)
             ) as scores:
                 async for verified in scores:
-                    yield CitationVerifiedEvent(citation=verified)
+                    yield CitationEvent(citation=verified)
         finally:
             if verification is not None:
                 await verification.aclose()
@@ -129,7 +126,7 @@ class GenerationService:
         async for event in self.astream_answer(query, chunks, history, config):
             if isinstance(event, TokenEvent):
                 pieces.append(event.text)
-            elif isinstance(event, CitationEvent | CitationVerifiedEvent):
+            elif isinstance(event, CitationEvent):
                 by_index[event.citation.index] = event.citation
         citations = list(by_index.values())
 

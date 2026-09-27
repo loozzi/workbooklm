@@ -27,9 +27,7 @@ from rag.retrieval.vector_store import VectorStore
 from rag.schemas import (
     AnswerStreamEvent,
     ChatTurn,
-    Citation,
     CitationEvent,
-    CitationVerifiedEvent,
     GenerationConfig,
     RetrievalConfig,
     RetrievalResult,
@@ -41,7 +39,6 @@ from services.answer_timings import AnswerTimings, elapsed_ms
 from services.chat_answers import AnswerRun
 from services.chat_stream import (
     EVENT_CITATION,
-    EVENT_CITATION_VERIFIED,
     EVENT_STATUS,
     EVENT_TOKEN,
 )
@@ -276,24 +273,11 @@ def _to_wire(event: AnswerStreamEvent) -> tuple[str, dict]:
         case TokenEvent():
             return EVENT_TOKEN, {"text": event.text}
         case CitationEvent():
-            return EVENT_CITATION, _citation_payload(event.citation, pending=event.pending)
-        case CitationVerifiedEvent():
-            return EVENT_CITATION_VERIFIED, _citation_payload(event.citation, pending=False)
+            return EVENT_CITATION, {
+                **event.citation.model_dump(mode="json"),
+                "pending": event.pending,
+            }
     raise TypeError(f"unhandled answer event: {type(event).__name__}")
-
-
-def _citation_payload(citation: Citation, *, pending: bool) -> dict:
-    """One shape for `citation` and `citation_verified`: a client replaces by `index`."""
-    return {
-        "index": citation.index,
-        "claim": citation.claim,
-        "source_chunk_ids": [str(chunk_id) for chunk_id in citation.source_chunk_ids],
-        "source_ids": [str(source_id) for source_id in citation.source_ids],
-        "source_id": str(citation.source_ids[0]) if citation.source_ids else None,
-        "confidence": citation.confidence,
-        "verified": citation.verified,
-        "pending": pending,
-    }
 
 
 def _snapshot(result: RetrievalResult) -> list[dict]:

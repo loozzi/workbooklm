@@ -17,14 +17,13 @@ from common.tracing import SpanHandle, current_span
 from models.chat import ChatMessage, ChatSession
 from models.source import Source
 from rag.generation.titler import fallback_title
-from rag.schemas import ChatTurn, StatusStage
+from rag.schemas import ChatTurn, Citation, StatusStage
 from repo.chat import ChatRepository, CitationDraft
 from services.answer_timings import AnswerTimings, elapsed_ms
 from services.chat_runner import AnswerProducer, StopSignal
 from services.chat_stream import (
     EVENT_ANSWERED,
     EVENT_CITATION,
-    EVENT_CITATION_VERIFIED,
     EVENT_DONE,
     EVENT_STATUS,
     EVENT_SUGGESTIONS,
@@ -130,7 +129,7 @@ def build_producer(
             }
         )
         text_parts: list[str] = []
-        citations: list[CitationDraft] = []
+        citations: dict[int, CitationDraft] = {}
         verdicts: dict[int, tuple[float, bool]] = {}
         run = AnswerRun()
         title_task = (
@@ -155,7 +154,7 @@ def build_producer(
             stopped = stop.requested
             async with session_factory() as session:
                 repo = ChatRepository(session)
-                drafts = await _drop_unknown_sources(session, citations)
+                drafts = await _drop_unknown_sources(session, list(citations.values()))
                 chat_session = await session.get(ChatSession, session_id)
                 message = await session.get(ChatMessage, message_id)
                 answer = await repo.append_answer(
@@ -213,10 +212,11 @@ def build_producer(
                     if run.timings.ttft_ms is None:
                         run.timings.ttft_ms = elapsed_ms(started)
                 elif event == EVENT_CITATION:
-                    citations.append(_to_draft(data))
-                elif event == EVENT_CITATION_VERIFIED:
                     draft = _to_draft(data)
-                    verdicts[draft.ordinal] = (draft.confidence, draft.verified)
+                    if draft.ordinal in citations:
+                        verdicts[draft.ordinal] = (draft.confidence, draft.verified)
+                    else:
+                        citations[draft.ordinal] = draft
                 elif (
                     event == EVENT_STATUS
                     and data.get("stage") == StatusStage.VERIFYING
@@ -433,20 +433,11 @@ async def _drop_unknown_sources(
 
 def _to_draft(data: dict) -> CitationDraft:
     """A `citation` event as the row it becomes."""
-    fallback = _as_uuid(data.get("source_id"))
-    sources = [_as_uuid(source_id) for source_id in data.get("source_ids", [])]
-    chunk_ids = [uuid.UUID(chunk_id) for chunk_id in data.get("source_chunk_ids", [])]
+    citation = Citation.model_validate(data)
     return CitationDraft(
-        ordinal=int(data["index"]),
-        claim=str(data["claim"]),
-        confidence=float(data.get("confidence", 0.0)),
-        verified=bool(data.get("verified", False)),
-        chunks=[
-            (chunk_id, sources[position] if position < len(sources) else fallback)
-            for position, chunk_id in enumerate(chunk_ids)
-        ],
+        ordinal=citation.index,
+        claim=citation.claim,
+        confidence=citation.confidence,
+        verified=citation.verified,
+        chunks=list(zip(citation.source_chunk_ids, citation.source_ids, strict=True)),
     )
-
-
-def _as_uuid(value: object) -> uuid.UUID | None:
-    return uuid.UUID(str(value)) if value else None

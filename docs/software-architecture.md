@@ -204,7 +204,7 @@ POST /chat             insert question → ChatRunner.start(producer) → 202 {t
 producer task          RetrievalPipeline.aretrieve()  → condense → rewrite → search → fuse → rerank
 (services/)            GenerationService              → stream tokens → [n] → citations
                        persist answer + citations     → "answered"
-                       CitationVerifier               → "citation_verified" per claim
+                       CitationVerifier               → scored "citation" per claim
                        ledger rows                    → "done"
    │                   every event → XADD to the thread's Redis Stream
    ▼

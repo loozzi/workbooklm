@@ -46,7 +46,6 @@ class VerifyingEngine:
             "claim": "It says so.",
             "source_chunk_ids": [str(uuid.UUID(int=1))],
             "source_ids": [self._source],
-            "source_id": self._source,
             **extra,
         }
 
@@ -56,7 +55,7 @@ class VerifyingEngine:
         yield "status", {"stage": "verifying"}
         if self._fail:
             raise RuntimeError("scoring blew up")
-        yield "citation_verified", self._citation(confidence=0.93, verified=True, pending=False)
+        yield "citation", self._citation(confidence=0.93, verified=True, pending=False)
 
 
 class RecordingEngine:
@@ -342,40 +341,6 @@ async def test_each_cited_chunk_keeps_its_own_source(
     assert [chunk.source_id for chunk in stored.chunks] == [sources[0].id, sources[1].id]
 
 
-async def test_an_engine_that_sends_only_the_singular_source_id_still_persists(
-    session: AsyncSession, notebook: Notebook, sources: list[Source], session_factory
-):
-    """The documented §7.2 payload has one `source_id`; `source_ids` is additive."""
-    chat_session, message = await a_conversation(session, notebook, "why?")
-    citation = {
-        "index": 1,
-        "claim": "It says so.",
-        "source_chunk_ids": [str(uuid.uuid4()), str(uuid.uuid4())],
-        "source_id": str(sources[0].id),
-        "confidence": 0.8,
-        "verified": False,
-    }
-
-    await run(
-        build_producer(
-            engine=RecordingEngine(citation=citation),
-            session_factory=session_factory,
-            session_id=chat_session.id,
-            message_id=message.id,
-            question="why?",
-            notebook_id=notebook.id,
-        )
-    )
-
-    history = await ChatRepository(session).load_history(chat_session.id)
-    stored = history[-1].answer.citations[0]
-    assert [chunk.source_id for chunk in stored.chunks] == [sources[0].id, sources[0].id]
-    assert history[-1].answer is not None
-
-
-# ── the cost ledger (§8.3) ────────────────────────────────────────────────────
-
-
 def a_usage(operation: str, notebook_id: uuid.UUID, *, status: str = "ok") -> LLMUsage:
     return LLMUsage(
         operation=operation,
@@ -564,7 +529,7 @@ async def test_the_answer_is_saved_and_announced_before_its_citations_are_scored
             done = data
 
     # Saved (unscored) by the time the client may unlock; scored by `done`.
-    assert names == ["token", "citation", "answered", "status", "citation_verified", "done"]
+    assert names == ["token", "citation", "answered", "status", "citation", "done"]
     assert saved_when_answered == [False]
     assert answered_id == done["answer_id"]
 

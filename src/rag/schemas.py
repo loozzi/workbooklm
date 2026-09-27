@@ -296,19 +296,14 @@ class TokenEvent(BaseModel):
 
 
 class CitationEvent(BaseModel):
+    """A citation; `pending` means a scored copy with the same `index` follows."""
+
     type: Literal["citation"] = "citation"
     citation: Citation
     pending: bool = False
 
 
-class CitationVerifiedEvent(BaseModel):
-    """The same citation again, with `confidence` and `verified` filled in."""
-
-    type: Literal["citation_verified"] = "citation_verified"
-    citation: Citation
-
-
-AnswerStreamEvent = StatusEvent | TokenEvent | CitationEvent | CitationVerifiedEvent
+AnswerStreamEvent = StatusEvent | TokenEvent | CitationEvent
 
 
 class GenerationConfig(BaseModel):

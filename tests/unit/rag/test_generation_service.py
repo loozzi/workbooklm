@@ -21,7 +21,6 @@ from rag.schemas import (
     ChatTurn,
     Chunk,
     CitationEvent,
-    CitationVerifiedEvent,
     GenerationConfig,
     ScoredChunk,
     StatusEvent,
@@ -258,11 +257,12 @@ async def test_citations_go_out_pending_then_each_is_scored():
     # Both citations first, pending and unscored; then the promise that the text is
     # final; then the scores, in whatever order they land.
     assert [type(e) for e in tail] == [
-        CitationEvent, CitationEvent, StatusEvent, CitationVerifiedEvent, CitationVerifiedEvent,
+        CitationEvent, CitationEvent, StatusEvent, CitationEvent, CitationEvent,
     ]
     assert all(e.pending and not e.citation.verified for e in tail[:2])
     assert tail[2].stage is StatusStage.VERIFYING
     assert sorted(e.citation.index for e in tail[3:]) == [1, 2]
+    assert not any(e.pending for e in tail[3:])
     assert all(e.citation.verified for e in tail[3:])
     assert all(e.citation.confidence == pytest.approx(1.0) for e in tail[3:])
 
@@ -297,7 +297,7 @@ async def test_a_citation_whose_embedding_fails_ends_unverified_not_missing():
     events = await collect(
         GenerationService(FakeLLM("Grounded [1]."), verifier(Down())), "q", [chunk(0, "a")]
     )
-    scored = [e for e in events if isinstance(e, CitationVerifiedEvent)]
+    scored = [e for e in events if isinstance(e, CitationEvent) and not e.pending]
 
     assert len(scored) == 1
     assert scored[0].citation.verified is False
@@ -311,7 +311,7 @@ async def test_without_a_verifier_nothing_is_dressed_up_as_checked():
     assert [e.pending for e in citation_events] == [False]
     assert citation_events[0].citation.verified is False
     assert citation_events[0].citation.confidence == 0.0
-    assert not any(isinstance(e, StatusEvent | CitationVerifiedEvent) for e in events[1:])
+    assert not any(isinstance(e, StatusEvent) for e in events[1:])
 
 
 async def test_verification_can_be_switched_off_per_call():
@@ -321,7 +321,7 @@ async def test_verification_can_be_switched_off_per_call():
         service, "q", [chunk(0, "a")], None, GenerationConfig(verify_citations=False)
     )
     assert embeddings.batches == []
-    assert not any(isinstance(e, CitationVerifiedEvent) for e in events)
+    assert [e.pending for e in events if isinstance(e, CitationEvent)] == [False]
 
 
 async def test_closing_the_stream_early_cancels_the_scoring():

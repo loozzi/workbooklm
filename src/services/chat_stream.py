@@ -13,7 +13,6 @@ EVENT_DONE = "done"
 EVENT_ERROR = "error"
 EVENT_TITLE = "title"
 EVENT_ANSWERED = "answered"
-EVENT_CITATION_VERIFIED = "citation_verified"
 EVENT_SUGGESTIONS = "suggestions"
 
 TERMINAL_EVENTS = frozenset({EVENT_DONE, EVENT_ERROR})

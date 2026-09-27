@@ -1361,7 +1361,7 @@ AgentAnswerEngine.answer(question, notebook_id, history, source_ids, run)
   │     └─ final main-agent turn → token events
   └─ sources = union of every search_notebook artifact seen in the stream
         → rag/generation/citations.py over sources → citation (pending) → verifying
-        → citation_verified, exactly as RagAnswerEngine does
+        → scored citation, exactly as RagAnswerEngine does
 ```
 
 #### Retrieval is one tool, and the scope is not its argument
@@ -1687,7 +1687,7 @@ data: {"text": " key"}
 
 id: 1728044103100-0
 event: citation
-data: {"index": 1, "claim": "The system uses event-driven architecture", "source_chunk_ids": ["chunk_uuid"], "source_ids": ["source_uuid"], "source_id": "source_uuid", "confidence": 0.0, "verified": false, "pending": true}
+data: {"index": 1, "claim": "The system uses event-driven architecture", "source_chunk_ids": ["chunk_uuid"], "source_ids": ["source_uuid"], "confidence": 0.0, "verified": false, "pending": true}
 
 id: 1728044103120-0
 event: answered
@@ -1702,25 +1702,24 @@ event: status
 data: {"stage": "verifying"}
 
 id: 1728044103180-0
-event: citation_verified
-data: {"index": 1, "claim": "The system uses event-driven architecture", "source_chunk_ids": ["chunk_uuid"], "source_ids": ["source_uuid"], "source_id": "source_uuid", "confidence": 0.92, "verified": true, "pending": false}
+event: citation
+data: {"index": 1, "claim": "The system uses event-driven architecture", "source_chunk_ids": ["chunk_uuid"], "source_ids": ["source_uuid"], "confidence": 0.92, "verified": true, "pending": false}
 
 id: 1728044103200-0
 event: done
 data: {"session_id": "uuid", "answer_id": "uuid", "generation_time_ms": 3200, "model_name": "gpt-4o-mini", "chunks_used_count": 5, "stopped": false}
 ```
 
-**The nine events.** A client that handles these handles every answer. A client
-that ignores `answered` and `citation_verified` still works: it reads every citation
-as unverified until `done`, then reloads the message with its scores.
+**The eight events.** A client that handles these handles every answer. A client
+that ignores `answered` and the scored copies of `citation` still works: it reads every
+citation as unverified until `done`, then reloads the message with its scores.
 
 | Event | Payload | Meaning |
 |---|---|---|
 | `status` | `{"stage": "retrieving" \| "generating" \| "verifying"}`; with the agent engine (D47, planned) also `{"stage": "searching", "query": "..."}` once per search and `{"stage": "delegating"}` when a subagent starts | Progress, for a UI that wants to say what is happening. Optional and repeatable; never required to appear. The agent engine sends `searching` in place of `retrieving`, possibly several times. A client that doesn't know a stage should ignore it |
 | `token` | `{"text": "..."}` | One piece of the answer. Concatenate in order; the text includes its own spacing |
-| `citation` | `{"index", "claim", "source_chunk_ids", "source_ids", "source_id", "confidence", "verified"}` | One claim and what supports it. `index` is the `[n]` marker in the answer text, and there is exactly one citation per marker — a marker two sentences use is one citation naming both. `source_ids` is parallel to `source_chunk_ids` (chunk *i* came from source *i*), because a claim can rest on chunks from two documents; `source_id` stays as the one thing to link to. Stored relationally (D34). `pending: true` means a `citation_verified` for this `index` follows, and `verified: false` means "not scored yet" until it does |
-| `answered` | `{"session_id", "answer_id"}` | The text and the citations are final and persisted — sent after the last `citation`, before verification finishes. Not terminal, but a client may treat the answer as finished here: re-enable the composer, stop the typing indicator. A follow-up asked now sees this answer in its history. Exactly once per successful answer, before any `citation_verified` |
-| `citation_verified` | the `citation` payload, with `confidence`/`verified` filled in and `pending: false` | Replaces the `citation` with the same `index`. The embeddings behind it were started while the answer streamed, so most land right after `answered`. The score is written to `chat_citations` before `done` |
+| `citation` | `{"index", "claim", "source_chunk_ids", "source_ids", "confidence", "verified", "pending"}` | One claim and what supports it. `index` is the `[n]` marker in the answer text, and there is exactly one citation per marker — a marker two sentences use is one citation naming both. `source_ids` is parallel to `source_chunk_ids` (chunk *i* came from source *i*), because a claim can rest on chunks from two documents. Stored relationally (D34). With verification on, each citation is sent twice: first `pending: true` (`verified: false` then means "not scored yet"), then, after `status: verifying`, the scored copy with `pending: false`, which replaces the one with the same `index`. The embeddings behind the score were started while the answer streamed, so most land right after `answered`; the score is written to `chat_citations` before `done` |
+| `answered` | `{"session_id", "answer_id"}` | The text and the citations are final and persisted — sent after the last `citation`, before verification finishes. Not terminal, but a client may treat the answer as finished here: re-enable the composer, stop the typing indicator. A follow-up asked now sees this answer in its history. Exactly once per successful answer, before any scored `citation` |
 | `title` | `{"session_id", "title"}` | At most once per session: on the thread of the session's first answered question, right after `answered`, when the session had no title. The title is already persisted, so `GET /notebooks/{id}/chat/sessions` returns it too. Generated by one `title` LLM call made alongside the answer; if that call fails or takes longer than 10 s after the answer ends, the title is the question cut to 60 characters. Not sent when the session was created with a title, or renamed while the answer streamed (D37) |
 | `suggestions` | `{"session_id", "answer_id", "questions": [...]}` | At most once, after `answered` and before `done`: follow-up questions generated from the saved text and the passages it was generated from, already written to `chat_answers.suggested_questions`. Absent for a stopped or empty answer, when `suggestions.followup_count = 0`, with the placeholder engine, or when the call failed or took over 15 s — the chips are lost, never the `done` (D45). A client that ignores it reads the same questions from the transcript after `done` |
 | `done` | `{"session_id", "answer_id", "generation_time_ms", "model_name", "chunks_used_count", "stopped"}` | Terminal. The answer and its citation scores are persisted; `answer_id` names a `chat_answers` row that `GET /chat/sessions/{id}/messages` will return, nested under its question (D40). `stopped` is true when the user pressed Stop before the text was finished — the text is what had been generated by then. Stop pressed after `answered` ends the run with `stopped: false` and leaves unscored citations unverified. A failure after `answered` still ends in `done`, never `error` |
@@ -2525,12 +2524,12 @@ User types a question in the web chat panel
   │   ├─ Titler task started alongside (first question of an untitled session, D37)
   │   ├─ GenerationService: one streamed call → "token" events → [n] markers → "citation" events (pending)
   │   ├─ Persist chat_answers + chat_citations, move active_answer_id → "answered" (+ "title")
-  │   ├─ CitationVerifier scores each claim → "citation_verified", scores written
+  │   ├─ CitationVerifier scores each claim → scored "citation", scores written
   │   ├─ Insert sink.records into llm_calls (session_id, answer_id) in their own transaction (§8.3)
   │   └─ "done" {answer_id, generation_time_ms, model_name, chunks_used_count, stopped}
   │
   └─ Web: GET /chat/threads/{thread_id}/events (SSE, Last-Event-ID to resume)
-          renders tokens as they arrive, citation chips on "citation", scores on "citation_verified"
+          renders tokens as they arrive, citation chips on "citation", scores on its scored copy
 ```
 
 **With `chat.engine = "agent"` (D47, planned).** Only the box around retrieval and generation changes. Everything before it and after the last `citation` is the same:
