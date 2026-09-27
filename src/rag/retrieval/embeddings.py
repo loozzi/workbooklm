@@ -21,7 +21,6 @@ def embedding_fingerprint(provider: str, model: str, dimension: int) -> str:
 
 
 class EmbeddingService:
-    """The embedding service is responsible for generating embeddings for text."""
 
     def __init__(
         self,
@@ -41,7 +40,6 @@ class EmbeddingService:
         self._embedder = self._select_embedder()
 
     def _select_embedder(self) -> Embeddings:
-        """Select the appropriate embedder based on the configuration."""
         match self._provider:
             case "openai":
                 return OpenAIEmbeddings(
@@ -71,39 +69,16 @@ class EmbeddingService:
                 raise ValueError(f"No embedder for embedding_service {unknown!r}")
 
     async def aembed(self, text: str, dimension: int) -> list[float]:
-        """Generate an embedding for the given text."""
-        embedding = await self._embedder.aembed_query(text)
-        if len(embedding) != dimension:
-            raise ValueError(
-                f"Embedding dimension mismatch: expected {dimension}, got {len(embedding)}"
-            )
-        return embedding
+        return _checked([await self._embedder.aembed_query(text)], dimension)[0]
 
     async def abatch_embed(self, texts: list[str], dimension: int) -> list[list[float]]:
-        """Generate embeddings for a batch of texts."""
-        embeddings = await self._embedder.aembed_documents(texts)
-        for embedding in embeddings:
-            if len(embedding) != dimension:
-                raise ValueError(
-                    f"Embedding dimension mismatch: expected {dimension}, got {len(embedding)}"
-                )
-        return embeddings
+        return _checked(await self._embedder.aembed_documents(texts), dimension)
 
-    def embed(self, text: str, dimension: int) -> list[float]:
-        """Generate an embedding for the given text."""
-        embedding = self._embedder.embed_query(text)
+
+def _checked(embeddings: list[list[float]], dimension: int) -> list[list[float]]:
+    for embedding in embeddings:
         if len(embedding) != dimension:
             raise ValueError(
                 f"Embedding dimension mismatch: expected {dimension}, got {len(embedding)}"
             )
-        return embedding
-
-    def batch_embed(self, texts: list[str], dimension: int) -> list[list[float]]:
-        """Generate embeddings for a batch of texts."""
-        embeddings = self._embedder.embed_documents(texts)
-        for embedding in embeddings:
-            if len(embedding) != dimension:
-                raise ValueError(
-                    f"Embedding dimension mismatch: expected {dimension}, got {len(embedding)}"
-                )
-        return embeddings
+    return embeddings

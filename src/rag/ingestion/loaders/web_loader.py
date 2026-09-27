@@ -216,9 +216,7 @@ class WebLoader:
             source_id=metadata.source_id,
             blocks=blocks,
             title=title or markdown.first_heading(blocks) or metadata.filename,
-            page_count=None,
             url=metadata.url,
-            warnings=[],
         )
 
 

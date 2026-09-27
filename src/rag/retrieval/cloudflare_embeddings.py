@@ -1,8 +1,6 @@
 # /src/rag/retrieval/cloudflare_embeddings.py
 
 import asyncio
-import time
-from collections.abc import Iterator
 
 import httpx
 from langchain_core.embeddings import Embeddings
@@ -41,13 +39,7 @@ class CloudflareWorkersAIEmbeddings(Embeddings):
         self._transport = transport
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        with httpx.Client(
-            timeout=self._timeout, headers=self._headers, transport=self._transport
-        ) as client:
-            vectors: list[list[float]] = []
-            for batch in self._batches(texts):
-                vectors.extend(self._post_sync(client, batch))
-            return vectors
+        return asyncio.run(self.aembed_documents(texts))
 
     def embed_query(self, text: str) -> list[float]:
         return self.embed_documents([text])[0]
@@ -57,41 +49,18 @@ class CloudflareWorkersAIEmbeddings(Embeddings):
             timeout=self._timeout, headers=self._headers, transport=self._transport
         ) as client:
             vectors: list[list[float]] = []
-            for batch in self._batches(texts):
-                vectors.extend(await self._post_async(client, batch))
+            for start in range(0, len(texts), self._batch_size):
+                vectors.extend(await self._post(client, texts[start : start + self._batch_size]))
             return vectors
 
     async def aembed_query(self, text: str) -> list[float]:
         return (await self.aembed_documents([text]))[0]
 
-    def _batches(self, texts: list[str]) -> Iterator[list[str]]:
-        for start in range(0, len(texts), self._batch_size):
-            yield texts[start : start + self._batch_size]
-
-    def _body(self, batch: list[str]) -> dict[str, object]:
-        return {"text": batch, "truncate_inputs": self._truncate}
-
-    def _post_sync(self, client: httpx.Client, batch: list[str]) -> list[list[float]]:
+    async def _post(self, client: httpx.AsyncClient, batch: list[str]) -> list[list[float]]:
+        body = {"text": batch, "truncate_inputs": self._truncate}
         for attempt in range(self._max_retries + 1):
             try:
-                response = client.post(self._url, json=self._body(batch))
-            except httpx.TransportError as exc:
-                if attempt == self._max_retries:
-                    raise CloudflareEmbeddingError(f"Workers AI unreachable: {exc}") from exc
-                time.sleep(self._backoff(attempt, None))
-                continue
-            if response.status_code in RETRYABLE_STATUS and attempt < self._max_retries:
-                time.sleep(self._backoff(attempt, response))
-                continue
-            return self._parse(response, len(batch))
-        raise AssertionError("unreachable")
-
-    async def _post_async(
-        self, client: httpx.AsyncClient, batch: list[str]
-    ) -> list[list[float]]:
-        for attempt in range(self._max_retries + 1):
-            try:
-                response = await client.post(self._url, json=self._body(batch))
+                response = await client.post(self._url, json=body)
             except httpx.TransportError as exc:
                 if attempt == self._max_retries:
                     raise CloudflareEmbeddingError(f"Workers AI unreachable: {exc}") from exc

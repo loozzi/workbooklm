@@ -2,7 +2,6 @@
 
 import uuid
 from collections.abc import Sequence
-from typing import Literal
 
 from qdrant_client import AsyncQdrantClient, models
 from qdrant_client.models import (
@@ -20,6 +19,7 @@ from rag.schemas import Chunk, ScoredChunk, SparseVector
 LIMIT_FACTOR = 3
 
 DENSE_VECTOR = "dense"
+SPARSE_VECTOR = "sparse"
 
 PAYLOAD_INDEXED_FIELDS = ("notebook_id", "source_id")
 
@@ -102,10 +102,10 @@ class VectorStore:
             await self.client.create_collection(
                 collection_name=collection_name,
                 vectors_config={
-                    "dense": VectorParams(size=dense_size, distance=Distance.COSINE),
+                    DENSE_VECTOR: VectorParams(size=dense_size, distance=Distance.COSINE),
                 },
                 sparse_vectors_config={
-                    "sparse": SparseVectorParams(modifier=Modifier.IDF),
+                    SPARSE_VECTOR: SparseVectorParams(modifier=Modifier.IDF),
                 },
             )
 
@@ -120,7 +120,7 @@ class VectorStore:
         """Refuse to write into a collection built for another vector width."""
         info = await self.client.get_collection(collection_name=collection_name)
         vectors = info.config.params.vectors
-        existing = vectors.get("dense") if isinstance(vectors, dict) else vectors
+        existing = vectors.get(DENSE_VECTOR) if isinstance(vectors, dict) else vectors
         if existing is not None and existing.size != dense_size:
             raise ValueError(
                 f"collection {collection_name!r} holds {existing.size}-d vectors but the "
@@ -196,24 +196,12 @@ class VectorStore:
         """The stored chunks behind these point IDs, in the order they were asked for."""
         if not chunk_ids:
             return []
-        collection_name = self.collection_name(notebook_id)
-        await self.connect()
-        if not await self.client.collection_exists(collection_name=collection_name):
-            return []
-
-        scope = self._scope_filter(notebook_id, None)
-        scope.must.append(  # type: ignore[union-attr]
-            models.HasIdCondition(has_id=[str(chunk_id) for chunk_id in chunk_ids])
-        )
-        points, _next = await self.client.scroll(
-            collection_name=collection_name,
-            scroll_filter=scope,
-            limit=len(chunk_ids),
-            with_payload=True,
-            with_vectors=False,
+        ids = [str(chunk_id) for chunk_id in chunk_ids]
+        points = await self._scroll(
+            notebook_id, None, models.HasIdCondition(has_id=ids), limit=len(ids)
         )
         found = {str(point.id): Chunk.model_validate(point.payload) for point in points}
-        return [found[str(chunk_id)] for chunk_id in chunk_ids if str(chunk_id) in found]
+        return [found[i] for i in ids if i in found]
 
     async def sample_chunks(
         self,
@@ -225,25 +213,38 @@ class VectorStore:
         """The first `per_source` chunks of each source, in source order."""
         if not source_ids or per_source <= 0:
             return []
-        collection_name = self.collection_name(notebook_id)
-        await self.connect()
-        if not await self.client.collection_exists(collection_name=collection_name):
-            return []
-
-        scope = self._scope_filter(notebook_id, source_ids)
-        scope.must.append(  # type: ignore[union-attr]
-            models.FieldCondition(key="chunk_index", range=models.Range(lt=per_source))
-        )
-        points, _next = await self.client.scroll(
-            collection_name=collection_name,
-            scroll_filter=scope,
+        points = await self._scroll(
+            notebook_id,
+            source_ids,
+            models.FieldCondition(key="chunk_index", range=models.Range(lt=per_source)),
             limit=per_source * len(source_ids),
-            with_payload=True,
-            with_vectors=False,
         )
         chunks = [Chunk.model_validate(point.payload) for point in points]
         order = {source_id: position for position, source_id in enumerate(source_ids)}
         return sorted(chunks, key=lambda chunk: (order.get(chunk.source_id, 0), chunk.chunk_index))
+
+    async def _scroll(
+        self,
+        notebook_id: object,
+        source_ids: Sequence[uuid.UUID] | None,
+        condition: models.Condition,
+        limit: int,
+    ) -> list:
+        """Scoped scroll of the live collection; [] when it does not exist yet."""
+        collection_name = self.collection_name(notebook_id)
+        await self.connect()
+        if not await self.client.collection_exists(collection_name=collection_name):
+            return []
+        scope = self._scope_filter(notebook_id, source_ids)
+        scope.must.append(condition)  # type: ignore[union-attr]
+        points, _next = await self.client.scroll(
+            collection_name=collection_name,
+            scroll_filter=scope,
+            limit=limit,
+            with_payload=True,
+            with_vectors=False,
+        )
+        return points
 
     @staticmethod
     def _payload(notebook_id: object, chunk: Chunk) -> dict[str, object]:
@@ -256,9 +257,9 @@ class VectorStore:
         sparse_vector: SparseVector | None,
     ) -> dict[str, object]:
         """Map our vector types onto Qdrant's, the one place that translation happens."""
-        named: dict[str, object] = {"dense": vector}
+        named: dict[str, object] = {DENSE_VECTOR: vector}
         if sparse_vector is not None and not sparse_vector.is_empty:
-            named["sparse"] = QdrantSparseVector(
+            named[SPARSE_VECTOR] = QdrantSparseVector(
                 indices=sparse_vector.indices,
                 values=sparse_vector.values,
             )
@@ -276,78 +277,44 @@ class VectorStore:
         if query_vector is None and query_sparse_vector is None:
             raise ValueError("search needs a dense vector, a sparse vector, or both")
 
-        sparse = None if (query_sparse_vector is None or query_sparse_vector.is_empty) \
-            else query_sparse_vector
-        if query_vector is None and sparse is None:
+        sparse = query_sparse_vector
+        if sparse is not None and sparse.is_empty:
+            sparse = None
+        if (query_vector is None and sparse is None) or (source_ids is not None and not source_ids):
             return []
 
-        if source_ids is not None and not source_ids:
-            return []
-
-        collection_name = self.collection_name(notebook_id)
         query_filter = self._scope_filter(notebook_id, source_ids)
+        legs: list[tuple[str, object]] = []
+        if query_vector is not None:
+            legs.append((DENSE_VECTOR, query_vector))
+        if sparse is not None:
+            qdrant_sparse = QdrantSparseVector(indices=sparse.indices, values=sparse.values)
+            legs.append((SPARSE_VECTOR, qdrant_sparse))
 
         await self.connect()
-
-        if sparse is None:
-            return await self._query(
-                collection_name, query_vector, "dense", limit, "dense", query_filter
-            )
-
-        if query_vector is None:
-            sparse_query = QdrantSparseVector(indices=sparse.indices, values=sparse.values)
-            return await self._query(
-                collection_name, sparse_query, "sparse", limit, "sparse", query_filter
-            )
+        common = {
+            "collection_name": self.collection_name(notebook_id),
+            "query_filter": query_filter,
+            "limit": limit,
+            "with_payload": True,
+            "with_vectors": [DENSE_VECTOR],
+        }
+        if len(legs) == 1:
+            ((using, query),) = legs
+            response = await self.client.query_points(query=query, using=using, **common)
+            return self._to_scored_chunks(response, using)
 
         response = await self.client.query_points(
-            collection_name=collection_name,
             prefetch=[
                 models.Prefetch(
-                    query=query_vector,
-                    using="dense",
-                    filter=query_filter,
-                    limit=limit * LIMIT_FACTOR,
-                ),
-                models.Prefetch(
-                    query=QdrantSparseVector(
-                        indices=sparse.indices,
-                        values=sparse.values,
-                    ),
-                    using="sparse",
-                    filter=query_filter,
-                    limit=limit * LIMIT_FACTOR,
-                ),
+                    query=query, using=using, filter=query_filter, limit=limit * LIMIT_FACTOR
+                )
+                for using, query in legs
             ],
             query=models.FusionQuery(fusion=models.Fusion.RRF),
-            query_filter=query_filter,
-            limit=limit,
-            with_payload=True,
-            with_vectors=[DENSE_VECTOR],
+            **common,
         )
-
         return self._to_scored_chunks(response, "rrf")
-
-    async def _query(
-        self,
-        collection_name: str,
-        query: object,
-        using: str,
-        limit: int,
-        source: Literal["dense", "sparse"],
-        query_filter: models.Filter,
-    ) -> list[ScoredChunk]:
-        """One single-leg query. `using` names the slot; omitting it queries the wrong one."""
-        response = await self.client.query_points(
-            collection_name=collection_name,
-            query=query,
-            using=using,
-            query_filter=query_filter,
-            limit=limit,
-            with_payload=True,
-            with_vectors=[DENSE_VECTOR],
-        )
-        return self._to_scored_chunks(response, source)
 
     @staticmethod
     def _scope_filter(
@@ -373,7 +340,7 @@ class VectorStore:
     @staticmethod
     def _to_scored_chunks(
         response: object,
-        source: Literal["dense", "sparse", "rrf"],
+        source: str,
     ) -> list[ScoredChunk]:
         """Qdrant points back into `rag/` types, the one place that translation happens."""
         return [

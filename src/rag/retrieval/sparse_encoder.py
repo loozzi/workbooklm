@@ -16,8 +16,6 @@ class SparseEncoder:
         cache_dir: str | None = None,
     ) -> None:
         self._model_name = model
-        self._language = language
-        self._disable_stemmer = disable_stemmer
         self._model = SparseTextEmbedding(
             model_name=model,
             language=language,
@@ -39,7 +37,4 @@ class SparseEncoder:
     def encode_query(self, text: str) -> SparseVector:
         """Encode a query — every present term gets the same weight."""
         embedding = next(iter(self._model.query_embed(text)))
-        return SparseVector(
-            indices=embedding.indices.tolist(),
-            values=embedding.values.tolist(),
-        )
+        return SparseVector(indices=embedding.indices.tolist(), values=embedding.values.tolist())

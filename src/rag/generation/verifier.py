@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 import structlog
 
 from rag.retrieval.embeddings import EmbeddingService
-from rag.schemas import Citation, CitedAnswer, ScoredChunk
+from rag.schemas import Citation, ScoredChunk
 
 log = structlog.get_logger(__name__)
 
@@ -51,82 +51,6 @@ class CitationVerifier:
         )
         session.seed(known_vectors(context, self._embedding_dimension))
         return session
-
-    async def averify(self, answer: CitedAnswer) -> CitedAnswer:
-        """A copy of `answer` with `confidence` and `verified` filled in."""
-        if not answer.citations:
-            return answer
-
-        by_point_id = {chunk.chunk.point_id: chunk.chunk for chunk in answer.chunks_used}
-        known = known_vectors(answer.chunks_used, self._embedding_dimension)
-        try:
-            scores = await self._score(answer.citations, by_point_id, known)
-        except Exception as exc:
-            log.warning("citation_verify.failed", error_type=type(exc).__name__)
-            return answer
-
-        return answer.model_copy(
-            update={
-                "citations": [
-                    citation.model_copy(
-                        update={
-                            "confidence": round(score, 4),
-                            "verified": score >= self._threshold,
-                        }
-                    )
-                    for citation, score in zip(answer.citations, scores, strict=True)
-                ]
-            }
-        )
-
-    async def _score(
-        self,
-        citations: Sequence[Citation],
-        by_point_id: dict,
-        known: Mapping[str, list[float]] | None = None,
-    ) -> list[float]:
-        """One similarity per citation: the best of the chunks it names."""
-        wanted: dict[str, int] = {}
-        texts: list[str] = []
-
-        def slot(text: str) -> int:
-            if text not in wanted:
-                wanted[text] = len(texts)
-                texts.append(text)
-            return wanted[text]
-
-        claim_slots = [slot(citation.claim) for citation in citations]
-        chunk_slots: list[list[int]] = [
-            [
-                slot(chunk.text)
-                for point_id in citation.source_chunk_ids
-                if (chunk := by_point_id.get(point_id)) is not None
-            ]
-            for citation in citations
-        ]
-
-        known = known or {}
-        missing = [text for text in texts if text not in known]
-        embedded = (
-            await self._embedding_service.abatch_embed(
-                missing, dimension=self._embedding_dimension
-            )
-            if missing
-            else []
-        )
-        fresh = dict(zip(missing, embedded, strict=True))
-        vectors = [known[text] if text in known else fresh[text] for text in texts]
-
-        scores: list[float] = []
-        for claim_slot, slots in zip(claim_slots, chunk_slots, strict=True):
-            if not slots:
-                scores.append(0.0)
-                continue
-            claim_vector = vectors[claim_slot]
-            scores.append(
-                max(cosine_similarity(claim_vector, vectors[s]) for s in slots)
-            )
-        return scores
 
 
 class VerificationSession:

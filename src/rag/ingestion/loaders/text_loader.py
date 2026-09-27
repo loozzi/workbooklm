@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from rag.ingestion.loaders import markdown
-from rag.schemas import BlockType, ContentBlock, LoadedDocument, LoaderError, SourceMetadata
+from rag.schemas import ContentBlock, LoadedDocument, LoaderError, SourceMetadata
 
 MARKDOWN_SUFFIXES = frozenset({".md", ".markdown"})
 
@@ -31,17 +31,14 @@ class TextLoader:
             source_id=metadata.source_id,
             blocks=blocks,
             title=title,
-            page_count=None,
             warnings=warnings,
         )
 
 
 def _is_markdown(file_path: Path, metadata: SourceMetadata) -> bool:
     """Whether to parse as Markdown, decided by extension."""
-    for suffix in (Path(metadata.filename).suffix, file_path.suffix):
-        if suffix.lower() in MARKDOWN_SUFFIXES:
-            return True
-    return False
+    suffixes = (Path(metadata.filename).suffix, file_path.suffix)
+    return any(suffix.lower() in MARKDOWN_SUFFIXES for suffix in suffixes)
 
 
 def _decode(raw: bytes, filename: str) -> tuple[str, list[str]]:
@@ -58,13 +55,7 @@ def _decode(raw: bytes, filename: str) -> tuple[str, list[str]]:
 def _plain_text_blocks(text: str) -> list[ContentBlock]:
     """One block per blank-line-separated paragraph, kept as written."""
     return [
-        ContentBlock(
-            text=paragraph,
-            block_type=BlockType.PARAGRAPH,
-            page_number=None,
-            section_path=[],
-            heading_level=None,
-        )
+        ContentBlock(text=paragraph)
         for paragraph in (segment.strip() for segment in markdown.SEGMENT_RE.split(text))
         if paragraph
     ]
