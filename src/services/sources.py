@@ -90,24 +90,36 @@ class SourceIntakeService:
 
     async def accept_upload(self, notebook_id: uuid.UUID, file: UploadFile) -> Source:
         """Run every check, store the bytes, write the row, enqueue the job."""
-        size = await self._file_size(file)
-        self._reject_oversized(size)
-        source_type = self._resolve_type(file.filename)
-
         content = await file.read()
-        await file.seek(0)
+        self._reject_oversized(len(content))
+        source_type = self._resolve_type(file.filename)
         content_hash = hashlib.sha256(content).hexdigest()
         await self._reject_duplicate(notebook_id, content_hash)
         await self._reject_over_limit(notebook_id)
 
-        return await self._store_and_register(
-            notebook_id=notebook_id,
-            file=file,
-            content=content,
-            content_hash=content_hash,
-            source_type=source_type,
-            size=size,
-        )
+        source_id = uuid.uuid4()
+        storage_key = ObjectStorage.key_for(notebook_id, source_id, file.filename)
+        try:
+            await self.storage.put(storage_key, content, content_type=file.content_type)
+            source = await self.source_repo.create_pending(
+                source_id=source_id,
+                notebook_id=notebook_id,
+                filename=file.filename,
+                source_type=source_type,
+                content_hash=content_hash,
+                file_size_bytes=len(content),
+                storage_key=storage_key,
+            )
+            await self.session.commit()
+        except Exception as exc:
+            await self.storage.delete(storage_key)
+            raise ApiError(
+                status.HTTP_500_INTERNAL_SERVER_ERROR,
+                SOURCE_UPLOAD_FAILED,
+                "Failed to upload the source file.",
+                details={"error": str(exc)},
+            ) from exc
+        return await self._enqueue(source)
 
     async def accept_url(self, notebook_id: uuid.UUID, url: str) -> Source:
         """Validate and normalize a URL, write a `pending` web row, enqueue the job."""
@@ -133,17 +145,11 @@ class SourceIntakeService:
             storage_key=ObjectStorage.key_for(notebook_id, source_id, "source.html"),
         )
         await self.session.commit()
+        return await self._enqueue(source)
+
+    async def _enqueue(self, source: Source) -> Source:
         await self.queue.enqueue_job(func_name="ingest_source", source_id=str(source.id))
         return source
-
-    @staticmethod
-    async def _file_size(file: UploadFile) -> int:
-        """The declared size, or the measured one when the client declared none."""
-        if file.size is not None:
-            return int(file.size)
-        measured = len(await file.read())
-        await file.seek(0)
-        return measured
 
     def _reject_oversized(self, size: int) -> None:
         if size <= self.settings.ingestion.max_file_size_bytes:
@@ -186,43 +192,6 @@ class SourceIntakeService:
             SOURCE_LIMIT_REACHED,
             "The notebook has reached its source limit.",
         )
-
-    async def _store_and_register(
-        self,
-        *,
-        notebook_id: uuid.UUID,
-        file: UploadFile,
-        content: bytes,
-        content_hash: str,
-        source_type: SourceType,
-        size: int,
-    ) -> Source:
-        """Object first, row second, job third."""
-        source_id = uuid.uuid4()
-        storage_key = ObjectStorage.key_for(notebook_id, source_id, file.filename)
-        try:
-            await self.storage.put(storage_key, content, content_type=file.content_type)
-            source = await self.source_repo.create_pending(
-                source_id=source_id,
-                notebook_id=notebook_id,
-                filename=file.filename,
-                source_type=source_type,
-                content_hash=content_hash,
-                file_size_bytes=size,
-                storage_key=storage_key,
-            )
-            await self.session.commit()
-        except Exception as exc:
-            await self.storage.delete(storage_key)
-            raise ApiError(
-                status.HTTP_500_INTERNAL_SERVER_ERROR,
-                SOURCE_UPLOAD_FAILED,
-                "Failed to upload the source file.",
-                details={"error": str(exc)},
-            ) from exc
-
-        await self.queue.enqueue_job(func_name="ingest_source", source_id=str(source.id))
-        return source
 
 
 SourceIntakeDep = Annotated[SourceIntakeService, Depends(SourceIntakeService)]
