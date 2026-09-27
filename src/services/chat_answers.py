@@ -289,7 +289,7 @@ def build_producer(
         yield EVENT_DONE, {
             "session_id": str(session_id),
             "answer_id": str(answer_id),
-            "generation_time_ms": int(run.timings.total_ms),
+            "generation_time_ms": int(round(run.timings.total_ms, 1)),
             "model_name": model_name,
             "chunks_used_count": len(run.retrieved_chunks or []),
             "stopped": stopped,
