@@ -27,21 +27,6 @@ const STAGE_LABEL: Record<string, string> = {
   verifying: "Checking citations…",
 };
 
-// The messages route pages at 100 max and defaults to 10 — the old client took
-// the default, so a session past ten messages never showed its newest answer.
-async function fetchAllMessages(path: string, token: string): Promise<ChatMessage[]> {
-  const out: ChatMessage[] = [];
-  for (let page = 1; page <= 20; page++) {
-    const res = await apiFetch<Page<ChatMessage>>(`${path}?page=${page}&page_size=100`, { token });
-    out.push(...res.items);
-    if (!res.has_next) break;
-  }
-  // No sort: the server returns the active branch in order, and `depth` is not an
-  // ordering key — two branches both have a depth 3, and a question and its answer
-  // share one.
-  return out;
-}
-
 const NO_MESSAGES: ChatMessage[] = [];
 
 /**
@@ -90,9 +75,9 @@ export function ChatPanel({
   // A linked chat waits for the list that vouches for it: fetched at once, a stale
   // link's history 404s and flashes an error before the fallback above kicks in.
   const unverified = picked !== undefined && picked === initialSessionId && !listLoaded;
+  // The active branch, in order: `depth` is no sort key, since two branches share it.
   const history = useApi<ChatMessage[]>(
     activeId && !unverified ? `/chat/sessions/${activeId}/messages` : null,
-    fetchAllMessages,
   );
   const all = activeId ? history.data : NO_MESSAGES;
 

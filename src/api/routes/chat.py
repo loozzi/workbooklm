@@ -29,6 +29,7 @@ from api.errors import (
     CHAT_THREAD_NOT_FOUND,
     ApiError,
     error_responses,
+    not_found,
 )
 from common.pagination import Page
 from models.chat import ChatMessage, ChatSession
@@ -51,16 +52,8 @@ class ChatSessionResponse(BaseModel):
     updated_at: datetime
 
 
-class ChatSessionCreateRequest(BaseModel):
-    title: str | None = Field(
-        None,
-        max_length=255,
-        description="Optional title; normally written from the first question.",
-    )
-
-
-class ChatSessionUpdateRequest(BaseModel):
-    """PATCH: an absent key is untouched, an explicit null clears the title."""
+class ChatSessionRequest(BaseModel):
+    """On PATCH an absent key is untouched and an explicit null clears the title."""
 
     title: str | None = Field(None, max_length=255)
 
@@ -102,10 +95,10 @@ class ChatMessageResponse(BaseModel):
     depth: int
     role: str
     content: str
-    model_name: str | None
-    stopped: bool
-    citations: list[CitationResponse]
     created_at: datetime
+    model_name: str | None = None
+    stopped: bool = False
+    citations: list[CitationResponse] = []
     variant_index: int | None = None
     variants: list[VariantResponse] = []
     suggested_questions: list[str] = []
@@ -235,7 +228,7 @@ RunStarterDep = Annotated[RunStarter, Depends()]
 )
 async def create_chat_session(
     notebook: OwnedNotebook,
-    body: ChatSessionCreateRequest,
+    body: ChatSessionRequest,
     chat_repo: ChatDep,
     session: SessionDep,
 ) -> ChatSessionResponse:
@@ -268,68 +261,55 @@ async def list_chat_sessions(
 
 @router.get(
     "/chat/sessions/{session_id}/messages",
-    response_model=Page[ChatMessageResponse],
+    response_model=list[ChatMessageResponse],
     responses=error_responses(404),
 )
 async def list_chat_messages(
     session_id: uuid.UUID,
     current_user: CurrentUser,
     chat_repo: ChatDep,
-) -> Page[ChatMessageResponse]:
-    """The whole conversation, oldest first, citations included."""
+) -> list[ChatMessageResponse]:
+    """The active branch of the conversation, oldest first, citations included."""
     await _owned_session(chat_repo, current_user, session_id)
-    messages = _flatten(await chat_repo.load_history(session_id))
-    return Page[ChatMessageResponse](
-        items=messages, total=len(messages), page=1, page_size=max(len(messages), 1)
-    )
+    return _flatten(await chat_repo.load_history(session_id))
 
 
 def _flatten(history: list[HistoryTurn]) -> list[ChatMessageResponse]:
     """The active branch as the flat user/assistant transcript a client draws."""
     rows: list[ChatMessageResponse] = []
     for turn in history:
+        question, answer = turn.question, turn.answer
         edits = [
             VariantResponse(id=edit.id, variant_index=number)
             for number, edit in enumerate(turn.question_variants, start=1)
         ]
         rows.append(
             ChatMessageResponse(
-                id=turn.question.id,
-                depth=turn.question.depth,
+                id=question.id,
+                depth=question.depth,
                 role="user",
-                content=turn.question.content,
-                model_name=None,
-                stopped=False,
-                citations=[],
-                created_at=turn.question.created_at,
-                variant_index=next(
-                    (edit.variant_index for edit in edits if edit.id == turn.question.id), None
-                ),
+                content=question.content,
+                created_at=question.created_at,
+                variant_index=next((e.variant_index for e in edits if e.id == question.id), None),
                 variants=edits,
             )
         )
-        if turn.answer is None:
-            continue
-        rows.append(
-            ChatMessageResponse(
-                id=turn.answer.id,
-                depth=turn.question.depth,
-                role="assistant",
-                content=turn.answer.content,
-                model_name=turn.answer.model_name,
-                stopped=turn.answer.stopped,
-                citations=[
-                    CitationResponse.model_validate(citation)
-                    for citation in turn.answer.citations
-                ],
-                created_at=turn.answer.created_at,
-                variant_index=turn.answer.variant_index,
-                variants=[
-                    VariantResponse.model_validate(variant) for variant in turn.variants
-                ],
-                suggested_questions=turn.answer.suggested_questions or [],
+        if answer is not None:
+            rows.append(
+                ChatMessageResponse(
+                    id=answer.id,
+                    depth=question.depth,
+                    role="assistant",
+                    content=answer.content,
+                    model_name=answer.model_name,
+                    stopped=answer.stopped,
+                    citations=answer.citations,
+                    created_at=answer.created_at,
+                    variant_index=answer.variant_index,
+                    variants=turn.variants,
+                    suggested_questions=answer.suggested_questions or [],
+                )
             )
-        )
     return rows
 
 
@@ -340,7 +320,7 @@ def _flatten(history: list[HistoryTurn]) -> list[ChatMessageResponse]:
 )
 async def rename_chat_session(
     session_id: uuid.UUID,
-    body: ChatSessionUpdateRequest,
+    body: ChatSessionRequest,
     current_user: CurrentUser,
     chat_repo: ChatDep,
     session: SessionDep,
@@ -348,9 +328,7 @@ async def rename_chat_session(
     """Rename a conversation — normally what the client does after the first answer."""
     chat_session = await _owned_session(chat_repo, current_user, session_id)
     await chat_repo.rename_session(chat_session, body.model_dump(exclude_unset=True))
-    await session.commit()
-    await session.refresh(chat_session)
-    return ChatSessionResponse.model_validate(chat_session)
+    return await _saved(session, chat_session)
 
 
 @router.delete(
@@ -393,17 +371,20 @@ async def most_cited_sources(
     )
 
 
+async def _saved(session: SessionDep, chat_session: ChatSession) -> ChatSessionResponse:
+    """Commit, and answer with the session as it now stands."""
+    await session.commit()
+    await session.refresh(chat_session)
+    return ChatSessionResponse.model_validate(chat_session)
+
+
 async def _owned_session(
     chat_repo: ChatDep, user: CurrentUser, session_id: uuid.UUID
 ) -> ChatSession:
     """Load a session the user may see, or 404."""
     chat_session = await chat_repo.get_session(visible_chat_sessions(user), session_id)
     if chat_session is None:
-        raise ApiError(
-            status.HTTP_404_NOT_FOUND,
-            CHAT_SESSION_NOT_FOUND,
-            "The requested chat session could not be found.",
-        )
+        raise not_found(CHAT_SESSION_NOT_FOUND, "chat session")
     return chat_session
 
 
@@ -501,15 +482,9 @@ async def set_active_question(
     chat_session = await _owned_session(chat_repo, current_user, session_id)
     message = await chat_repo.get_message(body.message_id)
     if message is None or message.session_id != chat_session.id:
-        raise ApiError(
-            status.HTTP_404_NOT_FOUND,
-            CHAT_MESSAGE_NOT_FOUND,
-            "The requested message could not be found.",
-        )
+        raise not_found(CHAT_MESSAGE_NOT_FOUND, "message")
     await chat_repo.set_active_question(chat_session, message)
-    await session.commit()
-    await session.refresh(chat_session)
-    return ChatSessionResponse.model_validate(chat_session)
+    return await _saved(session, chat_session)
 
 
 @router.patch(
@@ -531,15 +506,9 @@ async def set_active_answer(
         await chat_repo.get_message(answer.message_id) if answer is not None else None
     )
     if owning_question is None or owning_question.session_id != chat_session.id:
-        raise ApiError(
-            status.HTTP_404_NOT_FOUND,
-            CHAT_ANSWER_NOT_FOUND,
-            "The requested answer could not be found.",
-        )
+        raise not_found(CHAT_ANSWER_NOT_FOUND, "answer")
     await chat_repo.set_active_answer(chat_session, answer)
-    await session.commit()
-    await session.refresh(chat_session)
-    return ChatSessionResponse.model_validate(chat_session)
+    return await _saved(session, chat_session)
 
 
 @router.get(
@@ -590,11 +559,7 @@ async def _owned_message(
     """Load a question the user may see, with its session, or 404."""
     message = await chat_repo.get_message(message_id)
     if message is None:
-        raise ApiError(
-            status.HTTP_404_NOT_FOUND,
-            CHAT_MESSAGE_NOT_FOUND,
-            "The requested message could not be found.",
-        )
+        raise not_found(CHAT_MESSAGE_NOT_FOUND, "message")
     return message, await _owned_session(chat_repo, user, message.session_id)
 
 
@@ -606,11 +571,7 @@ async def _resolve_session(
         return await chat_repo.create_session(notebook.id)
     chat_session = await _owned_session(chat_repo, user, session_id)
     if chat_session.notebook_id != notebook.id:
-        raise ApiError(
-            status.HTTP_404_NOT_FOUND,
-            CHAT_SESSION_NOT_FOUND,
-            "The requested chat session could not be found.",
-        )
+        raise not_found(CHAT_SESSION_NOT_FOUND, "chat session")
     return chat_session
 
 
@@ -620,11 +581,7 @@ async def _authorize_thread(
     """A thread is readable by whoever may read the session it belongs to."""
     meta = await chat_stream.get_meta(thread_id)
     if not meta:
-        raise ApiError(
-            status.HTTP_404_NOT_FOUND,
-            CHAT_THREAD_NOT_FOUND,
-            "The requested chat thread could not be found.",
-        )
+        raise not_found(CHAT_THREAD_NOT_FOUND, "chat thread")
     await _owned_session(chat_repo, user, uuid.UUID(meta["session_id"]))
 
 

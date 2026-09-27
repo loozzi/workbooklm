@@ -1535,7 +1535,7 @@ Routes are served at the root — there is no `/api/v1` prefix in the code; the 
 | DELETE | `/chat/threads/{id}` | owner | Stop an answer early; partial text is kept and the thread ends with `done` + `stopped: true` (D35) | 204 |
 | POST | `/notebooks/{id}/chat/sessions` | owner | Open a conversation (title optional — normally written from the first question) | 201 + ChatSession |
 | GET | `/notebooks/{id}/chat/sessions` | owner | List chat sessions, paged, newest first | 200 + Page[ChatSession] |
-| GET | `/chat/sessions/{id}/messages` | owner | The active branch, root to `active_answer_id` (D40): questions and answers in order, each answer with its citations and `variant_index`/`variants`, each question with its edit siblings (D41) | 200 + Page[ChatMessage] |
+| GET | `/chat/sessions/{id}/messages` | owner | The active branch, root to `active_answer_id` (D40): questions and answers in order, each answer with its citations and `variant_index`/`variants`, each question with its edit siblings (D41) | 200 + ChatMessage[] (the whole branch, unpaged) |
 | PATCH | `/chat/sessions/{id}` | owner | Rename a conversation | 200 + ChatSession |
 | DELETE | `/chat/sessions/{id}` | owner | Delete a conversation; messages, citations and their chunks cascade in Postgres. Nothing to do in Qdrant or MinIO — a transcript owns no chunks and no bytes | 204 |
 | GET | `/notebooks/{id}/chat/cited-sources` | owner | Which sources the notebook's answers lean on, most cited first (D34) | 200 + Page[{source_id, times_cited}] |
