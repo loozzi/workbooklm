@@ -335,7 +335,10 @@ class AgentSettings(BaseModel):
     """
 
     max_searches: int = Field(default=3, ge=1)
-    recursion_limit: int = Field(default=2, ge=0)   
+    # LangGraph steps per run, a safety net rather than a budget (tripping it is an
+    # `error` event). One search and an answer already take 5 steps — model, tools,
+    # model, plus the middleware nodes — so a single-digit limit fails every run.
+    recursion_limit: int = Field(default=25, ge=5)
     context_token_budget: int = Field(default=6000, ge=1000)
     subagents_enabled: bool = Field(default=False)
 
@@ -577,6 +580,7 @@ class Settings(BaseSettings):
     llm: LLMSettings = Field(default_factory=LLMSettings)
     inference: InferenceSettings = Field(default_factory=InferenceSettings)
     chat: ChatSettings = Field(default_factory=ChatSettings)
+    agent: AgentSettings = Field(default_factory=AgentSettings)
     suggestions: SuggestionSettings = Field(default_factory=SuggestionSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
     auth: AuthSettings = Field(default_factory=AuthSettings)
