@@ -1,7 +1,7 @@
 # /src/api/dependencies.py
 
-from collections.abc import AsyncIterator
-from typing import TYPE_CHECKING, Annotated, Protocol, runtime_checkable
+from collections.abc import AsyncIterator, Callable
+from typing import TYPE_CHECKING, Annotated, Any, Protocol, runtime_checkable
 
 from fastapi import Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -51,45 +51,35 @@ def managed_clients(app) -> dict[str, ManagedClient]:
 
 def get_pagination_params(
     page: Annotated[int, Query(ge=1, description="The page number (1-based).")] = 1,
-    page_size: Annotated[int, Query(
-        ge=1, 
-        le=100, 
-        description="The number of items per page.")] = 10,
+    page_size: Annotated[
+        int, Query(ge=1, le=100, description="The number of items per page.")
+    ] = 10,
 ) -> PageParams:
-    """The pagination parameters the caller requested, or the defaults."""
-    return PageParams(
-        page=page,
-        page_size=page_size,
-    )
+    return PageParams(page=page, page_size=page_size)
 
 
-def get_settings_from_state(request: Request) -> Settings:
-    """Settings as the app was built with — not get_settings() directly."""
-    return request.app.state.settings
+def _from_state(attr: str, default: Any = ...) -> Callable[[Request], Any]:
+    """A dependency that reads one attribute off `app.state`."""
+
+    def dependency(request: Request) -> Any:
+        if default is ...:
+            return getattr(request.app.state, attr)
+        return getattr(request.app.state, attr, default)
+
+    dependency.__name__ = f"get_{attr}"
+    return dependency
 
 
-def get_database(request: Request) -> AsyncSession:
-    return request.app.state.database
-
-
-def get_vector_store(request: Request) -> VectorStore:
-    return request.app.state.vector_store
-
-
-def get_storage(request: Request) -> ObjectStorage:
-    return request.app.state.storage
-
-def get_chat_stream(request: Request) -> ChatStream:
-    return request.app.state.chat_stream
-
-
-def get_chat_runner(request: Request) -> ChatRunner:
-    return request.app.state.chat_runner
-
-
-def get_answer_engine(request: Request) -> "AnswerEngineProtocol":
-    """The thing that turns a question into events."""
-    return request.app.state.answer_engine
+get_settings_from_state = _from_state("settings")
+get_vector_store = _from_state("vector_store")
+get_storage = _from_state("storage")
+get_chat_stream = _from_state("chat_stream")
+get_chat_runner = _from_state("chat_runner")
+get_answer_engine = _from_state("answer_engine")
+get_question_suggester = _from_state("question_suggester", None)
+get_chat_session_factory = _from_state("chat_session_factory")
+get_queue = _from_state("queue")
+get_identity_verifier = _from_state("identity_verifier")
 
 
 def get_session_titler(request: Request) -> "SessionTitlerProtocol":
@@ -102,28 +92,10 @@ def get_session_titler(request: Request) -> "SessionTitlerProtocol":
     return titler
 
 
-def get_question_suggester(request: Request) -> "FollowupSuggesterProtocol | None":
-    """Offers follow-up questions after an answer, or None when nothing should."""
-    return getattr(request.app.state, "question_suggester", None)
-
-
-def get_chat_session_factory(request: Request) -> "SessionFactory":
-    """Opens a database session for a background run."""
-    return request.app.state.chat_session_factory
-
-
-def get_queue(request: Request) -> QueueClient:
-    return request.app.state.queue
-
 async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
     """One session per request, closed when the request ends."""
     async with request.app.state.database.session() as session:
         yield session
-
-
-def get_identity_verifier(request: Request) -> IdentityVerifier | None:
-    """None when auth is switched off — there is no token to verify."""
-    return request.app.state.identity_verifier
 
 
 PageParamsDep = Annotated[PageParams, Depends(get_pagination_params)]
