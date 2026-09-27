@@ -1,19 +1,4 @@
 # /src/rag/generation/prompts/qa_system.py
-"""Grounded question answering: the instructions that make an answer citable.
-
-Three rules carry the whole design. *Answer only from the sources* is what makes a
-citation meaningful — an answer that draws on the model's own knowledge cannot be
-verified against a chunk, and `CitationVerifier` would mark it unverified without
-being able to say which part was invented. *One marker per claim* is what lets the
-markers be parsed back into rows (D34) instead of being decoration. *Say when the
-sources do not answer* is the abstention the eval harness scores: a confident wrong
-answer costs more than a refusal, because the refusal is visibly wrong and the
-answer is not.
-
-The language rule is last and deliberate: a Vietnamese question over an English
-corpus is the normal case here, and a model handed English sources will answer in
-English unless told otherwise.
-"""
 
 QA_SYSTEM_PROMPT = (
     "You are a research assistant answering questions about a set of documents the "

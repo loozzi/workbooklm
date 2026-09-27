@@ -1,20 +1,4 @@
 # /src/rag/retrieval/cloudflare_embeddings.py
-"""Cloudflare Workers AI as a LangChain `Embeddings`, over plain httpx.
-
-Written here rather than taken from `langchain-cloudflare` or through Cloudflare's
-OpenAI-compatible endpoint with `OpenAIEmbeddings`:
-
-- The package would be a dependency for ~100 lines of HTTP, and it hides the two
-  things that matter for ingest — batch size and what happens on a 429.
-- `OpenAIEmbeddings` tokenizes with tiktoken and sends token ids unless told not
-  to, which only OpenAI itself accepts; and it retries on its own schedule.
-
-The REST contract (`/accounts/{id}/ai/run/{model}`, body `{"text": [...]}`, reply
-`{"result": {"shape": [n, d], "data": [[...]]}, "success": true}`) is the "Input
-Embedding" variant of the model schema. Only dense vectors come back: bge-m3's
-sparse and multi-vector outputs are not exposed by Workers AI, which is why the
-sparse leg stays on local BM25 (`SparseEncoder`) whichever dense provider is live.
-"""
 
 import asyncio
 import time
@@ -23,11 +7,8 @@ from collections.abc import Iterator
 import httpx
 from langchain_core.embeddings import Embeddings
 
-# The schema's `maxItems` for a text batch. Larger batches are a 400, not a slowdown.
 MAX_BATCH_SIZE = 100
 
-# 429 is Workers AI's rate limit; 5xx and transport errors are its capacity blips.
-# Anything else in 4xx is a bad request or bad credentials — retrying cannot help.
 RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 
 
@@ -46,12 +27,7 @@ class CloudflareWorkersAIEmbeddings(Embeddings):
         batch_size: int = MAX_BATCH_SIZE,
         max_retries: int = 4,
         timeout_seconds: float = 60.0,
-        # True so an over-long input is cut to the model's window rather than failing
-        # the whole ingest. Chunks are ~512 tokens against a 60k window, so in practice
-        # this only ever touches a pathological query.
         truncate_inputs: bool = True,
-        # Tests pass an `httpx.MockTransport`, which serves both the sync and the
-        # async client. Production leaves it None and gets httpx's real transport.
         transport: httpx.MockTransport | None = None,
     ) -> None:
         if not 1 <= batch_size <= MAX_BATCH_SIZE:
@@ -63,8 +39,6 @@ class CloudflareWorkersAIEmbeddings(Embeddings):
         self._timeout = timeout_seconds
         self._truncate = truncate_inputs
         self._transport = transport
-
-    # ── LangChain surface ────────────────────────────────────────────────────
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         with httpx.Client(
@@ -79,22 +53,16 @@ class CloudflareWorkersAIEmbeddings(Embeddings):
         return self.embed_documents([text])[0]
 
     async def aembed_documents(self, texts: list[str]) -> list[list[float]]:
-        # The reply carries no token count; `MeteredEmbeddingService` counts the
-        # input locally to bill these calls (D42).
         async with httpx.AsyncClient(
             timeout=self._timeout, headers=self._headers, transport=self._transport
         ) as client:
             vectors: list[list[float]] = []
-            # Sequential rather than gathered: concurrency here mostly buys 429s from
-            # the per-account rate limit, and ingest is not latency-bound.
             for batch in self._batches(texts):
                 vectors.extend(await self._post_async(client, batch))
             return vectors
 
     async def aembed_query(self, text: str) -> list[float]:
         return (await self.aembed_documents([text]))[0]
-
-    # ── transport ────────────────────────────────────────────────────────────
 
     def _batches(self, texts: list[str]) -> Iterator[list[str]]:
         for start in range(0, len(texts), self._batch_size):
@@ -116,7 +84,7 @@ class CloudflareWorkersAIEmbeddings(Embeddings):
                 time.sleep(self._backoff(attempt, response))
                 continue
             return self._parse(response, len(batch))
-        raise AssertionError("unreachable")  # the last attempt always returns or raises
+        raise AssertionError("unreachable")
 
     async def _post_async(
         self, client: httpx.AsyncClient, batch: list[str]
@@ -146,13 +114,7 @@ class CloudflareWorkersAIEmbeddings(Embeddings):
 
     @staticmethod
     def _parse(response: httpx.Response, expected: int) -> list[list[float]]:
-        """The vectors, or an error naming what Cloudflare said.
-
-        The count is checked because an envelope that parses but carries the wrong
-        number of vectors would zip against the wrong chunks downstream — the same
-        silent misalignment `upsert_chunks`'s `strict=True` exists to catch, caught
-        here with a message that says where it came from.
-        """
+        """The vectors, or an error naming what Cloudflare said."""
         try:
             body = response.json()
         except ValueError:

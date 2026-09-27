@@ -1,18 +1,4 @@
 # /src/rag/generation/prompts/suggest.py
-"""Suggested questions: what to ask next, and what to ask first.
-
-Both prompts ask for JSON rather than a numbered list. A list comes back numbered,
-bulleted or prefixed in whatever style the model prefers that day; one JSON shape is
-one parser, and `clean_questions` still copes when a model ignores it.
-
-"Answerable from the passages" is the rule that matters. A suggestion the notebook
-cannot answer is worse than none — the user clicks it and gets an abstention — so the
-model sees the same passages the answer stood on (follow-ups) or a sample of every
-source (starters), and is told to stay inside them.
-
-The language rule is the titler's, for the titler's reason: without it a Vietnamese
-conversation gets English chips.
-"""
 
 FOLLOWUP_SYSTEM_PROMPT = (
     "You suggest follow-up questions for a user reading an answer about their documents. "

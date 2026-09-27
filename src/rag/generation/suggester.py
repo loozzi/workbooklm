@@ -1,14 +1,4 @@
 # /src/rag/generation/suggester.py
-"""Questions to offer the user: follow-ups after an answer, starters for a notebook.
-
-Decoration, like the session title, so it degrades the same way: a failed call or an
-unreadable reply is an empty list, never an exception. A missing chip costs nothing;
-an answer that errors because its chips did is a regression.
-
-Both calls take plain text in — the passages are already strings by the time they
-reach here — so the caller decides where they come from: the chunks an answer was
-generated from, or a sample of every source in the notebook.
-"""
 
 import json
 import re
@@ -23,11 +13,7 @@ from services.llm.schemas import Operation
 
 log = structlog.get_logger(__name__)
 
-# A chip is one line of a button. The prompt asks for fifteen words; this is the
-# hard stop for a model that wrote a paragraph anyway.
 MAX_QUESTION_CHARS = 150
-# How much of each passage the prompt carries. The model needs the topic of a
-# passage, not all of it, and a follow-up call must stay cheap beside the answer.
 PASSAGE_CHARS = 600
 
 _NUMBERING = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s*")
@@ -38,12 +24,7 @@ _WRAPPING = "\"'“”‘’`* "
 def clean_questions(
     raw: str, *, limit: int, exclude: Sequence[str] = ()
 ) -> list[str]:
-    """A model's reply as at most `limit` distinct questions. Never raises.
-
-    JSON first; when the reply is not JSON — a code fence, a preamble, a plain list —
-    each non-empty line is read as a question instead. Duplicates and anything equal
-    to `exclude` (the question just asked) are dropped, compared case-insensitively.
-    """
+    """A model's reply as at most `limit` distinct questions. Never raises."""
     candidates: list[str] = []
     match = _JSON_OBJECT.search(raw)
     if match:
@@ -91,12 +72,7 @@ class LLMQuestionSuggester:
     async def afollowups(
         self, question: str, answer: str, passages: Sequence[str], *, count: int = 3
     ) -> list[str]:
-        """What to ask after `answer`. Empty when there is nothing to stand on.
-
-        No passages means the answer was an abstention or had no evidence; follow-ups
-        drawn from the answer text alone would invite questions the notebook cannot
-        answer either.
-        """
+        """What to ask after `answer`. Empty when there is nothing to stand on."""
         if count <= 0 or not passages or not answer.strip():
             return []
         messages = [
@@ -123,7 +99,6 @@ class LLMQuestionSuggester:
         try:
             response = await self._llm.ainvoke(operation, messages)
         except Exception as exc:
-            # `LLMClient` has already recorded the failed attempt.
             log.warning("suggestions.failed", operation=operation, error_type=type(exc).__name__)
             return []
         return clean_questions(response.text, limit=count, exclude=exclude)
