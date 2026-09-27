@@ -8,51 +8,26 @@ from typing import Any
 
 import structlog
 from deepagents import create_deep_agent
-from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from agents.citations import CitationNumbering
 from agents.prompts import AGENT_SYSTEM_PROMPT
 from agents.stream import StreamTranslator
 from agents.tools.search_notebook import make_search_tool
-from config import Settings
-from rag.generation.suggester import LLMQuestionSuggester
-from rag.generation.titler import LLMSessionTitler
-from rag.retrieval.embeddings import EmbeddingService
 from rag.retrieval.pipeline import RetrievalPipeline
-from rag.retrieval.sparse_encoder import SparseEncoder
-from rag.retrieval.vector_store import VectorStore
 from rag.schemas import ChatTurn
 from services.chat_answers import AnswerRun
 from services.llm.callbacks import UsageCallbackHandler
-from services.llm.client import LLMClient
-from services.llm.embeddings import MeteredEmbeddingService
 from services.llm.usage import ListUsageSink, UsageSink
-from services.rag_answers import retrieval_config
+from services.rag_answers import ModelAnswerEngine
 
 log = structlog.get_logger(__name__)
 
 AGENT_NAME = "workbooklm"
 
 
-class AgentAnswerEngine:
+class AgentAnswerEngine(ModelAnswerEngine):
     """Answers with a tool-calling agent, behind the same protocol as `RagAnswerEngine`."""
-
-    def __init__(
-        self,
-        *,
-        settings: Settings,
-        chat_model: BaseChatModel,
-        embedding_service: EmbeddingService,
-        vector_store: VectorStore,
-        sparse_encoder: SparseEncoder | None = None,
-    ) -> None:
-        self._settings = settings
-        self._chat_model = chat_model
-        self._embedding_service = embedding_service
-        self._vector_store = vector_store
-        self._sparse_encoder = sparse_encoder
-        self._retrieval_config = retrieval_config(settings)
 
     async def answer(
         self,
@@ -120,30 +95,6 @@ class AgentAnswerEngine:
         for event in translator.finish():
             yield event
 
-    async def title(
-        self,
-        question: str,
-        *,
-        notebook_id: uuid.UUID | None = None,
-        usage: UsageSink | None = None,
-    ) -> str:
-        """A session title — the same one-call titler the RAG engine uses. No agent."""
-        return await LLMSessionTitler(self._client(notebook_id, usage)).atitle(question)
-
-    async def suggest_followups(
-        self,
-        question: str,
-        answer: str,
-        passages: Sequence[str],
-        *,
-        notebook_id: uuid.UUID | None = None,
-        usage: UsageSink | None = None,
-    ) -> list[str]:
-        """Follow-up chips — the same one-call suggester the RAG engine uses."""
-        return await LLMQuestionSuggester(self._client(notebook_id, usage)).afollowups(
-            question, answer, passages, count=self._settings.suggestions.followup_count
-        )
-
     def _messages(self, question: str, history: Sequence[ChatTurn]) -> list[BaseMessage]:
         """The last `history_turns` of the conversation, then the question."""
         turns = list(history)[-self._settings.inference.history_turns :]
@@ -157,26 +108,12 @@ class AgentAnswerEngine:
     def _pipeline(self, notebook_id: uuid.UUID, usage: UsageSink) -> RetrievalPipeline:
         """This answer's pipeline: no condenser and no rewriter."""
         return RetrievalPipeline(
-            embedding_service=MeteredEmbeddingService(
-                self._embedding_service,
-                operation="embed_query",
-                provider=self._settings.embedding.provider,
-                model_name=self._settings.embedding.model,
-                sink=usage,
-                notebook_id=notebook_id,
+            embedding_service=self._embedder(
+                self._embedding_service, "embed_query", notebook_id, usage
             ),
             vector_store=self._vector_store,
             embedding_dimension=self._settings.embedding.dimensions,
             sparse_encoder=self._sparse_encoder,
-        )
-
-    def _client(self, notebook_id: uuid.UUID | None, usage: UsageSink | None) -> LLMClient:
-        return LLMClient(
-            model=self._chat_model,
-            provider=self._settings.llm.provider,
-            model_name=self._settings.llm.model,
-            sink=usage if usage is not None else ListUsageSink(),
-            notebook_id=notebook_id,
         )
 
 

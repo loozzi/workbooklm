@@ -32,11 +32,8 @@ class AnswerTimings:
     def record_retrieval(self, stages: StageTimings, wall_ms: float) -> None:
         """Take retrieval's own breakdown plus the wall clock the caller measured."""
         self.retrieve_ms = wall_ms
-        self.condense_ms = stages.condense_ms
-        self.rewrite_ms = stages.rewrite_ms
-        self.embed_ms = stages.embed_ms
-        self.search_ms = stages.search_ms
-        self.rerank_ms = stages.rerank_ms
+        for name in StageTimings.model_fields:
+            setattr(self, name, getattr(stages, name))
 
     def fields(self) -> dict[str, float | None]:
         """Every stage, rounded to 0.1 ms — for a log line, a span or a JSON row."""

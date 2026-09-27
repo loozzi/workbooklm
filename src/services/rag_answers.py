@@ -54,39 +54,21 @@ log = structlog.get_logger(__name__)
 
 
 def retrieval_config(settings: Settings) -> RetrievalConfig:
-    """`InferenceSettings` -> what the pipeline obeys. Field for field, no cleverness."""
-    inference = settings.inference
-    return RetrievalConfig(
-        condense_history_max_tokens=inference.condense_history_max_tokens,
-        rewrite_strategy=inference.rewrite_strategy,
-        multi_query_count=inference.multi_query_count,
-        dense_enabled=inference.dense_enabled,
-        dense_top_k=inference.dense_top_k,
-        sparse_enabled=inference.sparse_enabled,
-        sparse_top_k=inference.sparse_top_k,
-        fusion_strategy=inference.fusion_strategy,
-        rrf_k=inference.rrf_k,
-        rerank_strategy=inference.rerank_strategy,
-        rerank_top_k=inference.rerank_top_k,
-        rerank_threshold=inference.rerank_threshold,
-        final_top_k=inference.final_top_k,
-    )
+    """`InferenceSettings` -> what the pipeline obeys, field for field."""
+    return RetrievalConfig(**_inference(settings, RetrievalConfig))
 
 
 def generation_config(settings: Settings) -> GenerationConfig:
-    """`InferenceSettings` -> what generation obeys. The other half of the mapping."""
-    inference = settings.inference
-    return GenerationConfig(
-        max_context_tokens=inference.max_context_tokens,
-        tokenizer=inference.tokenizer,
-        history_turns=inference.history_turns,
-        verify_citations=inference.verify_citations,
-        verification_threshold=inference.verification_threshold,
-    )
+    """`InferenceSettings` -> what generation obeys, field for field."""
+    return GenerationConfig(**_inference(settings, GenerationConfig))
 
 
-class RagAnswerEngine:
-    """Retrieval + generation behind the `AnswerEngineProtocol` the gateway reads."""
+def _inference(settings: Settings, model: type) -> dict:
+    return settings.inference.model_dump(include=set(model.model_fields))
+
+
+class ModelAnswerEngine:
+    """What every model-backed engine shares: collaborators, titles, follow-ups, metering."""
 
     def __init__(
         self,
@@ -96,70 +78,13 @@ class RagAnswerEngine:
         embedding_service: EmbeddingService,
         vector_store: VectorStore,
         sparse_encoder: SparseEncoder | None = None,
-        verification_embedding_service: EmbeddingService | None = None,
     ) -> None:
         self._settings = settings
         self._chat_model = chat_model
         self._embedding_service = embedding_service
-        self._verification_embedding_service = (
-            verification_embedding_service or embedding_service
-        )
         self._vector_store = vector_store
         self._sparse_encoder = sparse_encoder
         self._retrieval_config = retrieval_config(settings)
-        self._generation_config = generation_config(settings)
-        if self._retrieval_config.sparse_enabled and sparse_encoder is None:
-            log.warning(
-                "answer_engine.sparse_without_encoder",
-                detail="inference.sparse_enabled is on but no SparseEncoder was built",
-            )
-
-    async def answer(
-        self,
-        question: str,
-        *,
-        notebook_id: uuid.UUID | None = None,
-        history: Sequence[ChatTurn] = (),
-        source_ids: Sequence[uuid.UUID] | None = None,
-        run: AnswerRun | None = None,
-        **_: object,
-    ) -> AsyncIterator[tuple[str, dict]]:
-        """One answer as wire events: `status`, `token`s, then a `citation` per marker."""
-        if notebook_id is None:
-            raise ValueError("RagAnswerEngine.answer requires a notebook_id")
-
-        usage = run.usage if run is not None else None
-        llm = self._client(notebook_id, usage)
-        turns = list(history)
-        timings = run.timings if run is not None else AnswerTimings()
-
-        yield EVENT_STATUS, {"stage": "retrieving"}
-        started = time.perf_counter()
-        result = await self._retrieve(
-            llm,
-            self._embedder(self._embedding_service, "embed_query", notebook_id, usage),
-            notebook_id,
-            question,
-            turns,
-            source_ids,
-        )
-        timings.record_retrieval(result.timings, elapsed_ms(started))
-        if run is not None:
-            run.retrieved_chunks = _snapshot(result)
-            run.passages = [scored.chunk.text for scored in result.chunks]
-
-        verifier = CitationVerifier(
-            self._embedder(
-                self._verification_embedding_service, "embed_verify", notebook_id, usage
-            ),
-            embedding_dimension=self._settings.embedding.dimensions,
-            similarity_threshold=self._settings.inference.verification_threshold,
-        )
-        generation = GenerationService(llm, verifier, self._generation_config)
-        async for event in _timed_generation(
-            generation.astream_answer(question, result.chunks, turns), timings
-        ):
-            yield _to_wire(event)
 
     async def title(
         self,
@@ -211,6 +136,74 @@ class RagAnswerEngine:
             sink=usage if usage is not None else ListUsageSink(),
             notebook_id=notebook_id,
         )
+
+
+class RagAnswerEngine(ModelAnswerEngine):
+    """Retrieval + generation behind the `AnswerEngineProtocol` the gateway reads."""
+
+    def __init__(
+        self,
+        *,
+        verification_embedding_service: EmbeddingService | None = None,
+        **kwargs: object,
+    ) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]
+        self._verification_embedding_service = (
+            verification_embedding_service or self._embedding_service
+        )
+        self._generation_config = generation_config(self._settings)
+        if self._retrieval_config.sparse_enabled and self._sparse_encoder is None:
+            log.warning(
+                "answer_engine.sparse_without_encoder",
+                detail="inference.sparse_enabled is on but no SparseEncoder was built",
+            )
+
+    async def answer(
+        self,
+        question: str,
+        *,
+        notebook_id: uuid.UUID | None = None,
+        history: Sequence[ChatTurn] = (),
+        source_ids: Sequence[uuid.UUID] | None = None,
+        run: AnswerRun | None = None,
+        **_: object,
+    ) -> AsyncIterator[tuple[str, dict]]:
+        """One answer as wire events: `status`, `token`s, then a `citation` per marker."""
+        if notebook_id is None:
+            raise ValueError("RagAnswerEngine.answer requires a notebook_id")
+
+        usage = run.usage if run is not None else None
+        llm = self._client(notebook_id, usage)
+        turns = list(history)
+        timings = run.timings if run is not None else AnswerTimings()
+
+        yield EVENT_STATUS, {"stage": "retrieving"}
+        started = time.perf_counter()
+        result = await self._retrieve(
+            llm,
+            self._embedder(self._embedding_service, "embed_query", notebook_id, usage),
+            notebook_id,
+            question,
+            turns,
+            source_ids,
+        )
+        timings.record_retrieval(result.timings, elapsed_ms(started))
+        if run is not None:
+            run.retrieved_chunks = _snapshot(result)
+            run.passages = [scored.chunk.text for scored in result.chunks]
+
+        verifier = CitationVerifier(
+            self._embedder(
+                self._verification_embedding_service, "embed_verify", notebook_id, usage
+            ),
+            embedding_dimension=self._settings.embedding.dimensions,
+            similarity_threshold=self._settings.inference.verification_threshold,
+        )
+        generation = GenerationService(llm, verifier, self._generation_config)
+        async for event in _timed_generation(
+            generation.astream_answer(question, result.chunks, turns), timings
+        ):
+            yield _to_wire(event)
 
     async def _retrieve(
         self,
