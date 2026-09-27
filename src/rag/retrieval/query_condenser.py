@@ -1,7 +1,5 @@
 # /src/rag/retrieval/query_condenser.py
 
-from typing import Protocol
-
 import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -14,10 +12,6 @@ log = structlog.get_logger(__name__)
 
 
 
-class QueryCondenserProtocol(Protocol):
-    async def acondense(
-        self, query: str, history: list[ChatTurn], max_history_tokens: int
-    ) -> str: ...
 
 
 def trim_history(history: list[ChatTurn], max_tokens: int) -> list[ChatTurn]:

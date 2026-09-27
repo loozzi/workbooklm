@@ -1,16 +1,6 @@
 # /src/rag/ingestion/chunkers/base.py
 
-from typing import Protocol
-
-from rag.schemas import Chunk, ChunkConfig, ChunkerError, LoadedDocument
-
-
-class ChunkerProtocol(Protocol):
-    """A chunker is a callable that splits a document into chunks (architecture.md §5.1)."""
-
-    def chunk(self, document: LoadedDocument, config: ChunkConfig) -> list[Chunk]:
-        """Split a loaded document into chunks with full provenance."""
-        ...
+from rag.schemas import Chunk, ChunkerError
 
 
 def validate_chunk(chunk: Chunk) -> None:

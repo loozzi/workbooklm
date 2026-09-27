@@ -3,15 +3,12 @@
 from pathlib import Path
 
 from rag.ingestion.loaders import markdown
-from rag.ingestion.loaders.base import LoaderProtocol
 from rag.schemas import BlockType, ContentBlock, LoadedDocument, LoaderError, SourceMetadata
 
 MARKDOWN_SUFFIXES = frozenset({".md", ".markdown"})
 
 
-class TextLoader(LoaderProtocol):
-    """Implements LoaderProtocol for `source_type="text"`."""
-
+class TextLoader:
     def load(self, file_path: Path, metadata: SourceMetadata) -> LoadedDocument:
         try:
             raw = file_path.read_bytes()

@@ -1,7 +1,7 @@
 # /src/rag/retrieval/query_rewriter.py
 
 import re
-from typing import Literal, Protocol
+from typing import Literal
 
 import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -14,10 +14,6 @@ log = structlog.get_logger(__name__)
 RewriteStrategy = Literal["hyde", "multi-query", "none"]
 
 _LIST_MARKER = re.compile(r"^\s*(?:\d+[.)]|[-*•])\s*")
-
-
-class QueryRewriterProtocol(Protocol):
-    async def arewrite(self, query: str, strategy: RewriteStrategy) -> list[str]: ...
 
 
 class LLMQueryRewriter:

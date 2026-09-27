@@ -6,14 +6,12 @@ import pymupdf
 import pymupdf4llm
 
 from rag.ingestion.loaders import markdown
-from rag.ingestion.loaders.base import LoaderProtocol
 from rag.schemas import ContentBlock, LoadedDocument, LoaderError, SourceMetadata
 
 TABLE_STRATEGY = "lines_strict"
 
 
-class PdfLoader(LoaderProtocol):
-    """Implements LoaderProtocol for `source_type="pdf"`."""
+class PdfLoader:
 
     def __init__(self, table_strategy: str = TABLE_STRATEGY) -> None:
         self._table_strategy = table_strategy

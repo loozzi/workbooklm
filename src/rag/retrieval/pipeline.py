@@ -6,9 +6,8 @@ import uuid
 from collections.abc import Sequence
 
 from rag.retrieval.embeddings import EmbeddingService
-from rag.retrieval.query_condenser import QueryCondenserProtocol
-from rag.retrieval.query_rewriter import QueryRewriterProtocol
-from rag.retrieval.reranker import RerankerProtocol
+from rag.retrieval.query_condenser import LLMQueryCondenser
+from rag.retrieval.query_rewriter import LLMQueryRewriter
 from rag.retrieval.sparse_encoder import SparseEncoder
 from rag.retrieval.vector_store import VectorStore
 from rag.schemas import (
@@ -35,9 +34,8 @@ class RetrievalPipeline:
         vector_store: VectorStore,
         embedding_dimension: int,
         sparse_encoder: SparseEncoder | None = None,
-        condenser: QueryCondenserProtocol | None = None,
-        rewriter: QueryRewriterProtocol | None = None,
-        reranker: RerankerProtocol | None = None,
+        condenser: LLMQueryCondenser | None = None,
+        rewriter: LLMQueryRewriter | None = None,
     ) -> None:
         self._embedding_service = embedding_service
         self._vector_store = vector_store
@@ -45,7 +43,6 @@ class RetrievalPipeline:
         self._sparse_encoder = sparse_encoder
         self._condenser = condenser
         self._rewriter = rewriter
-        self._reranker = reranker
 
     async def aretrieve(
         self,
@@ -86,18 +83,14 @@ class RetrievalPipeline:
         )
         timings.search_ms = _elapsed_ms(started)
 
-        candidate_count = len(candidates)
-
-        chunks = await self._rerank(standalone_query, candidates, config, timings)
-
         return RetrievalResult(
-            chunks=chunks[: config.final_top_k],
+            chunks=candidates[: config.final_top_k],
             original_query=query,
             standalone_query=standalone_query,
             rewritten_query=queries,
             config=config,
             timings=timings,
-            candidate_count=candidate_count,
+            candidate_count=len(candidates),
             source_ids=list(source_ids) if source_ids is not None else None,
         )
 
@@ -118,10 +111,10 @@ class RetrievalPipeline:
                 f"config.rewrite_strategy is {config.rewrite_strategy!r} "
                 "but this pipeline has no query rewriter"
             )
-        if config.rerank_strategy != "none" and self._reranker is None:
+        if config.rerank_strategy != "none":
             raise ValueError(
                 f"config.rerank_strategy is {config.rerank_strategy!r} "
-                "but this pipeline has no reranker"
+                "but no reranker is implemented"
             )
 
     async def _condense(
@@ -223,22 +216,3 @@ class RetrievalPipeline:
             if current is None or scored.score > current.score:
                 best[point_id] = scored
         return sorted(best.values(), key=lambda scored: scored.score, reverse=True)
-
-    async def _rerank(
-        self,
-        query: str,
-        candidates: list[ScoredChunk],
-        config: RetrievalConfig,
-        timings: StageTimings,
-    ) -> list[ScoredChunk]:
-        """Cross-encoder rerank, or the candidates untouched when it is off."""
-        if config.rerank_strategy == "none" or self._reranker is None:
-            return candidates
-
-        started = time.perf_counter()
-        reranked = await self._reranker.arerank(query, candidates, config.rerank_top_k)
-        timings.rerank_ms = _elapsed_ms(started)
-
-        if config.rerank_threshold <= 0.0:
-            return reranked
-        return [scored for scored in reranked if scored.score >= config.rerank_threshold]

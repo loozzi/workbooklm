@@ -5,7 +5,7 @@ from typing import Literal
 
 import tiktoken
 
-from rag.ingestion.chunkers.base import ChunkerProtocol, rooted_section_path
+from rag.ingestion.chunkers.base import rooted_section_path
 from rag.ingestion.chunkers.recursive import (
     JOIN,
     Span,
@@ -52,8 +52,8 @@ def group_sections(blocks: list[ContentBlock]) -> list[Section]:
     return sections
 
 
-class StructuralChunker(ChunkerProtocol):
-    """Implements ChunkerProtocol for pdf and web (source-aware-chunking.md §1)."""
+class StructuralChunker:
+    """Heading-aware chunking for pdf and web."""
 
     def __init__(self, source_type: Literal["pdf", "web", "text"]) -> None:
         self._source_type = source_type

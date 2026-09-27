@@ -300,10 +300,6 @@ class RagAnswerEngine:
             sparse_encoder=self._sparse_encoder,
             condenser=LLMQueryCondenser(llm),
             rewriter=LLMQueryRewriter(llm, self._retrieval_config.multi_query_count),
-            # No reranker is implemented yet. `RetrievalConfig.rerank_strategy`
-            # defaults to "none", and setting it to anything else fails loudly in
-            # `_check_wiring` rather than silently skipping the stage.
-            reranker=None,
         )
         # The span belongs here and not in `RetrievalPipeline`, because `rag/` imports
         # nothing from this project and `common/tracing.py` reads `Settings`. That is

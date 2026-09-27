@@ -2,7 +2,7 @@
 
 import enum
 import uuid
-from typing import Literal, TypedDict
+from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -180,8 +180,7 @@ class ScoredChunk(BaseModel):
 
     chunk: Chunk
     score: float
-
-    source: Literal['dense', 'sparse', 'rrf', 'rerank', 'graph']
+    source: Literal["dense", "sparse", "rrf", "rerank", "graph"]
 
     dense_vector: list[float] | None = Field(default=None, exclude=True, repr=False)
 
@@ -216,44 +215,14 @@ class RetrievalConfig(BaseModel):
     final_top_k: int = 10
 
     @model_validator(mode="after")
-    def validate_vectors(self) -> "RetrievalConfig":
-        """Validate that the config is internally consistent."""
-        if self.dense_enabled and self.sparse_enabled and self.fusion_strategy == "none":
-            raise ValueError(
-                "fusion_strategy must be 'rrf' when both dense and sparse are enabled"
-            )
-
+    def _validate(self) -> "RetrievalConfig":
         if not self.dense_enabled and not self.sparse_enabled:
             raise ValueError("At least one of dense or sparse must be enabled")
-
-        if self.fusion_strategy == "rrf" and not all([self.dense_enabled, self.sparse_enabled]):
-            raise ValueError(
-                "fusion_strategy 'rrf' requires both dense and sparse to be enabled"
-            )
-        
-        return self
-
-    @model_validator(mode="after")
-    def validate_rerank(self) -> "RetrievalConfig":
-        """Validate that the rerank config is internally consistent."""
-        if self.rerank_strategy != "none":
-            if self.rerank_top_k <= 0:
-                raise ValueError("rerank_top_k must be greater than 0 when rerank is enabled")
-            if self.rerank_threshold < 0.0:
-                raise ValueError("rerank_threshold must be non-negative when rerank is enabled")
-        
-        return self
-
-    @model_validator(mode="after")
-    def validate_final_top_k(self) -> "RetrievalConfig":
-        """Validate that the final_top_k is internally consistent."""
+        both = self.dense_enabled and self.sparse_enabled
+        if both != (self.fusion_strategy == "rrf"):
+            raise ValueError("fusion_strategy must be 'rrf' iff dense and sparse are both on")
         if self.final_top_k <= 0:
             raise ValueError("final_top_k must be greater than 0")
-
-        if self.final_top_k > self.rerank_top_k and self.rerank_strategy != "none":
-            raise ValueError("final_top_k must be less than or equal \
-                             to rerank_top_k when rerank is enabled")
-        
         return self
 
 
@@ -271,19 +240,6 @@ class StageTimings(BaseModel):
         return (
             self.condense_ms + self.rewrite_ms + self.embed_ms + self.search_ms + self.rerank_ms
         )
-
-
-class RetrievalState(TypedDict):
-    """The state a retriever returns to the engine, which the engine returns to the caller."""
-
-    original_query: str
-    notebook_id: uuid.UUID
-    rewritten_query: list[str]
-    search_results: list[ScoredChunk]
-    reranked_results: list[ScoredChunk]
-    final_results: list[ScoredChunk]
-    source_ids: list[uuid.UUID] | None
-    retrieval_config: RetrievalConfig
 
 
 class RetrievalResult(BaseModel):

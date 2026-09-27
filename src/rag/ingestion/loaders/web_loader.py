@@ -12,7 +12,6 @@ import lxml.html
 import trafilatura
 
 from rag.ingestion.loaders import markdown
-from rag.ingestion.loaders.base import FetcherProtocol, LoaderProtocol
 from rag.schemas import (
     FetchedPage,
     LoadedDocument,
@@ -37,8 +36,8 @@ INLINE_TAG_RE = re.compile(
 )
 
 
-class WebLoader(LoaderProtocol, FetcherProtocol):
-    """Implements both protocols for `source_type="web"`: it fetches, then it parses."""
+class WebLoader:
+    """`source_type="web"`: fetches, then parses the archived page."""
 
     def __init__(
         self,
@@ -192,7 +191,7 @@ class WebLoader(LoaderProtocol, FetcherProtocol):
         return markdown.first_heading(markdown.to_blocks(text))
 
     def load(self, file_path: Path, metadata: SourceMetadata) -> LoadedDocument:
-        """Parse the ARCHIVED page. LoaderProtocol's signature, unchanged."""
+        """Parse the ARCHIVED page."""
         try:
             raw = file_path.read_bytes()
         except OSError as exc:

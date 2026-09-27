@@ -4,10 +4,9 @@ import asyncio
 import uuid
 from pathlib import Path
 
-from rag.ingestion.chunkers.base import ChunkerProtocol, validate_chunk
+from rag.ingestion.chunkers.base import validate_chunk
 from rag.ingestion.chunkers.recursive import RecursiveChunker
 from rag.ingestion.chunkers.structural import StructuralChunker
-from rag.ingestion.loaders.base import LoaderProtocol
 from rag.ingestion.loaders.pdf_loader import PdfLoader
 from rag.ingestion.loaders.text_loader import TextLoader
 from rag.ingestion.loaders.web_loader import WebLoader
@@ -15,6 +14,8 @@ from rag.retrieval.embeddings import EmbeddingService
 from rag.retrieval.sparse_encoder import SparseEncoder
 from rag.retrieval.vector_store import VectorStore
 from rag.schemas import Chunk, ChunkConfig, LoadedDocument, SourceMetadata, SparseVector
+
+Chunker = StructuralChunker | RecursiveChunker
 
 
 class IngestionService:
@@ -32,7 +33,7 @@ class IngestionService:
         self._embedding_dimension = embedding_dimension
         self._sparse_encoder = sparse_encoder
 
-    def _select_loader(self, source_type: str) -> LoaderProtocol:
+    def _select_loader(self, source_type: str) -> PdfLoader | TextLoader | WebLoader:
         """Map a source_type to the loader that reads it (architecture.md §4.1)."""
         match source_type:
             case "pdf":
@@ -44,7 +45,7 @@ class IngestionService:
             case unknown:
                 raise ValueError(f"No loader for source_type {unknown!r}")
 
-    def _select_chunker(self, source_type: str, document: LoadedDocument) -> ChunkerProtocol:
+    def _select_chunker(self, source_type: str, document: LoadedDocument) -> Chunker:
         """Map a source_type to the chunker that splits it (architecture.md §5.1)."""
         match source_type:
             case "pdf" | "web":
@@ -58,7 +59,7 @@ class IngestionService:
         source_metadata: SourceMetadata,
         chunk_config: ChunkConfig,
         notebook_id: uuid.UUID,
-        chunker: ChunkerProtocol | None = None,
+        chunker: Chunker | None = None,
         embedding_service: EmbeddingService | None = None,
     ) -> list[Chunk]:
         """load -> chunk -> validate -> embed -> store."""
