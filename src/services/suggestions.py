@@ -22,7 +22,7 @@ def starter_fingerprint(source_ids: Sequence[uuid.UUID]) -> str:
 
 
 def starter_job_id(notebook_id: uuid.UUID, fingerprint: str) -> str:
-    """One queued job per notebook *state*: repeated reads of a stale notebook — a"""
+    """One queued job per notebook *state*, so repeated reads enqueue it once."""
     return f"starters:{notebook_id}:{fingerprint}"
 
 
@@ -39,7 +39,7 @@ async def processed_source_ids(session: AsyncSession, notebook_id: uuid.UUID) ->
 async def request_starter_refresh(
     enqueue, notebook_id: uuid.UUID, fingerprint: str, *, defer_seconds: float = 0
 ) -> None:
-    """Enqueue a regeneration. Never raises: a lost enqueue costs stale chips, and"""
+    """Enqueue a regeneration. Never raises: a lost enqueue only costs stale chips."""
     try:
         await enqueue(
             STARTER_JOB,

@@ -60,7 +60,7 @@ class AnswerEngineProtocol(Protocol):
 
 
 class SessionTitlerProtocol(Protocol):
-    """Names a session from its first question. Must not raise for a model failure —"""
+    """Names a session from its first question. Must not raise for a model failure."""
 
     async def title(
         self,
@@ -72,7 +72,7 @@ class SessionTitlerProtocol(Protocol):
 
 
 class FollowupSuggesterProtocol(Protocol):
-    """Offers questions to ask after an answer. Must not raise for a model failure —"""
+    """Offers questions to ask after an answer. Must not raise for a model failure."""
 
     async def suggest_followups(
         self,
@@ -86,7 +86,7 @@ class FollowupSuggesterProtocol(Protocol):
 
 
 class TruncatingTitler:
-    """The question itself, cut to fit. No model: the titler for a stack without one,"""
+    """The question itself, cut to fit: the titler for a stack without a model."""
 
     async def title(self, question: str, **_: object) -> str:
         return fallback_title(question)

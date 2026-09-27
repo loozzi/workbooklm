@@ -31,7 +31,7 @@ class ExpiredTokenError(IdentityError):
 
 
 class VerifiedIdentity(BaseModel):
-    """Who the caller is, according to the identity provider. Says nothing about"""
+    """Who the caller is, according to the identity provider; says nothing about access."""
 
     provider_uid: str
     email: str

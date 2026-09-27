@@ -95,7 +95,7 @@ async def scores_as_they_land(
 
 
 def _sentence_claim(sentence: str) -> tuple[str, set[int]]:
-    """The claim a sentence makes and the markers it cites; ("", ...) if it asserts"""
+    """The claim a sentence makes and the markers it cites; ("", ...) if it cites none."""
     markers = {
         int(number)
         for match in _MARKER.finditer(sentence)

@@ -39,7 +39,7 @@ class ChatRunner:
 
     @property
     def active(self) -> int:
-        """How many runs are in flight. Zero after every run ends — a number that only"""
+        """How many runs are in flight; zero once every run has ended."""
         return len(self._running)
 
     async def start(

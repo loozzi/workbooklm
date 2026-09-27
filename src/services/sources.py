@@ -32,7 +32,7 @@ class InvalidUrl(ValueError):
 
 
 def normalize_url(raw: str) -> str:
-    """The canonical form of a submitted URL — the string a web source's"""
+    """The canonical form of a submitted URL, which a web source's content_hash hashes."""
     text = raw.strip()
     if len(text) > MAX_URL_CHARS:
         raise InvalidUrl(f"URL is longer than {MAX_URL_CHARS} characters.")
@@ -167,7 +167,7 @@ class SourceIntakeService:
         )
 
     def _resolve_type(self, filename: str | None) -> SourceType:
-        """From the filename, not from `content_type`: the header is client-supplied"""
+        """From the filename, not from `content_type`: the header is client-supplied."""
         source_type = source_type_for_filename(filename)
         allowed = self.settings.ingestion.allowed_source_types
         if source_type is None or source_type.value not in allowed:
