@@ -112,8 +112,9 @@ def record_call(
     latency_ms: int,
     attempt: int = 1,
     error: BaseException | None = None,
+    **log_fields: Any,
 ) -> None:
-    """Price, log and record one chat-model call. Never raises."""
+    """Price, log and record one model call. Never raises."""
     try:
         metadata = usage_metadata or {}
         input_tokens = metadata.get("input_tokens", 0)
@@ -139,7 +140,7 @@ def record_call(
             error_type=type(error).__name__ if error is not None else None,
             attempt=attempt,
         )
-        log.info("llm.call", **usage.model_dump(mode="json"))
+        log.info("llm.call", **log_fields, **usage.model_dump(mode="json"))
         if sink is not None:
             sink.record(usage)
     except Exception:
