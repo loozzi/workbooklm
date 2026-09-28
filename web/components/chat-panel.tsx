@@ -29,6 +29,16 @@ const STAGE_LABEL: Record<string, string> = {
   verifying: "Checking citations…",
 };
 
+// `searching`/`delegating` name when a tool started, not when it ended: once every
+// call is back, the model is reading the results until `generating` arrives.
+function liveStage(stage: string, tools: ToolCall[]): string {
+  const toolStage = stage === "searching" || stage === "delegating";
+  if (toolStage && tools.length > 0 && tools.every((t) => t.state !== "running")) {
+    return "Reading the results…";
+  }
+  return STAGE_LABEL[stage] ?? "Thinking…";
+}
+
 const NO_MESSAGES: ChatMessage[] = [];
 
 /**
@@ -452,6 +462,7 @@ export function ChatPanel({
                   notebookId={notebookId}
                   key={m.id}
                   text={m.content}
+                  tools={m.tool_calls}
                   citations={m.citations.map(fromHistory)}
                   sources={sourceMap}
                   meta={
@@ -496,7 +507,7 @@ export function ChatPanel({
                 citations={liveCitations}
                 sources={sourceMap}
                 streaming={streaming}
-                status={streaming && !stream.text ? STAGE_LABEL[stream.stage] ?? "Thinking…" : undefined}
+                status={streaming && !stream.text ? liveStage(stream.stage, stream.tools) : undefined}
                 meta={
                   stream.done ? (
                     <>
@@ -792,6 +803,8 @@ function ToolLog({ tools, sources }: { tools: ToolCall[]; sources: Map<string, S
                 <LoaderCircle className="size-3.5 shrink-0 animate-spin" />
               ) : t.state === "error" ? (
                 <CircleAlert className="size-3.5 shrink-0 text-bad" />
+              ) : t.state === "stopped" ? (
+                <Square className="size-3.5 shrink-0" />
               ) : (
                 <Check className="size-3.5 shrink-0 text-ok" />
               )}
@@ -802,6 +815,7 @@ function ToolLog({ tools, sources }: { tools: ToolCall[]; sources: Map<string, S
             </summary>
             <div className="space-y-1.5 border-t border-line px-2 py-1.5 text-muted">
               {t.state === "running" && <p>Running…</p>}
+              {t.state === "stopped" && <p>Stopped before it finished.</p>}
               {t.output?.sources?.map((s) => (
                 <p key={s.chunk_id}>
                   <span className="font-medium text-text">

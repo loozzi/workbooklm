@@ -25,6 +25,7 @@ from services.chat_stream import (
     EVENT_SUGGESTIONS,
     EVENT_TITLE,
     EVENT_TOKEN,
+    EVENT_TOOL,
 )
 from services.ledger import SessionFactory, best_effort, record_usage
 from services.llm.usage import ListUsageSink, UsageSink
@@ -116,6 +117,7 @@ class AnswerJob:
     _text: list[str] = field(default_factory=list, init=False)
     _citations: dict[int, CitationDraft] = field(default_factory=dict, init=False)
     _verdicts: dict[int, tuple[float, bool]] = field(default_factory=dict, init=False)
+    _tool_calls: dict[str, dict] = field(default_factory=dict, init=False)
     _title_task: asyncio.Task[str] | None = field(default=None, init=False)
     _suggest_task: asyncio.Task[list[str]] | None = field(default=None, init=False)
 
@@ -187,6 +189,8 @@ class AnswerJob:
                     self._verdicts[draft.ordinal] = (draft.confidence, draft.verified)
                 else:
                     self._citations[draft.ordinal] = draft
+            elif name == EVENT_TOOL:
+                self._record_tool(data)
             elif name == EVENT_STATUS and data.get("stage") == StatusStage.VERIFYING:
                 # The text is final: save it now so scores never hold up `answered`.
                 for event in await self._persist(stop, span):
@@ -198,6 +202,22 @@ class AnswerJob:
         if self.answer_id is None:
             for event in await self._persist(stop, span):
                 yield event
+
+    def _record_tool(self, data: dict) -> None:
+        """Merge one `tool` event into its call's entry; a finished call stays finished."""
+        previous = self._tool_calls.get(data["id"], {})
+        merged = {**previous, **data}
+        if previous.get("state", "running") != "running":
+            merged["state"] = previous["state"]
+        self._tool_calls[data["id"]] = merged
+
+    def _saved_tool_calls(self) -> list[dict] | None:
+        """The calls to store: one still running when the answer ended was stopped."""
+        calls = [
+            {**call, "state": "stopped"} if call.get("state") == "running" else call
+            for call in self._tool_calls.values()
+        ]
+        return calls or None
 
     async def _persist(self, stop: StopSignal, span: SpanHandle) -> list[Event]:
         """Save the answer as it stands; return `answered` (and `title`) to announce it."""
@@ -221,6 +241,7 @@ class AnswerJob:
                 model_name=self.model_name,
                 citations=list(self._citations.values()),
                 retrieved_chunks=self.run.retrieved_chunks,
+                tool_calls=self._saved_tool_calls(),
                 stopped=self.stopped,
             )
             if chat_session.title is not None:

@@ -755,3 +755,93 @@ async def test_citation_scores_are_saved_before_the_chips_are_awaited(
                 ).scalars().all()
 
     assert verified_when_suggested == [True]
+
+
+class ToolEngine(RecordingEngine):
+    """Calls one tool the way the agent reports it: running twice, then done."""
+
+    async def answer(self, question: str, **kwargs) -> AsyncIterator[tuple[str, dict]]:
+        yield "tool", {"id": "c1", "name": "search_notebook", "state": "running"}
+        done = {"id": "c1", "name": "search_notebook", "state": "done", "output": {"hits": 1}}
+        yield "tool", done
+        yield "tool", {
+            "id": "c1",
+            "name": "search_notebook",
+            "state": "running",
+            "input": {"query": "rrf"},
+        }
+        async for event in super().answer(question, **kwargs):
+            yield event
+
+
+async def test_the_answers_tool_calls_are_saved_merged_by_id(
+    session: AsyncSession, notebook: Notebook, session_factory
+):
+    chat_session, message = await a_conversation(session, notebook, "why?")
+    events = await run(
+        AnswerJob(
+            engine=ToolEngine(),
+            session_factory=session_factory,
+            session_id=chat_session.id,
+            message_id=message.id,
+            question="why?",
+            notebook_id=notebook.id,
+        )
+    )
+
+    assert [name for name, _ in events].count("tool") == 3
+    history = await ChatRepository(session).load_history(chat_session.id)
+    assert history[-1].answer.tool_calls == [
+        {
+            "id": "c1",
+            "name": "search_notebook",
+            "state": "done",
+            "input": {"query": "rrf"},
+            "output": {"hits": 1},
+        }
+    ]
+
+
+class StoppedToolEngine(RecordingEngine):
+    async def answer(self, question: str, **kwargs) -> AsyncIterator[tuple[str, dict]]:
+        yield "tool", {"id": "c1", "name": "task", "state": "running"}
+        async for event in super().answer(question, **kwargs):
+            yield event
+
+
+async def test_a_tool_still_running_when_the_answer_ends_is_saved_as_stopped(
+    session: AsyncSession, notebook: Notebook, session_factory
+):
+    chat_session, message = await a_conversation(session, notebook, "why?")
+    await run(
+        AnswerJob(
+            engine=StoppedToolEngine(),
+            session_factory=session_factory,
+            session_id=chat_session.id,
+            message_id=message.id,
+            question="why?",
+            notebook_id=notebook.id,
+        )
+    )
+
+    history = await ChatRepository(session).load_history(chat_session.id)
+    assert history[-1].answer.tool_calls == [{"id": "c1", "name": "task", "state": "stopped"}]
+
+
+async def test_an_answer_without_tools_saves_none(
+    session: AsyncSession, notebook: Notebook, session_factory
+):
+    chat_session, message = await a_conversation(session, notebook, "why?")
+    await run(
+        AnswerJob(
+            engine=RecordingEngine(),
+            session_factory=session_factory,
+            session_id=chat_session.id,
+            message_id=message.id,
+            question="why?",
+            notebook_id=notebook.id,
+        )
+    )
+
+    history = await ChatRepository(session).load_history(chat_session.id)
+    assert history[-1].answer.tool_calls is None

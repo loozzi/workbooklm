@@ -102,6 +102,7 @@ class ChatMessageResponse(BaseModel):
     variant_index: int | None = None
     variants: list[VariantResponse] = []
     suggested_questions: list[str] = []
+    tool_calls: list[dict] = []
 
 
 class _SourceScope(BaseModel):
@@ -308,6 +309,7 @@ def _flatten(history: list[HistoryTurn]) -> list[ChatMessageResponse]:
                     variant_index=answer.variant_index,
                     variants=turn.variants,
                     suggested_questions=answer.suggested_questions or [],
+                    tool_calls=answer.tool_calls or [],
                 )
             )
     return rows

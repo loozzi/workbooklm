@@ -126,6 +126,7 @@ class ChatRepository(Repository):
         model_name: str | None = None,
         citations: Sequence[CitationDraft] = (),
         retrieved_chunks: list | None = None,
+        tool_calls: list | None = None,
         stopped: bool = False,
     ) -> ChatAnswer:
         """An attempt at `message`, its citations, and the chunks behind each one."""
@@ -139,6 +140,7 @@ class ChatRepository(Repository):
             content=content,
             model_name=model_name,
             retrieved_chunks_json=retrieved_chunks,
+            tool_calls=tool_calls,
             stopped=stopped,
         )
         answer.citations = [

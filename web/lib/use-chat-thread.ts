@@ -1,6 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useEffectEvent, useState } from "react";
+import type { ToolCall } from "@/lib/types";
+
+export type { ToolCall };
 
 export interface WireCitation {
   index: number;
@@ -12,20 +15,6 @@ export interface WireCitation {
   // True until a scored `citation` with the same `index` arrives: `verified: false`
   // then means "not scored yet", not "below the threshold".
   pending: boolean;
-}
-
-// One agent tool call, merged from its `tool` events by `id`: `running` first
-// (possibly twice — the second adds `input`), then `done` or `error` with `output`.
-export interface ToolCall {
-  id: string;
-  name: string;
-  state: "running" | "done" | "error";
-  input?: Record<string, unknown>;
-  output?: {
-    hits?: number;
-    sources?: { index: number; source_id: string; chunk_id: string; text: string }[];
-    text?: string;
-  };
 }
 
 export interface AnsweredPayload {

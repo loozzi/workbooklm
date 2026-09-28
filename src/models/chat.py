@@ -82,6 +82,7 @@ class ChatAnswer(TimestampMixin, Base):
     stopped: Mapped[bool] = mapped_column(nullable=False, default=False)
     retrieved_chunks_json: Mapped[list | None] = mapped_column(JSON_LIST, nullable=True)
     suggested_questions: Mapped[list | None] = mapped_column(JSON_LIST, nullable=True)
+    tool_calls: Mapped[list | None] = mapped_column(JSON_LIST, nullable=True)
     citations: Mapped[list["ChatCitation"]] = relationship(
         back_populates="answer",
         order_by="ChatCitation.ordinal",
