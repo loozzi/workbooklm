@@ -21,6 +21,7 @@ from qdrant_client.models import PointStruct
 from qdrant_client.models import SparseVector as QdrantSparseVector
 
 from config import get_settings
+from rag.generation.verifier import cosine_similarity
 from rag.retrieval.vector_store import VectorStore
 from rag.schemas import Chunk, SparseVector
 
@@ -299,3 +300,20 @@ async def test_unknown_ids_and_a_missing_collection_read_nothing(store):
 
     assert await vector_store.get_chunks(mine, [uuid.uuid4()]) == []
     assert await vector_store.get_chunks(uuid.uuid4(), [uuid.uuid4()]) == []
+
+
+@pytest.mark.parametrize("leg", LEGS)
+async def test_every_leg_returns_each_points_stored_dense_vector(store, leg):
+    """What the citation verifier reads instead of re-embedding the chunk (D46).
+    Qdrant normalises vectors for cosine, so the direction is what must survive."""
+    vector_store, notebook = store
+    mine = await notebook()
+    await write(vector_store, mine, chunks(uuid.uuid4(), 3), FAR)
+
+    results = await vector_store.search(notebook_id=mine, limit=10, **LEGS[leg])
+
+    assert results
+    dense, _ = FAR
+    for scored in results:
+        assert scored.dense_vector is not None
+        assert cosine_similarity(scored.dense_vector, dense) == pytest.approx(1.0)

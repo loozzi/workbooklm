@@ -512,3 +512,37 @@ async def test_a_ledger_that_cannot_be_written_does_not_fail_the_job(session, mo
 
     await session.refresh(source)
     assert source.status == SourceStatus.PROCESSED
+
+
+class FakeRedis:
+    def __init__(self) -> None:
+        self.jobs: list[tuple[str, dict]] = []
+
+    async def enqueue_job(self, func_name: str, **kwargs: object) -> None:
+        self.jobs.append((func_name, kwargs))
+
+
+async def test_a_processed_source_asks_for_its_notebooks_starters_to_be_refreshed(session):
+    source = await make_source(session)
+    redis = FakeRedis()
+    ctx = ctx_for(session, job_try=1) | {"redis": redis}
+
+    await ingest_source(ctx, str(source.id))
+
+    [(name, kwargs)] = redis.jobs
+    assert name == "refresh_starter_questions"
+    assert kwargs["notebook_id"] == str(source.notebook_id)
+    # Deferred, so a burst of uploads regenerates once rather than per file.
+    assert kwargs["_defer_by"] == worker_settings().suggestions.starter_debounce_seconds
+
+
+async def test_a_failed_ingest_does_not_refresh_starters(session):
+    source = await make_source(session)
+    redis = FakeRedis()
+    ctx = ctx_for(
+        session, job_try=1, ingestion_service=FakeIngestionService(error=LoaderError("bad"))
+    ) | {"redis": redis}
+
+    await ingest_source(ctx, str(source.id))
+
+    assert redis.jobs == []

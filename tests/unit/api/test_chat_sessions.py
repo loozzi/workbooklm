@@ -147,7 +147,7 @@ async def test_history_reloads_with_its_citations_intact(
     )
 
     assert response.status_code == 200
-    messages = response.json()["items"]
+    messages = response.json()
     assert [message["role"] for message in messages] == ["user", "assistant"]
     answer = messages[1]
     assert answer["model_name"] == "claude-sonnet-5"
@@ -168,7 +168,7 @@ async def test_a_question_comes_back_without_citations(
 
     messages = (
         await client.get(f"/chat/sessions/{chat_id}/messages", headers=auth_header(OWNER))
-    ).json()["items"]
+    ).json()
 
     assert messages[0]["citations"] == []
     assert messages[0]["model_name"] is None

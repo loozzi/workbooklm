@@ -15,11 +15,7 @@ from config import DatabaseSettings
 
 
 class Database:
-    """Async engine + session factory with an explicit lifecycle.
-
-    Whoever opens it closes it: the API from its lifespan, the worker from
-    on_startup/on_shutdown, the CLI via `async with`. No global state.
-    """
+    """Async engine + session factory with an explicit lifecycle."""
 
     def __init__(self, settings: DatabaseSettings) -> None:
         self._settings = settings
@@ -27,11 +23,7 @@ class Database:
         self._sessionmaker: async_sessionmaker[AsyncSession] | None = None
 
     async def connect(self) -> None:
-        """Build the engine and the session factory. Calling it again is a no-op.
-
-        No real connection is opened here — SQLAlchemy connects lazily on first use.
-        To find out whether Postgres is alive, call ping().
-        """
+        """Build the engine and the session factory. Calling it again is a no-op."""
         if self._engine is not None:
             return
         self._engine = create_async_engine(

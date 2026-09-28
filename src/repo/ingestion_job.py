@@ -5,16 +5,13 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.ingestion_job import IngestionJob, IngestionJobStatus
+from repo.base import Repository
 
 
-class IngestionJobRepository:
+class IngestionJobRepository(Repository):
     """Reads and writes ingestion job attempts on one caller-owned session."""
-
-    def __init__(self, db_session: AsyncSession) -> None:
-        self.db_session = db_session
 
     async def list_for_source(self, source_id: uuid.UUID) -> Sequence[IngestionJob]:
         """Return every attempt for a source, oldest first."""
@@ -51,12 +48,7 @@ class IngestionJobRepository:
         error_message: str | None = None,
         error_type: str | None = None,
     ) -> None:
-        """Move one attempt's row to its outcome — `completed`, `failed`, or `dead`.
-
-        Updates the row created by `create()` rather than inserting a new one: an
-        attempt gets exactly one row (D26), which is what makes `list_for_source`
-        actually describe attempt history. The caller commits.
-        """
+        """Move one attempt's row to its outcome — `completed`, `failed`, or `dead`."""
         ingestion_job.status = status
         ingestion_job.error_message = error_message
         ingestion_job.error_type = error_type

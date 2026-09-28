@@ -22,7 +22,6 @@ STAGES = (
     "rewrite_ms",
     "embed_ms",
     "search_ms",
-    "rerank_ms",
     "retrieve_ms",
     "first_token_ms",
     "generate_ms",

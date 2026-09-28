@@ -1,18 +1,20 @@
 "use client";
 
 import { useCallback, useEffect, useEffectEvent, useState } from "react";
+import type { ToolCall } from "@/lib/types";
+
+export type { ToolCall };
 
 export interface WireCitation {
   index: number;
   claim: string;
   source_chunk_ids: string[];
   source_ids: string[];
-  source_id: string | null;
   confidence: number;
   verified: boolean;
-  // True until this citation's `citation_verified` arrives: `verified: false` then
-  // means "not scored yet", not "below the threshold". Absent from older servers.
-  pending?: boolean;
+  // True until a scored `citation` with the same `index` arrives: `verified: false`
+  // then means "not scored yet", not "below the threshold".
+  pending: boolean;
 }
 
 export interface AnsweredPayload {
@@ -44,6 +46,7 @@ interface ThreadView {
   stage: string;
   text: string;
   citations: WireCitation[];
+  tools: ToolCall[];
   // The saved answer, known from `answered` — before `done`. An answer, not a
   // message: a retry writes another attempt at the same question, and this names
   // the attempt.
@@ -52,7 +55,7 @@ interface ThreadView {
   error: string | null;
 }
 
-const IDLE: ThreadView = { phase: "idle", stage: "", text: "", citations: [], answerId: null, done: null, error: null };
+const IDLE: ThreadView = { phase: "idle", stage: "", text: "", citations: [], tools: [], answerId: null, done: null, error: null };
 const STARTING: ThreadView = { ...IDLE, phase: "streaming" };
 
 function parseFrames(buffer: string): { frames: { id: string; event: string; data: string }[]; rest: string } {
@@ -136,8 +139,17 @@ export function useChatThread(
             if (f.id) lastId = f.id;
             const data = f.data ? JSON.parse(f.data) : {};
             if (f.event === "status") patch(() => ({ stage: String(data.stage ?? "") }));
-            else if (f.event === "token") patch((s) => ({ text: s.text + String(data.text ?? "") }));
-            else if (f.event === "citation" || f.event === "citation_verified") {
+            else if (f.event === "tool") {
+              const t = data as ToolCall;
+              patch((s) => {
+                const i = s.tools.findIndex((x) => x.id === t.id);
+                if (i < 0) return { tools: [...s.tools, t] };
+                // A late `running` must not undo a finished call.
+                const merged = { ...s.tools[i], ...t, state: s.tools[i].state !== "running" ? s.tools[i].state : t.state };
+                return { tools: s.tools.map((x, j) => (j === i ? merged : x)) };
+              });
+            } else if (f.event === "token") patch((s) => ({ text: s.text + String(data.text ?? "") }));
+            else if (f.event === "citation") {
               // One per marker: the scored copy replaces the pending one, and a
               // replay after Retry re-sends both.
               const c = data as WireCitation;

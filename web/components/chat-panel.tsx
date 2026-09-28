@@ -6,12 +6,13 @@ import { useToken } from "@/lib/token-store";
 import { AnswerActions, VariantSwitcher } from "@/components/answer-actions";
 import { apiFetch, describeError } from "@/lib/api";
 import { useApi } from "@/lib/use-api";
-import { useChatThread } from "@/lib/use-chat-thread";
+import { useChatThread, type ToolCall } from "@/lib/use-chat-thread";
+import { useFollowups } from "@/lib/use-followups";
 import { forgetThread, rememberThread, useStoredThread } from "@/lib/thread-store";
 import { useDismiss } from "@/lib/use-dismiss";
 import { fromHistory, fromWire, type CitationView } from "@/lib/citations";
 import { displayName, formatDateTime, timeAgo } from "@/lib/format";
-import type { AskResponse, ChatMessage, ChatSession, Page, Source } from "@/lib/types";
+import type { AskResponse, ChatMessage, ChatSession, Page, Source, StarterQuestions } from "@/lib/types";
 import type { SourceSelection } from "@/lib/source-selection";
 import { AnswerMarkdown } from "@/components/answer-markdown";
 import { NotebookUsageReportView } from "@/components/usage";
@@ -23,23 +24,20 @@ import { ConfirmPopover } from "@/components/ui/confirm-popover";
 
 const STAGE_LABEL: Record<string, string> = {
   retrieving: "Searching your sources…",
+  searching: "Searching your sources…",
+  delegating: "Handing off to a helper…",
   generating: "Writing the answer…",
   verifying: "Checking citations…",
 };
 
-// The messages route pages at 100 max and defaults to 10 — the old client took
-// the default, so a session past ten messages never showed its newest answer.
-async function fetchAllMessages(path: string, token: string): Promise<ChatMessage[]> {
-  const out: ChatMessage[] = [];
-  for (let page = 1; page <= 20; page++) {
-    const res = await apiFetch<Page<ChatMessage>>(`${path}?page=${page}&page_size=100`, { token });
-    out.push(...res.items);
-    if (!res.has_next) break;
+// `searching`/`delegating` name when a tool started, not when it ended: once every
+// call is back, the model is reading the results until `generating` arrives.
+function liveStage(stage: string, tools: ToolCall[]): string {
+  const toolStage = stage === "searching" || stage === "delegating";
+  if (toolStage && tools.length > 0 && tools.every((t) => t.state !== "running")) {
+    return "Reading the results…";
   }
-  // No sort: the server returns the active branch in order, and `depth` is not an
-  // ordering key — two branches both have a depth 3, and a question and its answer
-  // share one.
-  return out;
+  return STAGE_LABEL[stage] ?? "Thinking…";
 }
 
 const NO_MESSAGES: ChatMessage[] = [];
@@ -90,9 +88,9 @@ export function ChatPanel({
   // A linked chat waits for the list that vouches for it: fetched at once, a stale
   // link's history 404s and flashes an error before the fallback above kicks in.
   const unverified = picked !== undefined && picked === initialSessionId && !listLoaded;
+  // The active branch, in order: `depth` is no sort key, since two branches share it.
   const history = useApi<ChatMessage[]>(
     activeId && !unverified ? `/chat/sessions/${activeId}/messages` : null,
-    fetchAllMessages,
   );
   const all = activeId ? history.data : NO_MESSAGES;
 
@@ -174,6 +172,7 @@ export function ChatPanel({
   const finishing = stream.phase === "finishing";
 
   const showLive = stream.phase !== "idle" && !persisted;
+  const last = messages?.at(-1);
 
   // Finished and in history: nothing left to reopen. Not at `answered` — the
   // citation scores still arrive on the thread, and `done` is what reloads them.
@@ -435,7 +434,7 @@ export function ChatPanel({
               </div>
             )}
 
-            {empty && <EmptyState readyCount={readyCount} total={sources?.length} onAsk={ask} />}
+            {empty && <EmptyState notebookId={notebookId} readyCount={readyCount} total={sources?.length} onAsk={ask} />}
 
             {messages?.map((m, i) =>
               m.role === "user" ? (
@@ -465,6 +464,7 @@ export function ChatPanel({
                   notebookId={notebookId}
                   key={m.id}
                   text={m.content}
+                  tools={m.tool_calls}
                   citations={m.citations.map(fromHistory)}
                   sources={sourceMap}
                   meta={
@@ -493,10 +493,11 @@ export function ChatPanel({
               <AssistantTurn
                 notebookId={notebookId}
                 text={stream.text}
+                tools={stream.tools}
                 citations={liveCitations}
                 sources={sourceMap}
                 streaming={streaming}
-                status={streaming && !stream.text ? STAGE_LABEL[stream.stage] ?? "Thinking…" : undefined}
+                status={streaming && !stream.text ? liveStage(stream.stage, stream.tools) : undefined}
                 meta={
                   stream.done ? (
                     <>
@@ -554,6 +555,15 @@ export function ChatPanel({
                 )}
               </p>
             )}
+            {/* For the newest answer only, and only while nothing newer is on its way:
+                a follow-up to an answer that is being replaced would ask about the
+                wrong one. */}
+            <Followups
+              answer={!showPending && !showLive && !asking && last?.role === "assistant" ? last : null}
+              token={token}
+              disabled={noneSelected}
+              onAsk={ask}
+            />
             <Composer busy={asking} streaming={streaming} disabled={noneSelected} onAsk={ask} onStop={stop} readyCount={readyCount} />
           </div>
         </div>
@@ -770,9 +780,62 @@ function QuestionEditor({
   );
 }
 
+const TOOL_LABEL: Record<string, string> = {
+  search_notebook: "Search",
+  task: "Helper",
+};
+
+/** The agent's tool calls, one expandable row each: what it ran, how it went, what came back. */
+function ToolLog({ tools, sources }: { tools: ToolCall[]; sources: Map<string, Source> }) {
+  return (
+    <div className="mb-2 space-y-1">
+      {tools.map((t) => {
+        const query = typeof t.input?.query === "string" ? t.input.query : null;
+        return (
+          <details key={t.id} className="group rounded-md border border-line bg-surface text-xs">
+            <summary className="flex cursor-pointer list-none items-center gap-2 px-2 py-1 text-muted">
+              {t.state === "running" ? (
+                <LoaderCircle className="size-3.5 shrink-0 animate-spin" />
+              ) : t.state === "error" ? (
+                <CircleAlert className="size-3.5 shrink-0 text-bad" />
+              ) : t.state === "stopped" ? (
+                <Square className="size-3.5 shrink-0" />
+              ) : (
+                <Check className="size-3.5 shrink-0 text-ok" />
+              )}
+              <span className="font-medium text-text">{TOOL_LABEL[t.name] ?? t.name}</span>
+              {query && <span className="min-w-0 truncate">“{query}”</span>}
+              {t.output?.hits !== undefined && <span className="shrink-0">· {t.output.hits} passages</span>}
+              <ChevronDown className="ml-auto size-3.5 shrink-0 transition group-open:rotate-180" />
+            </summary>
+            <div className="space-y-1.5 border-t border-line px-2 py-1.5 text-muted">
+              {t.state === "running" && <p>Running…</p>}
+              {t.state === "stopped" && <p>Stopped before it finished.</p>}
+              {t.output?.sources?.map((s) => (
+                <p key={s.chunk_id}>
+                  <span className="font-medium text-text">
+                    [{s.index}]{" "}
+                    {(() => {
+                      const src = sources.get(s.source_id);
+                      return src ? displayName(src) : "";
+                    })()}
+                  </span>{" "}
+                  {s.text}
+                </p>
+              ))}
+              {t.output?.text && <p className="whitespace-pre-wrap">{t.output.text}</p>}
+            </div>
+          </details>
+        );
+      })}
+    </div>
+  );
+}
+
 function AssistantTurn({
   notebookId,
   text,
+  tools = [],
   citations,
   sources,
   streaming = false,
@@ -782,6 +845,7 @@ function AssistantTurn({
 }: {
   notebookId: string;
   text: string;
+  tools?: ToolCall[];
   citations: CitationView[];
   sources: Map<string, Source>;
   streaming?: boolean;
@@ -809,6 +873,7 @@ function AssistantTurn({
         <Sparkles className="size-3" />
       </span>
       <div className="min-w-0 flex-1">
+        {tools.length > 0 && <ToolLog tools={tools} sources={sources} />}
         {status ? (
           <p className="flex items-center gap-2 pt-1 text-sm text-muted">
             <LoaderCircle className="size-4 animate-spin" /> {status}
@@ -851,8 +916,50 @@ function AssistantTurn({
   );
 }
 
-function EmptyState({ readyCount, total, onAsk }: { readyCount: number; total: number | undefined; onAsk: (q: string) => void }) {
-  const suggestions = ["Summarise the key points of these sources", "What are the main concepts and how do they relate?"];
+// Shown when the notebook has no starters yet: the worker has not run, or the chat
+// model is not configured. Generic, but never about a document that is not there.
+const GENERIC_STARTERS = ["Summarise the key points of these sources", "What are the main concepts and how do they relate?"];
+// How often, and how many times, an empty chat re-reads starters the worker is
+// still regenerating. The job is deferred ~15 s after an ingest and takes a few
+// more, so a minute covers it; past that the generic chips stay.
+const STARTER_POLL_MS = 4000;
+const STARTER_POLL_TRIES = 15;
+
+function EmptyState({
+  notebookId,
+  readyCount,
+  total,
+  onAsk,
+}: {
+  notebookId: string;
+  readyCount: number;
+  total: number | undefined;
+  onAsk: (q: string) => void;
+}) {
+  const starters = useApi<StarterQuestions>(readyCount > 0 ? `/notebooks/${notebookId}/starter-questions` : null);
+  const pending = starters.data?.status === "pending";
+  const [polls, setPolls] = useState(0);
+  const { reload } = starters;
+  useEffect(() => {
+    if (!pending || polls >= STARTER_POLL_TRIES) return;
+    const timer = setTimeout(() => {
+      setPolls((n) => n + 1);
+      reload();
+    }, STARTER_POLL_MS);
+    return () => clearTimeout(timer);
+  }, [pending, polls, reload]);
+  // A source finishing changes what the notebook can answer; read again — on a
+  // change only, since the first read is the fetch above.
+  const seenReady = useRef(readyCount);
+  useEffect(() => {
+    if (seenReady.current === readyCount) return;
+    seenReady.current = readyCount;
+    setPolls(0);
+    if (readyCount > 0) reload();
+  }, [readyCount, reload]);
+
+  const generated = starters.data?.questions ?? [];
+  const suggestions = generated.length > 0 ? generated : starters.data || starters.error ? GENERIC_STARTERS : [];
   return (
     <div className="flex flex-col items-center gap-4 py-10 text-center">
       <span className="flex size-12 items-center justify-center rounded-2xl bg-accent-soft text-accent">
@@ -871,19 +978,73 @@ function EmptyState({ readyCount, total, onAsk }: { readyCount: number; total: n
         </p>
       </div>
       {readyCount > 0 && (
-        <div className="flex flex-wrap justify-center gap-2">
-          {suggestions.map((s) => (
-            <button
-              key={s}
-              type="button"
-              onClick={() => onAsk(s)}
-              className="rounded-full border border-line bg-surface px-3 py-1.5 text-sm text-muted transition hover:border-accent hover:text-accent"
-            >
-              {s}
-            </button>
-          ))}
-        </div>
+        <>
+          <SuggestionChips questions={suggestions} onAsk={onAsk} />
+          {pending && generated.length === 0 && polls < STARTER_POLL_TRIES && (
+            <p className="flex items-center gap-1.5 text-xs text-muted">
+              <LoaderCircle className="size-3 animate-spin" /> Suggesting questions from your sources…
+            </p>
+          )}
+        </>
       )}
+    </div>
+  );
+}
+
+/** Starter questions on an empty chat, asked with one click. */
+function SuggestionChips({ questions, onAsk }: { questions: string[]; onAsk: (q: string) => void }) {
+  if (questions.length === 0) return null;
+  return (
+    <div className="flex flex-wrap justify-center gap-2">
+      {questions.map((q) => (
+        <button
+          key={q}
+          type="button"
+          onClick={() => onAsk(q)}
+          className="rounded-full border border-line bg-surface px-3 py-1.5 text-left text-sm text-muted transition hover:border-accent hover:text-accent"
+        >
+          {q}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** Follow-up questions for the newest answer, as a list just above the composer. */
+function Followups({
+  answer,
+  token,
+  disabled,
+  onAsk,
+}: {
+  answer: ChatMessage | null;
+  token: string;
+  disabled: boolean;
+  onAsk: (q: string) => void;
+}) {
+  const { questions, loading } = useFollowups(answer?.id ?? null, answer?.suggested_questions, token);
+  if (!answer || (!loading && questions.length === 0)) return null;
+  return (
+    <div className="mb-1.5 px-1">
+      <p className="mb-1 flex items-center gap-1 text-xs text-muted">
+        {loading ? <LoaderCircle className="size-3.5 animate-spin" /> : <Sparkles className="size-3.5" />}
+        {loading ? "Suggesting follow-ups…" : "Ask next"}
+      </p>
+      <ul className="space-y-1">
+        {questions.map((q) => (
+          <li key={q}>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => onAsk(q)}
+              className="group flex w-full items-center gap-2 rounded-lg border border-line bg-surface px-3 py-1.5 text-left text-sm text-muted transition hover:border-accent hover:text-accent disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <span className="min-w-0 flex-1">{q}</span>
+              <ArrowUp className="size-3.5 shrink-0 opacity-0 transition group-hover:opacity-100" />
+            </button>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

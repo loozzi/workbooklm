@@ -1,34 +1,19 @@
 # /src/rag/retrieval/query_rewriter.py
-"""Turning the user's question into what gets searched for (architecture.md §5.2).
-
-The protocol is what `RetrievalPipeline` depends on; `LLMQueryRewriter` is the one
-implementation. It takes an `LLMClient` through its constructor rather than building
-one (D27), so usage lands in whichever sink the entry point attached and a test can
-pass any object with an `ainvoke` method.
-"""
 
 import re
-from typing import Literal, Protocol
+from typing import Literal
 
 import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from rag.generation.prompts.hyde import HYDE_SYSTEM_PROMPT
-from rag.generation.prompts.multi_query import MULTI_QUERY_SYSTEM_PROMPT
+from rag.generation.prompts import HYDE_SYSTEM_PROMPT, MULTI_QUERY_SYSTEM_PROMPT
 from services.llm.client import LLMClient
 
 log = structlog.get_logger(__name__)
 
 RewriteStrategy = Literal["hyde", "multi-query", "none"]
 
-# "1. ", "2) ", "- ", "* ", "• " — the markers a model adds despite being told not to.
 _LIST_MARKER = re.compile(r"^\s*(?:\d+[.)]|[-*•])\s*")
-
-
-class QueryRewriterProtocol(Protocol):
-    # Async only, like the pipeline that calls it (see `pipeline.py`): a sync twin
-    # would need a second LLM path and double the code whose numbers eval reports.
-    async def arewrite(self, query: str, strategy: RewriteStrategy) -> list[str]: ...
 
 
 class LLMQueryRewriter:
@@ -37,13 +22,7 @@ class LLMQueryRewriter:
         self._multi_query_count = multi_query_count
 
     async def arewrite(self, query: str, strategy: RewriteStrategy) -> list[str]:
-        """The queries to search with — never empty.
-
-        A failed or blank rewrite degrades to the question itself instead of raising:
-        rewriting is a recall improvement, and losing it should cost the user some
-        recall, not their answer. The failed call is still in the ledger, because
-        `LLMClient` recorded it before the exception reached here.
-        """
+        """The queries to search with — never empty."""
         if strategy == "none":
             return [query]
 

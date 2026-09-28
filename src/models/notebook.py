@@ -5,16 +5,11 @@ import uuid
 from sqlalchemy import ForeignKey, Index, String, Text, desc
 from sqlalchemy.orm import Mapped, mapped_column
 
-from models.base import Base, TimestampMixin
+from models.base import JSON_LIST, Base, TimestampMixin
 
 
 class Notebook(TimestampMixin, Base):
-    """A notebook is a collection of sources and chat sessions.
-
-    The notebook is the unit of ownership and sharing. A user can have many
-    notebooks, and a notebook can be shared with many users. A notebook is the
-    root of the hierarchy that contains sources and chat sessions.
-    """
+    """A notebook is a collection of sources and chat sessions."""
 
     __tablename__ = "notebooks"
 
@@ -24,8 +19,9 @@ class Notebook(TimestampMixin, Base):
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str | None] = mapped_column(Text)
+    starter_questions: Mapped[list | None] = mapped_column(JSON_LIST, nullable=True)
+    starter_fingerprint: Mapped[str | None] = mapped_column(String(64))
 
     __table_args__ = (
         Index("ix_notebooks_user_id_updated_at", user_id, desc("updated_at")),
     )
-

@@ -100,7 +100,7 @@ RESULTS_DIR = Path(__file__).resolve().parent / "results"
 EVAL_NOTEBOOK_NAMESPACE = uuid.UUID("5d0f2c8e-7a41-4b8e-9c3e-2f6a1d9b7e54")
 
 # The per-stage timings every row records (§4.4), in the order a reader expects them.
-STAGES = ("condense_ms", "rewrite_ms", "embed_ms", "search_ms", "rerank_ms", "total_ms")
+STAGES = ("condense_ms", "rewrite_ms", "embed_ms", "search_ms", "total_ms")
 
 # ---------------------------------------------------------------------------
 # Config
@@ -257,7 +257,6 @@ def score_question(entry: QAPair, result: RetrievalResult, config: EvalConfig) -
             "rewrite_ms": timings.rewrite_ms,
             "embed_ms": timings.embed_ms,
             "search_ms": timings.search_ms,
-            "rerank_ms": timings.rerank_ms,
             "total_ms": timings.total_ms,
         },
     )

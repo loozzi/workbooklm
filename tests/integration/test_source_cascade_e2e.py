@@ -25,7 +25,7 @@ from qdrant_client import models
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.app import create_app
-from api.dependencies import get_session, get_storage, get_vector_store
+from api.dependencies import get_queue, get_session, get_storage, get_vector_store
 from config import Settings, StorageSettings, get_settings
 from models.source import Source, SourceStatus, SourceType
 from rag.retrieval.vector_store import VectorStore
@@ -84,6 +84,13 @@ async def storage() -> AsyncIterator[ObjectStorage]:
         await asyncio.to_thread(store.client.delete_bucket, Bucket=store.bucket)
 
 
+class _NullQueue:
+    """Swallows the starter-question refresh a delete enqueues; Redis is not under test."""
+
+    async def enqueue_job(self, func_name: str, **kwargs: object) -> None:
+        return None
+
+
 @pytest.fixture
 async def client(
     settings: Settings,
@@ -99,6 +106,7 @@ async def client(
     app.dependency_overrides[get_session] = _session_override
     app.dependency_overrides[get_vector_store] = lambda: vector_store
     app.dependency_overrides[get_storage] = lambda: storage
+    app.dependency_overrides[get_queue] = lambda: _NullQueue()
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as http_client:
         yield http_client

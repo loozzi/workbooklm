@@ -7,21 +7,14 @@ from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict
 
 from api.auth import CurrentUser
-from api.errors import ErrorResponse
+from api.errors import error_responses
 from models.user import UserRole
 
-router = APIRouter(tags=["identity"])
+router = APIRouter(tags=["identity"], responses=error_responses(401))
 
 
 class CurrentUserResponse(BaseModel):
-    """The caller's own profile.
-
-    `firebase_uid` is deliberately absent: it is an internal join key, and a client
-    that never sees it cannot come to depend on the identity provider.
-
-    A notebook count belongs here per the API contract and lands with Phase 2, when
-    the notebooks table exists.
-    """
+    """The caller's own profile."""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -39,10 +32,11 @@ class CurrentUserResponse(BaseModel):
 @router.get(
     "/me",
     response_model=CurrentUserResponse,
-    responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}},
+    responses=error_responses(403),
     summary="The signed-in user",
 )
 async def me(user: CurrentUser) -> CurrentUserResponse:
-    """Also the endpoint that provisions a user on their first ever request — there
-    is no registration endpoint, so first sign-in is the first authenticated call."""
+    """Also the endpoint that provisions a user on their first ever request — there is no
+    registration endpoint, so first sign-in is the first authenticated call.
+    """
     return CurrentUserResponse.model_validate(user)

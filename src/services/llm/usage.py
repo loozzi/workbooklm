@@ -1,5 +1,4 @@
 # /src/services/llm/usage.py
-"""Where `LLMClient` hands usage records, without knowing a database exists (D14)."""
 
 from typing import Protocol
 
@@ -11,13 +10,7 @@ class UsageSink(Protocol):
 
 
 class ListUsageSink:
-    """Default sink: accumulates in memory for the life of one request or job.
-
-    The entry point creates one, passes it to the `LLMClient` it builds, and
-    batch-inserts `records` once the request or job ends — one round trip however
-    many calls the pipeline made. Safe to share between concurrent asyncio tasks:
-    `append` never yields to the loop.
-    """
+    """Default sink: accumulates in memory for the life of one request or job."""
 
     def __init__(self) -> None:
         self.records: list[LLMUsage] = []

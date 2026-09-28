@@ -87,7 +87,6 @@ def render(result: RetrievalResult, collection: str) -> None:
     print(f"scope      : {scope}")
     print(
         f"timings    : search {result.timings.search_ms:.0f} ms"
-        f"  |  rerank {result.timings.rerank_ms:.0f} ms"
         f"  |  total {result.timings.total_ms:.0f} ms"
     )
     # candidates is measured before the final cut, so a gap means final_top_k dropped

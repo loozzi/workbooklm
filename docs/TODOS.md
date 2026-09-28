@@ -5,7 +5,7 @@ với thiết kế trong [architecture.md](architecture.md), [evaluation.md](eva
 [hitl.md](hitl.md) và roadmap trong [README.md](../README.md). Tài liệu thiết kế đi trước code,
 nên mỗi mục dưới đây là phần đã thiết kế nhưng code chưa có.
 
-Test suite: **744 passed** (có cả integration test, vì stack Docker đang chạy).
+Test suite: **823 passed** (có cả integration test, vì stack Docker đang chạy).
 
 Mức ưu tiên: **P1** là cần để hệ thống dùng thật hoặc demo đúng như tuyên bố. **P2** là tính năng
 đã thiết kế nhưng chưa bắt buộc. **P3** là giai đoạn stretch hoặc future.
@@ -50,6 +50,13 @@ Các file dưới đây đang là file 0 byte. Theo CLAUDE.md, đó là module �
   - Theo thiết kế: map-reduce hoặc tóm tắt phân cấp. Web chưa có nút gọi tính năng này.
 - [ ] **Deep search** (`POST /notebooks/{id}/deep-search` và `.../deep-search/ingest`). Đã có trong bảng route
   architecture.md §6.1 và contract §6.2, nhưng chưa có dòng code nào, cũng chưa chọn provider tìm kiếm web.
+- [ ] **Answer engine dạng agent** (D47, architecture.md §5.7, guide
+  [agent-engine-with-deepagents.md](guides/agent-engine-with-deepagents.md)). Mới có thiết kế, chưa có code.
+  - Cần làm: `AgentAnswerEngine` dựng bằng `create_deep_agent`, tool `search_notebook(query)` đọc scope từ
+    runtime context (`AgentContext`, `context_schema`) và trả `(content, artifact)` (list source kèm output), `CitationNumbering`, tách phần trích citation ra `rag/generation/citations.py`, `UsageCallbackHandler`
+    (`agent_step` / `agent_subagent`), status `searching`, settings `chat.engine` và nhóm `agent`.
+  - Chỉ bật mặc định sau khi đã đo latency, chi phí và có judge metric (mục 4 bên dưới). Eval retrieval hiện
+    tại không chấm được agent.
 - [ ] **`SemanticChunker`** trong [semantic.py](../src/rag/ingestion/chunkers/semantic.py).
   - [IngestionService](../src/rag/ingestion/service.py) hiện chỉ chọn giữa `StructuralChunker` và `RecursiveChunker`.
   - Đã có guide [semantic-chunking.md](guides/semantic-chunking.md) và phải qua ablation của eval.
@@ -64,6 +71,23 @@ Các file dưới đây đang là file 0 byte. Theo CLAUDE.md, đó là module �
   - Chi phí đã được ghi sau khi chạy, nhưng chưa có ước tính trước khi enqueue.
 - [ ] **Giá thật cho model embedding** trong [pricing.py](../src/services/llm/pricing.py): OpenAI và
   Workers AI đang để $0 tạm thời.
+- [x] **Gợi ý câu hỏi** (D45, [spec](superpowers/specs/2026-09-24-suggested-questions-design.md)):
+  - Follow-up: sau mỗi câu trả lời, gọi `suggest_followups` song song với bước verify citation, gửi event SSE
+    `suggestions` trước `done` và lưu vào `chat_answers.suggested_questions`. Web hiện chip dưới câu trả lời mới nhất.
+  - Câu hỏi khởi đầu: worker chạy job `refresh_starter_questions` sau mỗi lần ingest (có debounce) và sau khi xoá
+    source, rồi lưu vào `notebooks.starter_questions` kèm fingerprint của tập source. `GET
+    /notebooks/{id}/starter-questions` trả về kết quả và enqueue lại khi dữ liệu đã cũ; khung chat trống sẽ poll
+    trong lúc chờ.
+- [x] **Rút ngắn bước kiểm tra citation** (D46). Verifier dùng lại vector dense đã lưu trong Qdrant nên chỉ
+  còn embed claim. Nhãn "Checking citations…" không còn tính cả thời gian chờ sinh follow-up, và điểm citation
+  được ghi trước khi chờ gợi ý.
+  - Còn lại: nếu vẫn thấy từng request embed chậm khi có nhiều request song song, gộp prefetch theo cửa sổ
+    khoảng 250 ms để giảm số request.
+- [ ] **Gợi ý câu hỏi — phần còn lại**:
+  - Chưa đo chất lượng: chưa có metric nào kiểm tra câu gợi ý có trả lời được từ notebook hay không (ví dụ chạy
+    retrieval cho từng câu gợi ý trong eval và đếm các câu không có chunk nào).
+  - Chip follow-up chỉ xuất hiện sau `done` (khi history reload), chưa hiện từ event `suggestions` trong lúc stream.
+  - Chọn một nhóm source (`source_ids`) không ảnh hưởng đến câu hỏi khởi đầu, vì chúng được sinh cho cả notebook.
 
 ### P3
 

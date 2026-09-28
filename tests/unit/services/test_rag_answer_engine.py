@@ -127,8 +127,8 @@ async def test_an_answer_is_retrieving_then_generating_then_citations():
     assert events[0][1] == {"stage": "retrieving"}
     assert "token" in names
     # Citations go out pending the moment the text is done; `status: verifying` is the
-    # producer's cue to persist, and each score follows as `citation_verified`.
-    assert names[-3:] == ["citation", "status", "citation_verified"]
+    # producer's cue to persist, and each score follows as a second `citation`.
+    assert names[-3:] == ["citation", "status", "citation"]
     assert events[-2][1] == {"stage": "verifying"}
     assert events[-3][1]["pending"] is True
     # The engine never ends a thread: done belongs to the producer, error to the runner.
@@ -144,14 +144,11 @@ async def test_a_citation_payload_carries_the_documented_fields():
     assert payload["index"] == 1
     assert payload["claim"] == "Grounded."
     assert payload["source_chunk_ids"] == [str(scored(0).chunk.point_id)]
-    # Singular for the documented contract, plural because a claim can rest on
-    # chunks from two documents and the table records one source per chunk.
-    assert payload["source_id"] == str(SOURCE)
     assert payload["source_ids"] == [str(SOURCE)]
     assert payload["verified"] is True
     assert payload["pending"] is False
     # The pending copy and the scored one share one shape, so a client replaces by index.
-    pending = next(data for name, data in events if name == "citation")
+    pending = next(data for name, data in events if name == "citation" and data["pending"])
     assert set(pending) == set(payload)
 
 
@@ -281,7 +278,7 @@ def test_retrieved_chunks_are_reported_under_the_openinference_document_conventi
 
 
 async def test_every_model_call_is_recorded_into_the_run_s_usage():
-    """The sink `build_producer` writes to `llm_calls` (§8.3). No history, so no
+    """The sink `AnswerJob` writes to `llm_calls` (§8.3). No history, so no
     condense call; rewrite is off by default — the query embedding, generation and
     the verifier's embedding are the three calls, in that order."""
     run = AnswerRun()

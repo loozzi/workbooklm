@@ -11,12 +11,7 @@ from models.base import JSON_LIST, Base, enum_check_clause, enum_values
 
 
 class AdminActionType(enum.StrEnum):
-    """Every action an admin can take against data that is not theirs.
-
-    The four notebook and source values are unused until Phase 2 creates those
-    tables. They are defined now so the column's CHECK constraint does not have to
-    change when `owned_notebook` lands.
-    """
+    """Every action an admin can take against data that is not theirs."""
 
     READ_NOTEBOOK = "read_notebook"
     DELETE_NOTEBOOK = "delete_notebook"
@@ -35,32 +30,14 @@ class AdminActionTarget(enum.StrEnum):
 
 
 class AdminAction(Base):
-    """The audit trail that pays for admin's reach.
-
-    One row per action an admin takes against a resource they do *not* own. Actions
-    on their own data write nothing: a log that records ordinary work stops being
-    read, and a log nobody reads is not a control.
-
-    No `updated_at` and no TimestampMixin — an audit row that can be updated is not
-    an audit row.
-    """
+    """The audit trail that pays for admin's reach."""
 
     __tablename__ = "admin_actions"
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
-    # RESTRICT: the trail outlives the convenience of deleting an account. A user
-    # who has taken admin actions cannot be deleted out of the record.
     admin_user_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
-    # native_enum=False renders VARCHAR rather than a Postgres ENUM type: adding a
-    # value to an audit vocabulary should be an ordinary migration, not an ALTER TYPE
-    # that cannot run inside a transaction. create_constraint=False here because the
-    # CHECK that enforces the vocabulary is declared explicitly below, in
-    # __table_args__ — a constraint the type synthesizes itself is "type-bound" and
-    # invisible to Alembic's autogenerate diff (SQLAlchemy #3260), which makes every
-    # future `alembic revision --autogenerate` propose dropping it forever. An
-    # explicit CheckConstraint emits the identical DDL and stays visible.
     action: Mapped[AdminActionType] = mapped_column(
         Enum(
             AdminActionType,
@@ -83,8 +60,6 @@ class AdminAction(Base):
         ),
         nullable=False,
     )
-    # Deliberately not a foreign key — the most important row in an audit log is
-    # often the one describing something that no longer exists.
     target_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     target_owner_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL")
@@ -95,8 +70,6 @@ class AdminAction(Base):
     )
 
     __table_args__ = (
-        # "what did this admin do" and "who touched this resource" — the only two
-        # questions an audit log is ever asked.
         Index("ix_admin_actions_admin_user_id_created_at", "admin_user_id", created_at.desc()),
         Index(
             "ix_admin_actions_target_created_at",

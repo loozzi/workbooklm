@@ -1,26 +1,17 @@
 # /src/api/routes/admin.py
-"""`/admin/*` — every account, notebook, dollar and audit row, for an administrator
-(§6.1–6.2, D19).
-
-Every handler takes `AdminUser`; the one write (`PATCH /admin/users/{id}`) hands its
-decision to `api.auth.change_user`, so the rules about who may change whom stay in the
-file that holds the rest of the permission surface. The reads here write no audit
-row: listing metadata is what the admin area is for, and D19's trail is for reaching
-into another account's *content*, which `owned_notebook` already records.
-"""
 
 import uuid
 from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, Query
 from pydantic import BaseModel, ConfigDict, model_validator
 from sqlalchemy import func, select
 
 from api.auth import AdminUser, all_llm_calls, change_user
 from api.dependencies import SessionDep, SettingsDep
-from api.errors import USER_NOT_FOUND, ApiError, ErrorResponse
+from api.errors import USER_NOT_FOUND, error_responses, not_found
 from api.routes.usage import (
     SinceQuery,
     UntilQuery,
@@ -34,13 +25,7 @@ from models.user import User, UserRole
 from repo.admin import AdminReader, AuditFilter, UserOverview
 from repo.llm_calls import LlmUsageReader
 
-router = APIRouter(prefix="/admin", tags=["admin"])
-
-_FORBIDDEN = {
-    status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-    status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
-}
-
+router = APIRouter(prefix="/admin", tags=["admin"], responses=error_responses(401, 403))
 
 class UserRef(BaseModel):
     id: uuid.UUID
@@ -48,8 +33,7 @@ class UserRef(BaseModel):
 
 
 class AdminUserResponse(BaseModel):
-    """An account as the admin area lists it. Named `…Response` so it does not shadow
-    `api.auth.AdminUser`, the dependency every handler here takes."""
+    """An account as the admin area lists it."""
 
     id: uuid.UUID
     email: str
@@ -78,8 +62,7 @@ class AdminUserResponse(BaseModel):
 
 
 class UserChange(BaseModel):
-    """Both optional, at least one required. `extra="forbid"` so a typo such as
-    `{"active": false}` is a 422, not a silent no-op that reads as success."""
+    """Both optional, at least one required."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -104,8 +87,9 @@ class AdminNotebook(BaseModel):
 
 
 class AdminUsageGroup(UsageFigures):
-    """`key` is a user id, a model or an operation; `null` under `group_by=user` is
-    spend by a deleted account or by no account at all (eval, CLI)."""
+    """`key` is a user id, a model or an operation; `null` under `group_by=user` is spend by a
+    deleted account or by no account at all (eval, CLI).
+    """
 
     key: str | None
     label: str | None
@@ -134,7 +118,7 @@ class AuditLog(BaseModel):
     actions: list[AdminActionResponse]
 
 
-@router.get("/users", response_model=list[AdminUserResponse], responses=_FORBIDDEN)
+@router.get("/users", response_model=list[AdminUserResponse])
 async def list_users(_: AdminUser, session: SessionDep) -> list[AdminUserResponse]:
     """Every account, oldest first, with its notebook count and all-time spend."""
     return [AdminUserResponse.of(o) for o in await AdminReader(session).users()]
@@ -143,11 +127,7 @@ async def list_users(_: AdminUser, session: SessionDep) -> list[AdminUserRespons
 @router.patch(
     "/users/{user_id}",
     response_model=AdminUserResponse,
-    responses={
-        **_FORBIDDEN,
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-        status.HTTP_409_CONFLICT: {"model": ErrorResponse},
-    },
+    responses=error_responses(404, 409),
 )
 async def update_user(
     user_id: uuid.UUID,
@@ -156,11 +136,10 @@ async def update_user(
     session: SessionDep,
     settings: SettingsDep,
 ) -> AdminUserResponse:
-    """Set another account's role and/or status. A deactivation takes effect on the
-    target's very next request — no waiting for their token to expire (§5.6)."""
+    """Set another account's role and/or status."""
     target = await session.get(User, user_id)
     if target is None:
-        raise ApiError(status.HTTP_404_NOT_FOUND, USER_NOT_FOUND, "No such user.")
+        raise not_found(USER_NOT_FOUND, "user")
     await change_user(
         session, settings, admin=admin, target=target, role=change.role, is_active=change.is_active
     )
@@ -169,7 +148,7 @@ async def update_user(
     return AdminUserResponse.of(overview)
 
 
-@router.get("/notebooks", response_model=list[AdminNotebook], responses=_FORBIDDEN)
+@router.get("/notebooks", response_model=list[AdminNotebook])
 async def list_notebooks(_: AdminUser, session: SessionDep) -> list[AdminNotebook]:
     """Every notebook, whoever owns it, most recently changed first."""
     return [
@@ -189,7 +168,7 @@ async def list_notebooks(_: AdminUser, session: SessionDep) -> list[AdminNoteboo
 @router.get(
     "/usage",
     response_model=AdminUsageReport,
-    responses={**_FORBIDDEN, status.HTTP_422_UNPROCESSABLE_CONTENT: {"model": ErrorResponse}},
+    responses=error_responses(422),
 )
 async def system_usage(
     _: AdminUser,
@@ -198,12 +177,7 @@ async def system_usage(
     since: SinceQuery = None,
     until: UntilQuery = None,
 ) -> AdminUsageReport:
-    """The whole ledger, by account, model or pipeline step.
-
-    An omitted `since` is labelled with the first account's creation — the start of
-    the system as far as the ledger can tell. The ledger's own first row would do
-    too, but an empty ledger has none, and the window would collapse to a point.
-    """
+    """The whole ledger, by account, model or pipeline step."""
     start = await session.scalar(select(func.min(User.created_at)))
     window = usage_window(since, until, start)
     reader = LlmUsageReader(session, all_llm_calls(), since=aware(since), until=aware(until))
@@ -228,7 +202,7 @@ async def system_usage(
 @router.get(
     "/audit",
     response_model=AuditLog,
-    responses={**_FORBIDDEN, status.HTTP_422_UNPROCESSABLE_CONTENT: {"model": ErrorResponse}},
+    responses=error_responses(422),
 )
 async def audit_log(
     _: AdminUser,
@@ -240,8 +214,7 @@ async def audit_log(
     until: UntilQuery = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
 ) -> AuditLog:
-    """The `admin_actions` trail, newest first. Read-only by design: no route deletes
-    a row, and the acting admin's account cannot be deleted out from under it."""
+    """The `admin_actions` trail, newest first."""
     total, entries = await AdminReader(session).audit(
         AuditFilter(
             admin_user_id=admin_user_id,

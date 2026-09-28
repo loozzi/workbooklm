@@ -1,5 +1,5 @@
 # /tests/unit/services/test_answer_producer.py
-"""What `build_producer` does around an engine: read the conversation, write the answer.
+"""What `AnswerJob` does around an engine: read the conversation, write the answer.
 
 The engine is a scripted fake — what is under test is the run's own bookkeeping, not
 what a model says. The database is the real in-memory one, because the two things
@@ -24,7 +24,7 @@ from models.source import Source, SourceStatus, SourceType
 from models.user import User
 from repo.chat import ChatRepository
 from repo.llm_calls import LlmCallRepository
-from services.chat_answers import build_producer
+from services.chat_answers import AnswerJob
 from services.chat_runner import StopSignal
 from services.llm.schemas import LLMUsage
 
@@ -46,7 +46,6 @@ class VerifyingEngine:
             "claim": "It says so.",
             "source_chunk_ids": [str(uuid.UUID(int=1))],
             "source_ids": [self._source],
-            "source_id": self._source,
             **extra,
         }
 
@@ -56,7 +55,7 @@ class VerifyingEngine:
         yield "status", {"stage": "verifying"}
         if self._fail:
             raise RuntimeError("scoring blew up")
-        yield "citation_verified", self._citation(confidence=0.93, verified=True, pending=False)
+        yield "citation", self._citation(confidence=0.93, verified=True, pending=False)
 
 
 class RecordingEngine:
@@ -140,7 +139,7 @@ async def answered(repo: ChatRepository, chat_session: ChatSession, question: st
 async def a_conversation(session: AsyncSession, notebook: Notebook, question: str):
     """A session with one answered turn behind it, then `question` asked.
 
-    Returns the session and the pending question, because `build_producer` now takes
+    Returns the session and the pending question, because `AnswerJob` now takes
     the id of the question it is answering — the same argument a retry passes, which
     is what makes the two one code path.
     """
@@ -162,7 +161,7 @@ async def test_the_engine_receives_the_notebook_and_the_conversation(
     engine = RecordingEngine()
 
     await run(
-        build_producer(
+        AnswerJob(
             engine=engine,
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -189,7 +188,7 @@ async def test_the_question_being_answered_is_not_repeated_in_the_history(
     engine = RecordingEngine()
 
     await run(
-        build_producer(
+        AnswerJob(
             engine=engine,
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -212,7 +211,7 @@ async def test_the_first_question_of_a_conversation_has_an_empty_history(
     engine = RecordingEngine()
 
     await run(
-        build_producer(
+        AnswerJob(
             engine=engine,
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -241,7 +240,7 @@ async def test_a_question_whose_run_failed_is_left_out_of_the_history(
     engine = RecordingEngine()
 
     await run(
-        build_producer(
+        AnswerJob(
             engine=engine,
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -268,7 +267,7 @@ async def test_an_answer_stopped_before_its_first_token_is_left_out_with_its_que
     engine = RecordingEngine()
 
     await run(
-        build_producer(
+        AnswerJob(
             engine=engine,
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -291,7 +290,7 @@ async def test_the_retrieval_snapshot_is_persisted_and_counted_in_done(
     snapshot = [{"chunk_id": str(uuid.uuid4()), "score": 0.9} for _ in range(3)]
 
     events = await run(
-        build_producer(
+        AnswerJob(
             engine=RecordingEngine(snapshot=snapshot),
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -327,7 +326,7 @@ async def test_each_cited_chunk_keeps_its_own_source(
     }
 
     await run(
-        build_producer(
+        AnswerJob(
             engine=RecordingEngine(citation=citation),
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -340,40 +339,6 @@ async def test_each_cited_chunk_keeps_its_own_source(
     history = await ChatRepository(session).load_history(chat_session.id)
     stored = history[-1].answer.citations[0]
     assert [chunk.source_id for chunk in stored.chunks] == [sources[0].id, sources[1].id]
-
-
-async def test_an_engine_that_sends_only_the_singular_source_id_still_persists(
-    session: AsyncSession, notebook: Notebook, sources: list[Source], session_factory
-):
-    """The documented §7.2 payload has one `source_id`; `source_ids` is additive."""
-    chat_session, message = await a_conversation(session, notebook, "why?")
-    citation = {
-        "index": 1,
-        "claim": "It says so.",
-        "source_chunk_ids": [str(uuid.uuid4()), str(uuid.uuid4())],
-        "source_id": str(sources[0].id),
-        "confidence": 0.8,
-        "verified": False,
-    }
-
-    await run(
-        build_producer(
-            engine=RecordingEngine(citation=citation),
-            session_factory=session_factory,
-            session_id=chat_session.id,
-            message_id=message.id,
-            question="why?",
-            notebook_id=notebook.id,
-        )
-    )
-
-    history = await ChatRepository(session).load_history(chat_session.id)
-    stored = history[-1].answer.citations[0]
-    assert [chunk.source_id for chunk in stored.chunks] == [sources[0].id, sources[0].id]
-    assert history[-1].answer is not None
-
-
-# ── the cost ledger (§8.3) ────────────────────────────────────────────────────
 
 
 def a_usage(operation: str, notebook_id: uuid.UUID, *, status: str = "ok") -> LLMUsage:
@@ -430,7 +395,7 @@ async def test_every_call_of_an_answer_is_written_to_the_ledger_with_its_message
     chat_session_id = chat_session.id
 
     events = await run(
-        build_producer(
+        AnswerJob(
             engine=BillingEngine(notebook.id),
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -461,7 +426,7 @@ async def test_a_failed_run_still_writes_the_calls_it_made(
     owner = notebook.user_id  # read before any expire_all()
     chat_session, message = await a_conversation(session, notebook, "and the second one?")
     chat_session_id = chat_session.id
-    producer = build_producer(
+    producer = AnswerJob(
         engine=BillingEngine(notebook.id, fail=True),
         session_factory=session_factory,
         session_id=chat_session.id,
@@ -494,7 +459,7 @@ async def test_a_ledger_that_cannot_be_written_does_not_cost_the_answer(
     chat_session, message = await a_conversation(session, notebook, "and the second one?")
 
     events = await run(
-        build_producer(
+        AnswerJob(
             engine=BillingEngine(notebook.id),
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -514,7 +479,7 @@ async def test_ledger_rows_outlive_the_notebook_they_were_spent_on(
     owner, notebook_id = notebook.user_id, notebook.id  # read before any expire_all()
     chat_session, message = await a_conversation(session, notebook, "and the second one?")
     await run(
-        build_producer(
+        AnswerJob(
             engine=BillingEngine(notebook.id),
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -541,7 +506,7 @@ async def test_the_answer_is_saved_and_announced_before_its_citations_are_scored
     session: AsyncSession, notebook: Notebook, sources: list[Source], session_factory
 ):
     chat_session, message = await a_conversation(session, notebook, "why?")
-    producer = build_producer(
+    producer = AnswerJob(
         engine=VerifyingEngine(sources),
         session_factory=session_factory,
         session_id=chat_session.id,
@@ -564,7 +529,7 @@ async def test_the_answer_is_saved_and_announced_before_its_citations_are_scored
             done = data
 
     # Saved (unscored) by the time the client may unlock; scored by `done`.
-    assert names == ["token", "citation", "answered", "status", "citation_verified", "done"]
+    assert names == ["token", "citation", "answered", "status", "citation", "done"]
     assert saved_when_answered == [False]
     assert answered_id == done["answer_id"]
 
@@ -581,7 +546,7 @@ async def test_a_failure_after_answered_still_ends_the_thread_with_done(
     """The client already acted on `answered`; an `error` now would contradict it."""
     chat_session, message = await a_conversation(session, notebook, "why?")
     events = await run(
-        build_producer(
+        AnswerJob(
             engine=VerifyingEngine(sources, fail_after_verifying=True),
             session_factory=session_factory,
             session_id=chat_session.id,
@@ -612,7 +577,7 @@ async def test_every_answer_logs_one_line_with_every_stage(
     chat_session, message = await a_conversation(session, notebook, "why?")
     with capture_logs() as logs:
         events = await run(
-            build_producer(
+            AnswerJob(
                 engine=VerifyingEngine(sources),
                 session_factory=session_factory,
                 session_id=chat_session.id,
@@ -643,7 +608,7 @@ async def test_a_failed_answer_is_still_counted_in_the_budget(
     chat_session, message = await a_conversation(session, notebook, "why?")
     with capture_logs() as logs, pytest.raises(RuntimeError):
         await run(
-            build_producer(
+            AnswerJob(
                 engine=FailingEngine(),
                 session_factory=session_factory,
                 session_id=chat_session.id,
@@ -656,3 +621,93 @@ async def test_a_failed_answer_is_still_counted_in_the_budget(
     [line] = [entry for entry in logs if entry["event"] == "chat.answer.timings"]
     assert line["outcome"] == "failed"
     assert line["ttft_ms"] is not None
+
+
+class ToolEngine(RecordingEngine):
+    """Calls one tool the way the agent reports it: running twice, then done."""
+
+    async def answer(self, question: str, **kwargs) -> AsyncIterator[tuple[str, dict]]:
+        yield "tool", {"id": "c1", "name": "search_notebook", "state": "running"}
+        done = {"id": "c1", "name": "search_notebook", "state": "done", "output": {"hits": 1}}
+        yield "tool", done
+        yield "tool", {
+            "id": "c1",
+            "name": "search_notebook",
+            "state": "running",
+            "input": {"query": "rrf"},
+        }
+        async for event in super().answer(question, **kwargs):
+            yield event
+
+
+async def test_the_answers_tool_calls_are_saved_merged_by_id(
+    session: AsyncSession, notebook: Notebook, session_factory
+):
+    chat_session, message = await a_conversation(session, notebook, "why?")
+    events = await run(
+        AnswerJob(
+            engine=ToolEngine(),
+            session_factory=session_factory,
+            session_id=chat_session.id,
+            message_id=message.id,
+            question="why?",
+            notebook_id=notebook.id,
+        )
+    )
+
+    assert [name for name, _ in events].count("tool") == 3
+    history = await ChatRepository(session).load_history(chat_session.id)
+    assert history[-1].answer.tool_calls == [
+        {
+            "id": "c1",
+            "name": "search_notebook",
+            "state": "done",
+            "input": {"query": "rrf"},
+            "output": {"hits": 1},
+        }
+    ]
+
+
+class StoppedToolEngine(RecordingEngine):
+    async def answer(self, question: str, **kwargs) -> AsyncIterator[tuple[str, dict]]:
+        yield "tool", {"id": "c1", "name": "task", "state": "running"}
+        async for event in super().answer(question, **kwargs):
+            yield event
+
+
+async def test_a_tool_still_running_when_the_answer_ends_is_saved_as_stopped(
+    session: AsyncSession, notebook: Notebook, session_factory
+):
+    chat_session, message = await a_conversation(session, notebook, "why?")
+    await run(
+        AnswerJob(
+            engine=StoppedToolEngine(),
+            session_factory=session_factory,
+            session_id=chat_session.id,
+            message_id=message.id,
+            question="why?",
+            notebook_id=notebook.id,
+        )
+    )
+
+    history = await ChatRepository(session).load_history(chat_session.id)
+    assert history[-1].answer.tool_calls == [{"id": "c1", "name": "task", "state": "stopped"}]
+
+
+async def test_an_answer_without_tools_saves_none(
+    session: AsyncSession, notebook: Notebook, session_factory
+):
+    chat_session, message = await a_conversation(session, notebook, "why?")
+    await run(
+        AnswerJob(
+            engine=RecordingEngine(),
+            session_factory=session_factory,
+            session_id=chat_session.id,
+            message_id=message.id,
+            question="why?",
+            notebook_id=notebook.id,
+        )
+    )
+
+    history = await ChatRepository(session).load_history(chat_session.id)
+    assert history[-1].answer.tool_calls is None

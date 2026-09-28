@@ -16,7 +16,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.app import create_app
-from api.dependencies import get_session, get_storage, get_vector_store
+from api.dependencies import get_queue, get_session, get_storage, get_vector_store
 from config import Settings
 from models.source import Source, SourceStatus, SourceType
 
@@ -47,8 +47,20 @@ class FakeStorage:
         return 1
 
 
+class FakeQueue:
+    def __init__(self) -> None:
+        self.jobs: list[tuple[str, dict]] = []
+
+    async def enqueue_job(self, func_name: str, **kwargs: object) -> None:
+        self.jobs.append((func_name, kwargs))
+
+
 def client_with(
-    settings: Settings, session: AsyncSession, vector_store: object, storage: object
+    settings: Settings,
+    session: AsyncSession,
+    vector_store: object,
+    storage: object,
+    queue: object | None = None,
 ) -> AsyncClient:
     app = create_app(settings)
 
@@ -58,6 +70,7 @@ def client_with(
     app.dependency_overrides[get_session] = _session_override
     app.dependency_overrides[get_vector_store] = lambda: vector_store
     app.dependency_overrides[get_storage] = lambda: storage
+    app.dependency_overrides[get_queue] = lambda: queue or FakeQueue()
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
 
 
@@ -110,6 +123,22 @@ async def test_delete_removes_the_sources_points_and_blob(
     assert storage.prefixes == [f"{notebook_id}/{source_id}/"]
     # And the collection survives — it belongs to the notebook, not to this source.
     assert vector_store.dropped == []
+
+
+@pytest.mark.asyncio
+async def test_delete_asks_for_the_starter_questions_to_be_regenerated(
+    settings: Settings, session: AsyncSession
+) -> None:
+    queue = FakeQueue()
+
+    async with client_with(settings, session, FakeVectorStore(), FakeStorage(), queue) as client:
+        notebook_id, source = await a_notebook_with_a_source(client, session)
+        response = await client.delete(f"/sources/{source.id}", headers=auth_header(OWNER))
+
+    assert response.status_code == 204
+    [(name, kwargs)] = queue.jobs
+    assert name == "refresh_starter_questions"
+    assert kwargs["notebook_id"] == notebook_id
 
 
 @pytest.mark.asyncio
