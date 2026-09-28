@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from api.dependencies import get_vector_store
 from config import Settings
-from rag.schemas import Chunk
+from rag.schemas import Chunk, TokenEvent
 
 OWNER = "chips-owner@example.com"
 STRANGER = "chips-stranger@example.com"
@@ -30,9 +30,9 @@ CHUNK = Chunk(
 class SnapshotEngine:
     """Answers with one token and leaves the retrieval snapshot on the run."""
 
-    async def answer(self, question: str, **options: object) -> AsyncIterator[tuple[str, dict]]:
+    async def answer(self, question: str, **options: object) -> AsyncIterator[TokenEvent]:
         options["run"].retrieved_chunks = [{"chunk_id": str(CHUNK.point_id)}]
-        yield "token", {"text": "An answer."}
+        yield TokenEvent(text="An answer.")
 
     async def title(self, question: str, **_: object) -> str:
         return "Titled"

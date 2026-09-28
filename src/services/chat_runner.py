@@ -7,9 +7,11 @@ from collections.abc import AsyncIterator, Callable
 import structlog
 
 from common.tracing import operation_span, trace_session
-from services.chat_stream import EVENT_ERROR, ChatStream
+from services.chat_events import TERMINAL, ChatEvent, ErrorEvent, to_wire
+from services.chat_stream import ChatStream
 
 log = structlog.get_logger(__name__)
+
 
 class StopSignal:
     """A request to wind an answer up early, which the producer honours when it can."""
@@ -25,7 +27,7 @@ class StopSignal:
         self._event.set()
 
 
-AnswerProducer = Callable[[StopSignal], AsyncIterator[tuple[str, dict]]]
+AnswerProducer = Callable[[StopSignal], AsyncIterator[ChatEvent]]
 
 
 class ChatRunner:
@@ -134,9 +136,9 @@ class ChatRunner:
             with trace_session(session_id, user_id), operation_span(
                 "chat.answer", **{"workbooklm.thread_id": str(thread_id)}
             ):
-                async for event, data in produce(stop):
-                    await self._stream.publish(thread_id, event, data)
-                    saw_terminal = ChatStream.is_terminal(event)
+                async for event in produce(stop):
+                    await self._stream.publish(thread_id, *to_wire(event))
+                    saw_terminal = isinstance(event, TERMINAL)
             if not saw_terminal:
                 await self._fail(thread_id, "The answer ended without completing.")
         except asyncio.CancelledError:
@@ -150,4 +152,4 @@ class ChatRunner:
             await self._fail(thread_id, str(exc))
 
     async def _fail(self, thread_id: uuid.UUID, message: str) -> None:
-        await self._stream.publish(thread_id, EVENT_ERROR, {"message": message})
+        await self._stream.publish(thread_id, *to_wire(ErrorEvent(message=message)))

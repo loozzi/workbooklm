@@ -278,6 +278,7 @@ class StatusStage(enum.StrEnum):
     """What a `status` event says is happening. The wire values of architecture.md §7.2."""
 
     RETRIEVING = "retrieving"
+    SEARCHING = "searching"
     GENERATING = "generating"
     VERIFYING = "verifying"
 
@@ -285,6 +286,7 @@ class StatusStage(enum.StrEnum):
 class StatusEvent(BaseModel):
     type: Literal["status"] = "status"
     stage: StatusStage
+    query: str | None = None
 
 
 class TokenEvent(BaseModel):
@@ -303,7 +305,13 @@ class CitationEvent(Citation):
         return cls(**citation.model_dump(), pending=pending)
 
 
-AnswerStreamEvent = StatusEvent | TokenEvent | CitationEvent
+class TextDoneEvent(BaseModel):
+    """The text and its citations are final; only citation scores may follow."""
+
+    type: Literal["text_done"] = "text_done"
+
+
+AnswerStreamEvent = StatusEvent | TokenEvent | CitationEvent | TextDoneEvent
 
 
 class GenerationConfig(BaseModel):

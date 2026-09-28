@@ -22,9 +22,11 @@ from models.llm_call import LlmCall, LlmCallStatus
 from models.notebook import Notebook
 from models.source import Source, SourceStatus, SourceType
 from models.user import User
+from rag.schemas import CitationEvent, StatusEvent, StatusStage, TextDoneEvent, TokenEvent
 from repo.chat import ChatRepository
 from repo.llm_calls import LlmCallRepository
 from services.chat_answers import AnswerJob
+from services.chat_events import EngineEvent, ToolEvent, to_wire
 from services.chat_runner import StopSignal
 from services.llm.schemas import LLMUsage
 
@@ -40,22 +42,23 @@ class VerifyingEngine:
         self._source = str(sources[0].id)
         self._fail = fail_after_verifying
 
-    def _citation(self, **extra) -> dict:
-        return {
-            "index": 1,
-            "claim": "It says so.",
-            "source_chunk_ids": [str(uuid.UUID(int=1))],
-            "source_ids": [self._source],
+    def _citation(self, **extra) -> CitationEvent:
+        return CitationEvent(
+            index=1,
+            claim="It says so.",
+            source_chunk_ids=[uuid.UUID(int=1)],
+            source_ids=[self._source],
             **extra,
-        }
+        )
 
-    async def answer(self, question: str, **_) -> AsyncIterator[tuple[str, dict]]:
-        yield "token", {"text": "An answer [1]."}
-        yield "citation", self._citation(confidence=0.0, verified=False, pending=True)
-        yield "status", {"stage": "verifying"}
+    async def answer(self, question: str, **_) -> AsyncIterator[EngineEvent]:
+        yield TokenEvent(text="An answer [1].")
+        yield self._citation(confidence=0.0, verified=False, pending=True)
+        yield TextDoneEvent()
+        yield StatusEvent(stage=StatusStage.VERIFYING)
         if self._fail:
             raise RuntimeError("scoring blew up")
-        yield "citation", self._citation(confidence=0.93, verified=True, pending=False)
+        yield self._citation(confidence=0.93, verified=True, pending=False)
 
 
 class RecordingEngine:
@@ -66,14 +69,14 @@ class RecordingEngine:
         self._snapshot = snapshot
         self.seen: dict = {}
 
-    async def answer(self, question: str, **kwargs) -> AsyncIterator[tuple[str, dict]]:
+    async def answer(self, question: str, **kwargs) -> AsyncIterator[EngineEvent]:
         self.seen = {"question": question, **kwargs}
         run = kwargs.get("run")
         if run is not None and self._snapshot is not None:
             run.retrieved_chunks = self._snapshot
-        yield "token", {"text": "An answer."}
+        yield TokenEvent(text="An answer.")
         if self._citation is not None:
-            yield "citation", self._citation
+            yield CitationEvent.model_validate(self._citation)
 
 
 @pytest.fixture
@@ -120,7 +123,7 @@ def session_factory(engine: AsyncEngine):
 
 
 async def run(producer) -> list[tuple[str, dict]]:
-    return [event async for event in producer(StopSignal())]
+    return [to_wire(event) async for event in producer(StopSignal())]
 
 
 async def ask(repo: ChatRepository, chat_session: ChatSession, text: str):
@@ -365,15 +368,15 @@ class BillingEngine(RecordingEngine):
         self._notebook_id = notebook_id
         self._fail = fail
 
-    async def answer(self, question: str, **kwargs) -> AsyncIterator[tuple[str, dict]]:
+    async def answer(self, question: str, **kwargs) -> AsyncIterator[EngineEvent]:
         run = kwargs["run"]
         run.usage.record(a_usage("condense_query", self._notebook_id))
-        yield "token", {"text": "An "}
+        yield TokenEvent(text="An ")
         if self._fail:
             run.usage.record(a_usage("generate", self._notebook_id, status="error"))
             raise RuntimeError("provider down")
         run.usage.record(a_usage("generate", self._notebook_id))
-        yield "token", {"text": "answer."}
+        yield TokenEvent(text="answer.")
 
 
 class BillingTitler:
@@ -517,7 +520,8 @@ async def test_the_answer_is_saved_and_announced_before_its_citations_are_scored
 
     names: list[str] = []
     saved_when_answered = None
-    async for name, data in producer(StopSignal()):
+    async for event in producer(StopSignal()):
+        name, data = to_wire(event)
         names.append(name)
         if name == "answered":
             async with session_factory() as probe:
@@ -566,8 +570,8 @@ async def test_a_failure_after_answered_still_ends_the_thread_with_done(
 
 
 class FailingEngine:
-    async def answer(self, question: str, **_) -> AsyncIterator[tuple[str, dict]]:
-        yield "token", {"text": "Half an"}
+    async def answer(self, question: str, **_) -> AsyncIterator[EngineEvent]:
+        yield TokenEvent(text="Half an")
         raise RuntimeError("provider went away")
 
 
@@ -626,16 +630,12 @@ async def test_a_failed_answer_is_still_counted_in_the_budget(
 class ToolEngine(RecordingEngine):
     """Calls one tool the way the agent reports it: running twice, then done."""
 
-    async def answer(self, question: str, **kwargs) -> AsyncIterator[tuple[str, dict]]:
-        yield "tool", {"id": "c1", "name": "search_notebook", "state": "running"}
-        done = {"id": "c1", "name": "search_notebook", "state": "done", "output": {"hits": 1}}
-        yield "tool", done
-        yield "tool", {
-            "id": "c1",
-            "name": "search_notebook",
-            "state": "running",
-            "input": {"query": "rrf"},
-        }
+    async def answer(self, question: str, **kwargs) -> AsyncIterator[EngineEvent]:
+        yield ToolEvent(id="c1", name="search_notebook", state="running")
+        yield ToolEvent(id="c1", name="search_notebook", state="done", output={"hits": 1})
+        yield ToolEvent(
+            id="c1", name="search_notebook", state="running", input={"query": "rrf"}
+        )
         async for event in super().answer(question, **kwargs):
             yield event
 
@@ -669,8 +669,8 @@ async def test_the_answers_tool_calls_are_saved_merged_by_id(
 
 
 class StoppedToolEngine(RecordingEngine):
-    async def answer(self, question: str, **kwargs) -> AsyncIterator[tuple[str, dict]]:
-        yield "tool", {"id": "c1", "name": "task", "state": "running"}
+    async def answer(self, question: str, **kwargs) -> AsyncIterator[EngineEvent]:
+        yield ToolEvent(id="c1", name="search_notebook", state="running")
         async for event in super().answer(question, **kwargs):
             yield event
 
@@ -691,7 +691,9 @@ async def test_a_tool_still_running_when_the_answer_ends_is_saved_as_stopped(
     )
 
     history = await ChatRepository(session).load_history(chat_session.id)
-    assert history[-1].answer.tool_calls == [{"id": "c1", "name": "task", "state": "stopped"}]
+    assert history[-1].answer.tool_calls == [
+        {"id": "c1", "name": "search_notebook", "state": "stopped"}
+    ]
 
 
 async def test_an_answer_without_tools_saves_none(

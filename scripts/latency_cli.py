@@ -46,10 +46,9 @@ from eval.run_eval import RESULTS_DIR, EvalConfig, index_encoders, index_noteboo
 from eval.schemas import DATASET_PATH, load_dataset  # noqa: E402
 from rag.retrieval.embeddings import embedding_fingerprint  # noqa: E402
 from rag.retrieval.vector_store import VectorStore  # noqa: E402
-from rag.schemas import ChatTurn  # noqa: E402
+from rag.schemas import ChatTurn, TokenEvent  # noqa: E402
 from services.answer_timings import elapsed_ms  # noqa: E402
 from services.chat_answers import AnswerRun  # noqa: E402
-from services.chat_stream import EVENT_TOKEN  # noqa: E402
 from services.rag_answers import RagAnswerEngine  # noqa: E402
 
 
@@ -115,11 +114,9 @@ async def time_answer(
     run = AnswerRun()
     started = time.perf_counter()
     pieces: list[str] = []
-    async for event, data in engine.answer(
-        question, notebook_id=notebook_id, history=history, run=run
-    ):
-        if event == EVENT_TOKEN:
-            pieces.append(str(data.get("text", "")))
+    async for event in engine.answer(question, notebook_id=notebook_id, history=history, run=run):
+        if isinstance(event, TokenEvent):
+            pieces.append(event.text)
             if run.timings.ttft_ms is None:
                 run.timings.ttft_ms = elapsed_ms(started)
     run.timings.total_ms = elapsed_ms(started)

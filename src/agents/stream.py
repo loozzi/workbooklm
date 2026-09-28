@@ -9,19 +9,12 @@ from langchain_core.messages import AIMessageChunk, ToolMessage
 from agents.citations import NumberedSource, collect_sources
 from agents.tools.search_notebook import STAGE_SEARCHING
 from rag.generation.prompts import NO_CONTEXT_ANSWER
-from rag.schemas import ScoredChunk
-from services.chat_stream import EVENT_STATUS, EVENT_TOKEN, EVENT_TOOL
+from rag.schemas import ScoredChunk, StatusEvent, StatusStage, TokenEvent
+from services.chat_events import EngineEvent, ToolEvent
 
 log = structlog.get_logger(__name__)
 
 SEARCH_TOOL_NAME = "search_notebook"
-TASK_TOOL_NAME = "task"
-STAGE_GENERATING = "generating"
-STAGE_DELEGATING = "delegating"
-
-TOOL_RUNNING = "running"
-TOOL_DONE = "done"
-TOOL_ERROR = "error"
 TOOL_PREVIEW_CHARS = 300
 
 # A reply to "hi" needs no search, but a long sourceless reply is the model answering
@@ -55,7 +48,7 @@ class StreamTranslator:
         """The answer's sources, index order: `sources[n - 1]` is what `[n]` names."""
         return collect_sources(self._artifacts)
 
-    def feed(self, part: dict[str, Any]) -> list[tuple[str, dict]]:
+    def feed(self, part: dict[str, Any]) -> list[EngineEvent]:
         """Translate one `version="v2"` stream part: `{"type", "ns", "data"}`."""
         if part.get("type") == "custom":
             return self._custom(part["data"])
@@ -74,7 +67,7 @@ class StreamTranslator:
         if not isinstance(message, AIMessageChunk):
             return []
 
-        events: list[tuple[str, dict]] = []
+        events: list[EngineEvent] = []
         if message.id != self._turn_id:
             events += self._end_turn()
             self._turn_id = message.id
@@ -85,42 +78,40 @@ class StreamTranslator:
         text = message.text
         if text and self._turn_state != _TOOL:
             if self._turn_state == _STREAMING:
-                events.append((EVENT_TOKEN, {"text": text}))
+                events.append(TokenEvent(text=text))
             else:
                 self._buffer.append(text)
                 if self._has_source and _looks_like_an_answer("".join(self._buffer)):
                     events += self._flush()
         return events
 
-    def finish(self) -> list[tuple[str, dict]]:
+    def finish(self) -> list[EngineEvent]:
         """The stream ended: the last turn was the answer, whatever its length."""
         events = self._flush() if self._is_small_talk() else []
         events += self._end_turn()
         if not self._generating_sent:
             log.info("agent.no_sources", artifacts=len(self._artifacts))
             events += [
-                (EVENT_STATUS, {"stage": STAGE_GENERATING}),
-                (EVENT_TOKEN, {"text": NO_CONTEXT_ANSWER}),
+                StatusEvent(stage=StatusStage.GENERATING),
+                TokenEvent(text=NO_CONTEXT_ANSWER),
             ]
             self._generating_sent = True
         return events
 
-    def _custom(self, data: Any) -> list[tuple[str, dict]]:
+    def _custom(self, data: Any) -> list[EngineEvent]:
         """A `search_notebook` announcing itself through `runtime.stream_writer`."""
         if not isinstance(data, dict) or data.get("stage") != STAGE_SEARCHING:
             return []
-        status = {"stage": STAGE_SEARCHING, "query": data.get("query")}
-        events: list[tuple[str, dict]] = [(EVENT_STATUS, status)]
+        events: list[EngineEvent] = [
+            StatusEvent(stage=StatusStage.SEARCHING, query=data.get("query"))
+        ]
         if call_id := data.get("tool_call_id"):
             events.append(
-                (
-                    EVENT_TOOL,
-                    {
-                        "id": call_id,
-                        "name": SEARCH_TOOL_NAME,
-                        "state": TOOL_RUNNING,
-                        "input": {"query": data.get("query"), "top_k": data.get("top_k")},
-                    },
+                ToolEvent(
+                    id=call_id,
+                    name=SEARCH_TOOL_NAME,
+                    state="running",
+                    input={"query": data.get("query"), "top_k": data.get("top_k")},
                 )
             )
         return events
@@ -141,24 +132,19 @@ class StreamTranslator:
         self._artifacts.append(list(message.artifact))
         self._has_source = True
 
-    def _tool_call(self, message: AIMessageChunk) -> list[tuple[str, dict]]:
+    def _tool_call(self, message: AIMessageChunk) -> list[EngineEvent]:
         if self._turn_state == _STREAMING:
             log.warning("agent.narration_leaked", turn=self._turn_id)
         self._turn_state = _TOOL
         self._buffer.clear()
-        events: list[tuple[str, dict]] = []
         # Only a call's first chunk carries its name; the rest stream its arguments.
-        for chunk in message.tool_call_chunks:
-            if not chunk.get("name") or not chunk.get("id"):
-                continue
-            if chunk["name"] == TASK_TOOL_NAME:
-                events.append((EVENT_STATUS, {"stage": STAGE_DELEGATING}))
-            events.append(
-                (EVENT_TOOL, {"id": chunk["id"], "name": chunk["name"], "state": TOOL_RUNNING})
-            )
-        return events
+        return [
+            ToolEvent(id=chunk["id"], name=chunk["name"], state="running")
+            for chunk in message.tool_call_chunks
+            if chunk.get("name") and chunk.get("id")
+        ]
 
-    def _end_turn(self) -> list[tuple[str, dict]]:
+    def _end_turn(self) -> list[EngineEvent]:
         """Close the current turn."""
         events = self._flush() if self._turn_state == _BUFFERING and self._has_source else []
         self._turn_id = None
@@ -166,21 +152,21 @@ class StreamTranslator:
         self._buffer.clear()
         return events
 
-    def _flush(self) -> list[tuple[str, dict]]:
+    def _flush(self) -> list[EngineEvent]:
         text = "".join(self._buffer)
         self._buffer.clear()
         self._turn_state = _STREAMING
         if not text:
             return []
-        events: list[tuple[str, dict]] = []
+        events: list[EngineEvent] = []
         if not self._generating_sent:
-            events.append((EVENT_STATUS, {"stage": STAGE_GENERATING}))
+            events.append(StatusEvent(stage=StatusStage.GENERATING))
             self._generating_sent = True
-        events.append((EVENT_TOKEN, {"text": text}))
+        events.append(TokenEvent(text=text))
         return events
 
 
-def _tool_finished(message: ToolMessage) -> tuple[str, dict]:
+def _tool_finished(message: ToolMessage) -> ToolEvent:
     """A tool's result as a `tool` event: its state and what it returned, trimmed."""
     output: dict[str, Any] = {}
     if message.name == SEARCH_TOOL_NAME and message.artifact:
@@ -196,12 +182,12 @@ def _tool_finished(message: ToolMessage) -> tuple[str, dict]:
         ]
     else:
         output["text"] = message.text[:TOOL_PREVIEW_CHARS]
-    return EVENT_TOOL, {
-        "id": message.tool_call_id,
-        "name": message.name,
-        "state": TOOL_ERROR if message.status == "error" else TOOL_DONE,
-        "output": output,
-    }
+    return ToolEvent(
+        id=message.tool_call_id,
+        name=message.name,
+        state="error" if message.status == "error" else "done",
+        output=output,
+    )
 
 
 def _looks_like_an_answer(text: str) -> bool:

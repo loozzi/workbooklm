@@ -15,6 +15,7 @@ from agents.citations import NumberedSource
 from agents.stream import FLUSH_CHARS, StreamTranslator
 from rag.generation.prompts import NO_CONTEXT_ANSWER
 from rag.schemas import Chunk, ScoredChunk
+from services.chat_events import to_wire
 
 SUBAGENT_NS = ("tools:0b9e1ad8-856c-7ddd-6bdd-b5f637882da9",)
 ANSWER = (
@@ -67,7 +68,7 @@ def search_result(*indexes: int, ns=()) -> dict:
 def run(*parts: dict) -> tuple[StreamTranslator, list[tuple[str, dict]]]:
     translator = StreamTranslator()
     events = [event for p in parts for event in translator.feed(p)]
-    return translator, events + translator.finish()
+    return translator, [to_wire(event) for event in events + translator.finish()]
 
 
 def tokens(events) -> str:
@@ -103,8 +104,8 @@ def test_a_long_answer_streams_live_once_it_is_known_to_be_one():
     for p in (tool_call("t1"), search_result(1)):
         translator.feed(p)
 
-    first = translator.feed(text("t2", "x" * FLUSH_CHARS))
-    second = translator.feed(text("t2", " and then"))
+    first = [to_wire(event) for event in translator.feed(text("t2", "x" * FLUSH_CHARS))]
+    second = [to_wire(event) for event in translator.feed(text("t2", " and then"))]
 
     assert [name for name, _ in first] == ["status", "token"]
     assert second == [("token", {"text": " and then"})]
@@ -161,7 +162,7 @@ def test_sources_are_collected_from_every_namespace_once_per_index():
     assert [s.chunk.chunk_index for s in translator.sources] == [1, 2, 3]
 
 
-def test_a_subagents_text_stays_internal_and_task_announces_delegation():
+def test_a_subagents_text_stays_internal():
     _, events = run(
         tool_call("t1", name="task"),
         search_result(1, ns=SUBAGENT_NS),
@@ -170,8 +171,7 @@ def test_a_subagents_text_stays_internal_and_task_announces_delegation():
         text("t2", "Final [1]."),
     )
 
-    assert events[0] == ("status", {"stage": "delegating"})
-    assert events[1] == ("tool", {"id": "call-t1", "name": "task", "state": "running"})
+    assert events[0] == ("tool", {"id": "call-t1", "name": "task", "state": "running"})
     assert tokens(events) == "Final [1]."
 
 
@@ -185,7 +185,9 @@ def test_the_tools_custom_part_becomes_a_searching_status_and_a_running_tool():
     translator = StreamTranslator()
     announced = {"stage": "searching", "query": "what is RRF?", "top_k": 5, "tool_call_id": "c1"}
 
-    assert translator.feed({"type": "custom", "ns": (), "data": announced}) == [
+    events = translator.feed({"type": "custom", "ns": (), "data": announced})
+
+    assert [to_wire(event) for event in events] == [
         ("status", {"stage": "searching", "query": "what is RRF?"}),
         (
             "tool",

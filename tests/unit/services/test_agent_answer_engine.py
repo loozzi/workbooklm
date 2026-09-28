@@ -24,6 +24,7 @@ from rag.generation.prompts import NO_CONTEXT_ANSWER
 from rag.schemas import ChatTurn, Chunk, RetrievalResult, ScoredChunk, StageTimings
 from services.agent_answers import AgentAnswerEngine
 from services.chat_answers import AnswerRun
+from services.chat_events import to_wire
 
 NOTEBOOK = uuid.UUID("11111111-1111-1111-1111-111111111111")
 SOURCE = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
@@ -163,7 +164,8 @@ def engine(model, pipeline, embedder=None, verify=True, **agent) -> AgentAnswerE
 
 
 async def collect(engine_, question="What is RRF?", **kwargs) -> list[tuple[str, dict]]:
-    return [event async for event in engine_.answer(question, notebook_id=NOTEBOOK, **kwargs)]
+    events = engine_.answer(question, notebook_id=NOTEBOOK, **kwargs)
+    return [to_wire(event) async for event in events]
 
 
 def tokens(events) -> str:

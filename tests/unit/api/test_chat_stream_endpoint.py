@@ -23,7 +23,9 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from config import Settings
+from rag.schemas import CitationEvent, StatusEvent, StatusStage, TokenEvent
 from services.chat_answers import AnswerEngineProtocol
+from services.chat_events import EngineEvent
 
 OWNER = "gateway-owner@example.com"
 STRANGER = "gateway-stranger@example.com"
@@ -40,23 +42,23 @@ class ScriptedEngine(AnswerEngineProtocol):
         self.produced = 0
         self.options: dict[str, object] = {}
 
-    async def answer(self, question: str, **options: object) -> AsyncIterator[tuple[str, dict]]:
+    async def answer(self, question: str, **options: object) -> AsyncIterator[EngineEvent]:
         self.options = options
-        yield "status", {"stage": "retrieving"}
+        yield StatusEvent(stage=StatusStage.RETRIEVING)
         for index, token in enumerate(self.tokens):
             if self.gate is not None and index == 1:
                 self.at_gate.set()
                 await self.gate.wait()
             self.produced += 1
-            yield "token", {"text": token}
-        yield "citation", {
-            "index": 1,
-            "claim": "A claim",
-            "source_chunk_ids": [str(uuid.uuid4())],
-            "source_ids": [str(uuid.uuid4())],
-            "confidence": 0.9,
-            "verified": True,
-        }
+            yield TokenEvent(text=token)
+        yield CitationEvent(
+            index=1,
+            claim="A claim",
+            source_chunk_ids=[uuid.uuid4()],
+            source_ids=[uuid.uuid4()],
+            confidence=0.9,
+            verified=True,
+        )
         self.finished.set()
 
 
@@ -612,7 +614,7 @@ async def test_a_hanging_titler_does_not_hold_back_done(
 class BrokenEngine(AnswerEngineProtocol):
     """Fails before its first token, the way a provider outage does."""
 
-    async def answer(self, question: str, **_: object) -> AsyncIterator[tuple[str, dict]]:
+    async def answer(self, question: str, **_: object) -> AsyncIterator[EngineEvent]:
         raise RuntimeError("provider down")
         yield  # pragma: no cover - makes this an async generator
 

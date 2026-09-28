@@ -20,6 +20,7 @@ from langchain_core.messages import AIMessageChunk
 from config import AuthSettings, InferenceSettings, LLMSettings, Settings
 from rag.schemas import ChatTurn, Chunk, ScoredChunk
 from services.chat_answers import AnswerRun
+from services.chat_events import to_wire
 from services.rag_answers import RagAnswerEngine, generation_config, retrieval_config
 
 NOTEBOOK = uuid.UUID("11111111-1111-1111-1111-111111111111")
@@ -99,7 +100,8 @@ def engine(chat_model, store, config=None) -> RagAnswerEngine:
 
 
 async def collect(engine, question: str, **kwargs) -> list[tuple[str, dict]]:
-    return [event async for event in engine.answer(question, notebook_id=NOTEBOOK, **kwargs)]
+    events = engine.answer(question, notebook_id=NOTEBOOK, **kwargs)
+    return [to_wire(event) async for event in events]
 
 
 # ── the config mapping ───────────────────────────────────────────────────────
@@ -126,11 +128,11 @@ async def test_an_answer_is_retrieving_then_generating_then_citations():
     assert names[0] == "status"
     assert events[0][1] == {"stage": "retrieving"}
     assert "token" in names
-    # Citations go out pending the moment the text is done; `status: verifying` is the
+    # Citations go out pending the moment the text is done; `text_done` is the
     # producer's cue to persist, and each score follows as a second `citation`.
-    assert names[-3:] == ["citation", "status", "citation"]
+    assert names[-4:] == ["citation", "text_done", "status", "citation"]
     assert events[-2][1] == {"stage": "verifying"}
-    assert events[-3][1]["pending"] is True
+    assert events[-4][1]["pending"] is True
     # The engine never ends a thread: done belongs to the producer, error to the runner.
     assert "done" not in names and "error" not in names
 
@@ -157,7 +159,7 @@ async def test_a_notebook_with_nothing_indexed_abstains_without_calling_the_mode
     events = await collect(engine(model, FakeVectorStore([])), "why?")
 
     assert model.prompts == []
-    assert [name for name, _ in events] == ["status", "status", "token"]
+    assert [name for name, _ in events] == ["status", "status", "token", "text_done"]
 
 
 # ── what reaches retrieval ───────────────────────────────────────────────────
@@ -178,7 +180,7 @@ async def test_no_sources_selected_returns_nothing_without_searching_at_all():
     events = await collect(engine(FakeChatModel("x"), store), "why?", source_ids=[])
 
     assert store.searches == []
-    assert [name for name, _ in events] == ["status", "status", "token"]
+    assert [name for name, _ in events] == ["status", "status", "token", "text_done"]
 
 
 async def test_the_retrieved_chunks_snapshot_reaches_the_run_and_not_the_wire():

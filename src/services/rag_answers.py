@@ -27,18 +27,17 @@ from rag.retrieval.vector_store import VectorStore
 from rag.schemas import (
     AnswerStreamEvent,
     ChatTurn,
-    CitationEvent,
     GenerationConfig,
     RetrievalConfig,
     RetrievalResult,
     ScoredChunk,
     StatusEvent,
     StatusStage,
+    TextDoneEvent,
     TokenEvent,
 )
 from services.answer_timings import AnswerTimings, elapsed_ms
 from services.chat_answers import AnswerRun
-from services.chat_stream import EVENT_STATUS
 from services.llm.client import LLMClient
 from services.llm.embeddings import MeteredEmbeddingService
 from services.llm.schemas import Operation
@@ -157,8 +156,8 @@ class RagAnswerEngine(ModelAnswerEngine):
         source_ids: Sequence[uuid.UUID] | None = None,
         run: AnswerRun | None = None,
         **_: object,
-    ) -> AsyncIterator[tuple[str, dict]]:
-        """One answer as wire events: `status`, `token`s, then a `citation` per marker."""
+    ) -> AsyncIterator[AnswerStreamEvent]:
+        """One answer: `status`, `token`s, a `citation` per marker, `text_done`, scores."""
         if notebook_id is None:
             raise ValueError("RagAnswerEngine.answer requires a notebook_id")
 
@@ -167,7 +166,7 @@ class RagAnswerEngine(ModelAnswerEngine):
         llm = self._client(notebook_id, usage)
         turns = list(history)
 
-        yield EVENT_STATUS, {"stage": "retrieving"}
+        yield StatusEvent(stage=StatusStage.RETRIEVING)
         started = time.perf_counter()
         result = await self._retrieve(
             llm,
@@ -186,7 +185,7 @@ class RagAnswerEngine(ModelAnswerEngine):
         async for event in _timed_generation(
             generation.astream_answer(question, result.chunks, turns), timings
         ):
-            yield _to_wire(event)
+            yield event
 
     async def _retrieve(
         self,
@@ -226,26 +225,17 @@ async def _timed_generation(
 ) -> AsyncIterator[AnswerStreamEvent]:
     """Pass generation's events through, reading its stage boundaries off them."""
     started = time.perf_counter()
-    text_done = False
     verifying_since: float | None = None
     async for event in events:
         if isinstance(event, TokenEvent) and timings.first_token_ms is None:
             timings.first_token_ms = elapsed_ms(started)
-        elif isinstance(event, CitationEvent) and not text_done:
-            text_done = True
+        elif isinstance(event, TextDoneEvent):
             timings.generate_ms = elapsed_ms(started)
         elif isinstance(event, StatusEvent) and event.stage == StatusStage.VERIFYING:
             verifying_since = time.perf_counter()
         yield event
-    if not text_done:
-        timings.generate_ms = elapsed_ms(started)
     if verifying_since is not None:
         timings.verify_ms = elapsed_ms(verifying_since)
-
-
-def _to_wire(event: AnswerStreamEvent) -> tuple[str, dict]:
-    """A `rag/` event as the (name, payload) pair the stream publishes (§7.2)."""
-    return event.type, event.model_dump(mode="json", exclude={"type"})
 
 
 def snapshot(chunks: Sequence[ScoredChunk]) -> list[dict]:

@@ -13,27 +13,25 @@ from openinference.semconv.trace import SpanAttributes
 from common.tracing import SpanHandle, current_span
 from models.chat import ChatMessage, ChatSession
 from rag.generation.titler import fallback_title
-from rag.schemas import Citation, StatusStage
+from rag.schemas import CitationEvent, StatusEvent, StatusStage, TextDoneEvent, TokenEvent
 from repo.chat import ChatRepository, CitationDraft
 from services.answer_timings import AnswerTimings, elapsed_ms
-from services.chat_runner import StopSignal
-from services.chat_stream import (
-    EVENT_ANSWERED,
-    EVENT_CITATION,
-    EVENT_DONE,
-    EVENT_STATUS,
-    EVENT_TITLE,
-    EVENT_TOKEN,
-    EVENT_TOOL,
+from services.chat_events import (
+    AnsweredEvent,
+    ChatEvent,
+    DoneEvent,
+    EngineEvent,
+    TitleEvent,
+    ToolEvent,
+    to_wire,
 )
+from services.chat_runner import StopSignal
 from services.ledger import SessionFactory, best_effort, record_usage
 from services.llm.usage import ListUsageSink, UsageSink
 
 log = structlog.get_logger(__name__)
 
 TITLE_WAIT_SECONDS = 10.0
-
-Event = tuple[str, dict]
 
 
 @dataclass
@@ -48,7 +46,9 @@ class AnswerRun:
 class AnswerEngineProtocol(Protocol):
     """Produces one answer as a stream of events."""
 
-    def answer(self, question: str, **kwargs: object) -> AsyncIterator[Event]: ...
+    # The engine yields `text_done` once the text and its citations are final; the answer
+    # is saved there, so only citation scores may follow. Without it, the end saves it.
+    def answer(self, question: str, **kwargs: object) -> AsyncIterator[EngineEvent]: ...
 
 
 class SessionTitlerProtocol(Protocol):
@@ -83,15 +83,57 @@ class TruncatingTitler:
 class PlaceholderAnswerEngine(TruncatingTitler):
     """A stand-in that echoes the question back, one word at a time."""
 
-    async def answer(self, question: str, **_: object) -> AsyncIterator[Event]:
-        yield EVENT_STATUS, {"stage": "generating"}
+    async def answer(self, question: str, **_: object) -> AsyncIterator[EngineEvent]:
+        yield StatusEvent(stage=StatusStage.GENERATING)
         for word in f"You asked: {question}".split():
-            yield EVENT_TOKEN, {"text": f"{word} "}
+            yield TokenEvent(text=f"{word} ")
+
+
+@dataclass
+class AnswerDraft:
+    """What an engine's events add up to: text, citations, their scores, tool calls."""
+
+    citations: dict[int, CitationDraft] = field(default_factory=dict)
+    verdicts: dict[int, tuple[float, bool]] = field(default_factory=dict)
+    _text: list[str] = field(default_factory=list)
+    _tool_calls: dict[str, dict] = field(default_factory=dict)
+
+    @property
+    def text(self) -> str:
+        return "".join(self._text).strip()
+
+    def apply(self, event: EngineEvent) -> None:
+        if isinstance(event, TokenEvent):
+            self._text.append(event.text)
+        elif isinstance(event, CitationEvent):
+            draft = CitationDraft.of(event)
+            if draft.ordinal in self.citations:  # the scored copy of a pending citation
+                self.verdicts[draft.ordinal] = (draft.confidence, draft.verified)
+            else:
+                self.citations[draft.ordinal] = draft
+        elif isinstance(event, ToolEvent):
+            self._record_tool(to_wire(event)[1])
+
+    def _record_tool(self, data: dict) -> None:
+        """Merge one `tool` event into its call's entry; a finished call stays finished."""
+        previous = self._tool_calls.get(data["id"], {})
+        merged = {**previous, **data}
+        if previous.get("state", "running") != "running":
+            merged["state"] = previous["state"]
+        self._tool_calls[data["id"]] = merged
+
+    def tool_calls(self) -> list[dict] | None:
+        """The calls to store: one still running when the answer ended was stopped."""
+        calls = [
+            {**call, "state": "stopped"} if call.get("state") == "running" else call
+            for call in self._tool_calls.values()
+        ]
+        return calls or None
 
 
 @dataclass(kw_only=True)
 class AnswerJob:
-    """One question's run: the engine's events, then `answered`, `suggestions` and `done`."""
+    """One question's run: the engine's events, with `answered` and `title`, then `done`."""
 
     # A failure before `answered` propagates (the runner turns it into `error`); after it,
     # the answer is saved, so the run still ends in `done`.
@@ -108,15 +150,12 @@ class AnswerJob:
     user_id: uuid.UUID | None = None
 
     run: AnswerRun = field(default_factory=AnswerRun, init=False)
+    draft: AnswerDraft = field(default_factory=AnswerDraft, init=False)
     answer_id: uuid.UUID | None = field(default=None, init=False)
     stopped: bool = field(default=False, init=False)
-    _text: list[str] = field(default_factory=list, init=False)
-    _citations: dict[int, CitationDraft] = field(default_factory=dict, init=False)
-    _verdicts: dict[int, tuple[float, bool]] = field(default_factory=dict, init=False)
-    _tool_calls: dict[str, dict] = field(default_factory=dict, init=False)
     _title_task: asyncio.Task[str] | None = field(default=None, init=False)
 
-    async def __call__(self, stop: StopSignal) -> AsyncIterator[Event]:
+    async def __call__(self, stop: StopSignal) -> AsyncIterator[ChatEvent]:
         started = time.perf_counter()
         span = current_span()
         span.set(
@@ -155,37 +194,29 @@ class AnswerJob:
 
     async def _stream(
         self, stop: StopSignal, started: float, span: SpanHandle
-    ) -> AsyncIterator[Event]:
-        """The engine's events, with `answered` inserted once the answer is saved."""
+    ) -> AsyncIterator[ChatEvent]:
+        """The engine's events, with `answered` in place of `text_done`."""
         history_started = time.perf_counter()
         async with self.session_factory() as session:
             history = await ChatRepository(session).conversation(self.session_id, self.message_id)
         self.run.timings.history_ms = elapsed_ms(history_started)
 
-        async for name, data in self.engine.answer(
+        async for event in self.engine.answer(
             self.question,
             notebook_id=self.notebook_id,
             history=history,
             source_ids=self.source_ids,
             run=self.run,
         ):
-            if name == EVENT_TOKEN:
-                self._text.append(str(data.get("text", "")))
-                if self.run.timings.ttft_ms is None:
-                    self.run.timings.ttft_ms = elapsed_ms(started)
-            elif name == EVENT_CITATION:
-                draft = CitationDraft.of(Citation.model_validate(data))
-                if draft.ordinal in self._citations:  # the scored copy of a pending citation
-                    self._verdicts[draft.ordinal] = (draft.confidence, draft.verified)
-                else:
-                    self._citations[draft.ordinal] = draft
-            elif name == EVENT_TOOL:
-                self._record_tool(data)
-            elif name == EVENT_STATUS and data.get("stage") == StatusStage.VERIFYING:
-                # The text is final: save it now so scores never hold up `answered`.
-                for event in await self._persist(stop, span):
-                    yield event
-            yield name, data
+            self.draft.apply(event)
+            if isinstance(event, TokenEvent) and self.run.timings.ttft_ms is None:
+                self.run.timings.ttft_ms = elapsed_ms(started)
+            if isinstance(event, TextDoneEvent):
+                # Saved before the scores, so they never hold up `answered`.
+                for saved in await self._persist(stop, span):
+                    yield saved
+            else:
+                yield event
             if stop.requested:
                 break
 
@@ -193,28 +224,12 @@ class AnswerJob:
             for event in await self._persist(stop, span):
                 yield event
 
-    def _record_tool(self, data: dict) -> None:
-        """Merge one `tool` event into its call's entry; a finished call stays finished."""
-        previous = self._tool_calls.get(data["id"], {})
-        merged = {**previous, **data}
-        if previous.get("state", "running") != "running":
-            merged["state"] = previous["state"]
-        self._tool_calls[data["id"]] = merged
-
-    def _saved_tool_calls(self) -> list[dict] | None:
-        """The calls to store: one still running when the answer ended was stopped."""
-        calls = [
-            {**call, "state": "stopped"} if call.get("state") == "running" else call
-            for call in self._tool_calls.values()
-        ]
-        return calls or None
-
-    async def _persist(self, stop: StopSignal, span: SpanHandle) -> list[Event]:
+    async def _persist(self, stop: StopSignal, span: SpanHandle) -> list[ChatEvent]:
         """Save the answer as it stands; return `answered` (and `title`) to announce it."""
         if self.answer_id is not None:
             return []
         started = time.perf_counter()
-        text = "".join(self._text).strip()
+        text = self.draft.text
         span.set(**{SpanAttributes.OUTPUT_VALUE: text})
         title = None
         if self._title_task is not None:
@@ -229,9 +244,9 @@ class AnswerJob:
                 await session.get(ChatMessage, self.message_id),
                 text,
                 model_name=self.model_name,
-                citations=list(self._citations.values()),
+                citations=list(self.draft.citations.values()),
                 retrieved_chunks=self.run.retrieved_chunks,
-                tool_calls=self._saved_tool_calls(),
+                tool_calls=self.draft.tool_calls(),
                 stopped=self.stopped,
             )
             if chat_session.title is not None:
@@ -242,22 +257,23 @@ class AnswerJob:
             self.answer_id = answer.id
         self.run.timings.persist_ms = elapsed_ms(started)
 
-        ids = {"session_id": str(self.session_id), "answer_id": str(self.answer_id)}
-        events: list[Event] = [(EVENT_ANSWERED, ids)]
+        events: list[ChatEvent] = [
+            AnsweredEvent(session_id=self.session_id, answer_id=self.answer_id)
+        ]
         if title is not None:
-            events.append((EVENT_TITLE, {"session_id": ids["session_id"], "title": title}))
+            events.append(TitleEvent(session_id=self.session_id, title=title))
         return events
 
-    async def _finish(self, started: float, span: SpanHandle) -> AsyncIterator[Event]:
+    async def _finish(self, started: float, span: SpanHandle) -> AsyncIterator[ChatEvent]:
         """Late citation scores and the usage ledger, then `done`."""
-        ids = {"session_id": str(self.session_id), "answer_id": str(self.answer_id)}
-        if self._verdicts:
+        verdicts = self.draft.verdicts
+        if verdicts:
             await best_effort(
                 self.session_factory,
-                lambda s: ChatRepository(s).record_verdicts(self.answer_id, self._verdicts),
+                lambda s: ChatRepository(s).record_verdicts(self.answer_id, verdicts),
                 "chat.citation.verdicts_write_failed",
-                citations=len(self._verdicts),
-                answer_id=ids["answer_id"],
+                citations=len(verdicts),
+                answer_id=str(self.answer_id),
             )
 
         await record_usage(
@@ -268,13 +284,14 @@ class AnswerJob:
             answer_id=self.answer_id,
         )
         self._report(started, span, "stopped" if self.stopped else "answered")
-        yield EVENT_DONE, {
-            **ids,
-            "generation_time_ms": int(round(self.run.timings.total_ms, 1)),
-            "model_name": self.model_name,
-            "chunks_used_count": len(self.run.retrieved_chunks or []),
-            "stopped": self.stopped,
-        }
+        yield DoneEvent(
+            session_id=self.session_id,
+            answer_id=self.answer_id,
+            generation_time_ms=int(round(self.run.timings.total_ms, 1)),
+            model_name=self.model_name,
+            chunks_used_count=len(self.run.retrieved_chunks or []),
+            stopped=self.stopped,
+        )
 
     def _report(self, started: float, span: SpanHandle, outcome: str) -> None:
         """Close the clock and publish the breakdown: one log line, and the root span."""

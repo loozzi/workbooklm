@@ -24,6 +24,7 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from config import Settings
+from rag.schemas import TokenEvent
 
 OWNER = "retry-owner@example.com"
 STRANGER = "retry-stranger@example.com"
@@ -37,11 +38,11 @@ class CountingEngine:
         self.histories: list[list[tuple[str, str]]] = []
         self.done = asyncio.Event()
 
-    async def answer(self, question: str, **options: object) -> AsyncIterator[tuple[str, dict]]:
+    async def answer(self, question: str, **options: object) -> AsyncIterator[TokenEvent]:
         self.calls += 1
         history = options.get("history") or []
         self.histories.append([(turn.role, turn.content) for turn in history])
-        yield "token", {"text": f"answer {self.calls}"}
+        yield TokenEvent(text=f"answer {self.calls}")
         self.done.set()
 
     async def title(self, question: str, **_: object) -> str:
@@ -246,9 +247,9 @@ async def test_a_second_run_on_a_busy_session_is_refused(gateway, answer_engine)
 
     gate = asyncio.Event()
 
-    async def slow_answer(question: str, **_: object) -> AsyncIterator[tuple[str, dict]]:
+    async def slow_answer(question: str, **_: object) -> AsyncIterator[TokenEvent]:
         await gate.wait()
-        yield "token", {"text": "late"}
+        yield TokenEvent(text="late")
 
     answer_engine.answer = slow_answer  # type: ignore[method-assign]
     first = await retry(gateway, rows[0]["id"])

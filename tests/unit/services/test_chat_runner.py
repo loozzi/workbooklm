@@ -14,6 +14,8 @@ from collections.abc import AsyncIterator
 
 import pytest
 
+from rag.schemas import StatusEvent, StatusStage, TokenEvent
+from services.chat_events import ChatEvent, DoneEvent
 from services.chat_runner import ChatRunner
 
 
@@ -43,10 +45,21 @@ async def runner(stream: FakeStream) -> AsyncIterator[ChatRunner]:
     await chat_runner.shutdown()
 
 
-async def an_answer(stop) -> AsyncIterator[tuple[str, dict]]:
-    yield "status", {"stage": "generating"}
-    yield "token", {"text": "hello"}
-    yield "done", {"message_id": str(uuid.uuid4())}
+def done(*, stopped: bool = False) -> DoneEvent:
+    return DoneEvent(
+        session_id=uuid.uuid4(),
+        answer_id=uuid.uuid4(),
+        generation_time_ms=0,
+        model_name=None,
+        chunks_used_count=0,
+        stopped=stopped,
+    )
+
+
+async def an_answer(stop) -> AsyncIterator[ChatEvent]:
+    yield StatusEvent(stage=StatusStage.GENERATING)
+    yield TokenEvent(text="hello")
+    yield done()
 
 
 @pytest.mark.asyncio
@@ -78,8 +91,8 @@ async def test_a_crashing_producer_still_ends_the_thread(
 ) -> None:
     """A client parked on the stream must never wait forever for an answer that died."""
 
-    async def explodes(stop) -> AsyncIterator[tuple[str, dict]]:
-        yield "token", {"text": "half an ans"}
+    async def explodes(stop) -> AsyncIterator[ChatEvent]:
+        yield TokenEvent(text="half an ans")
         raise RuntimeError("the model hung up")
 
     thread_id = uuid.uuid4()
@@ -96,8 +109,8 @@ async def test_a_producer_that_just_stops_is_reported_as_an_error(
 ) -> None:
     """Ending without `done` is a bug in the producer, not a silently fine outcome."""
 
-    async def forgets_to_finish(stop) -> AsyncIterator[tuple[str, dict]]:
-        yield "token", {"text": "..."}
+    async def forgets_to_finish(stop) -> AsyncIterator[ChatEvent]:
+        yield TokenEvent(text="...")
 
     thread_id = uuid.uuid4()
     await runner.start(thread_id, forgets_to_finish)
@@ -113,11 +126,11 @@ async def test_shutdown_cancels_a_run_in_flight_and_waits_for_it(
     """The other leak: a task still pending when the process goes down."""
     started = asyncio.Event()
 
-    async def never_finishes(stop) -> AsyncIterator[tuple[str, dict]]:
-        yield "token", {"text": "first"}
+    async def never_finishes(stop) -> AsyncIterator[ChatEvent]:
+        yield TokenEvent(text="first")
         started.set()
         await asyncio.sleep(3600)
-        yield "done", {}
+        yield done()
 
     thread_id = uuid.uuid4()
     await runner.start(thread_id, never_finishes)
@@ -154,9 +167,9 @@ async def test_starting_the_same_thread_twice_is_refused(runner: ChatRunner) -> 
     """Two runs on one thread would interleave their tokens into one unreadable answer."""
     thread_id = uuid.uuid4()
 
-    async def slow(stop) -> AsyncIterator[tuple[str, dict]]:
+    async def slow(stop) -> AsyncIterator[ChatEvent]:
         await asyncio.sleep(3600)
-        yield "done", {}
+        yield done()
 
     await runner.start(thread_id, slow)
 
@@ -177,10 +190,10 @@ async def test_drain_lets_a_nearly_finished_run_land(
 ) -> None:
     """A deploy should not kill an answer that was one token from done."""
 
-    async def almost_done(stop) -> AsyncIterator[tuple[str, dict]]:
-        yield "token", {"text": "last"}
+    async def almost_done(stop) -> AsyncIterator[ChatEvent]:
+        yield TokenEvent(text="last")
         await asyncio.sleep(0.05)
-        yield "done", {"message_id": str(uuid.uuid4())}
+        yield done()
 
     thread_id = uuid.uuid4()
     await runner.start(thread_id, almost_done)
@@ -197,8 +210,8 @@ async def test_drain_gives_up_on_a_run_that_will_not_end(
 ) -> None:
     """The grace period is bounded: a hung run must not hold the process open."""
 
-    async def never_ends(stop) -> AsyncIterator[tuple[str, dict]]:
-        yield "token", {"text": "..."}
+    async def never_ends(stop) -> AsyncIterator[ChatEvent]:
+        yield TokenEvent(text="...")
         await asyncio.sleep(3600)
 
     thread_id = uuid.uuid4()
@@ -221,12 +234,12 @@ async def test_a_stop_request_reaches_the_producer(
     """
     seen_stop = asyncio.Event()
 
-    async def watches_the_signal(stop) -> AsyncIterator[tuple[str, dict]]:
-        yield "token", {"text": "one"}
+    async def watches_the_signal(stop) -> AsyncIterator[ChatEvent]:
+        yield TokenEvent(text="one")
         while not stop.requested:
             await asyncio.sleep(0.01)
         seen_stop.set()
-        yield "done", {"stopped": True}
+        yield done(stopped=True)
 
     thread_id = uuid.uuid4()
     await runner.start(thread_id, watches_the_signal)
@@ -245,8 +258,8 @@ async def test_a_producer_that_ignores_the_stop_is_cancelled(
 ) -> None:
     """The fallback: Stop has to stop, even a producer parked on a slow provider call."""
 
-    async def ignores_it(stop) -> AsyncIterator[tuple[str, dict]]:
-        yield "token", {"text": "one"}
+    async def ignores_it(stop) -> AsyncIterator[ChatEvent]:
+        yield TokenEvent(text="one")
         await asyncio.sleep(3600)
 
     thread_id = uuid.uuid4()

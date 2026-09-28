@@ -6,16 +6,9 @@ from dataclasses import dataclass
 
 from redis.asyncio import Redis
 
-EVENT_TOKEN = "token"
-EVENT_CITATION = "citation"
-EVENT_STATUS = "status"
-EVENT_TOOL = "tool"
-EVENT_DONE = "done"
-EVENT_ERROR = "error"
-EVENT_TITLE = "title"
-EVENT_ANSWERED = "answered"
+from services.chat_events import TERMINAL
 
-TERMINAL_EVENTS = frozenset({EVENT_DONE, EVENT_ERROR})
+TERMINAL_EVENTS = frozenset(event.model_fields["type"].default for event in TERMINAL)
 
 
 @dataclass(frozen=True, slots=True)

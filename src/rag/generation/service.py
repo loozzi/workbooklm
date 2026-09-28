@@ -29,13 +29,13 @@ from rag.schemas import (
     ScoredChunk,
     StatusEvent,
     StatusStage,
+    TextDoneEvent,
     TokenEvent,
 )
 from rag.tokens import encoding as _encoding
 from services.llm.client import LLMClient
 
 log = structlog.get_logger(__name__)
-
 
 
 class GenerationService:
@@ -58,12 +58,13 @@ class GenerationService:
         history: Sequence[ChatTurn] | None = None,
         config: GenerationConfig | None = None,
     ) -> AsyncIterator[AnswerStreamEvent]:
-        """Stream one answer: `status`, `token`s, a `citation` per marker, then scores."""
+        """Stream one answer: `status`, `token`s, a `citation` per marker, `text_done`, scores."""
         resolved = config or self._config
 
         if not chunks:
             yield StatusEvent(stage=StatusStage.GENERATING)
             yield TokenEvent(text=NO_CONTEXT_ANSWER)
+            yield TextDoneEvent()
             return
 
         context = self._fit(chunks, resolved)
@@ -91,12 +92,10 @@ class GenerationService:
             answer_text = "".join(pieces)
             claims = claims_by_marker(answer_text)
             citations = extract_citations(answer_text, sources, claims)
-            if not citations:
-                return
-
             for citation in citations:
                 yield CitationEvent.of(citation, pending=verification is not None)
-            if verification is None:
+            yield TextDoneEvent()
+            if not citations or verification is None:
                 return
 
             yield StatusEvent(stage=StatusStage.VERIFYING)

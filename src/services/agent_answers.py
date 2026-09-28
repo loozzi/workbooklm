@@ -17,9 +17,17 @@ from agents.stream import StreamTranslator
 from common.tracing import operation_span
 from rag.generation.citations import claims_by_marker, extract_citations
 from rag.retrieval.pipeline import RetrievalPipeline
-from rag.schemas import ChatTurn, CitationEvent, ScoredChunk, StatusStage
+from rag.schemas import (
+    ChatTurn,
+    CitationEvent,
+    ScoredChunk,
+    StatusEvent,
+    StatusStage,
+    TextDoneEvent,
+    TokenEvent,
+)
 from services.chat_answers import AnswerRun
-from services.chat_stream import EVENT_CITATION, EVENT_STATUS, EVENT_TOKEN
+from services.chat_events import EngineEvent
 from services.llm.callbacks import UsageCallbackHandler
 from services.llm.usage import UsageSink
 from services.rag_answers import ModelAnswerEngine, _retrieval_attributes, snapshot
@@ -43,8 +51,8 @@ class AgentAnswerEngine(ModelAnswerEngine):
         source_ids: Sequence[uuid.UUID] | None = None,
         run: AnswerRun | None = None,
         **_: object,
-    ) -> AsyncIterator[tuple[str, dict]]:
-        """One answer as wire events: `status`es, `token`s, then a `citation` per marker."""
+    ) -> AsyncIterator[EngineEvent]:
+        """One answer: `status`es, `tool`s, `token`s, a `citation` per marker, `text_done`."""
         if notebook_id is None:
             raise ValueError("AgentAnswerEngine.answer requires a notebook_id")
 
@@ -83,8 +91,8 @@ class AgentAnswerEngine(ModelAnswerEngine):
             version="v2",
         ):
             for event in translator.feed(part):
-                if event[0] == EVENT_TOKEN:
-                    pieces.append(event[1]["text"])
+                if isinstance(event, TokenEvent):
+                    pieces.append(event.text)
                 yield event
         for event in translator.finish():
             yield event
@@ -100,26 +108,25 @@ class AgentAnswerEngine(ModelAnswerEngine):
         sources: Sequence[ScoredChunk],
         notebook_id: uuid.UUID,
         usage: UsageSink,
-    ) -> AsyncIterator[tuple[str, dict]]:
-        """A pending `citation` per marker the answer used, then each one scored."""
+    ) -> AsyncIterator[EngineEvent]:
+        """A pending `citation` per marker the answer used, `text_done`, then the scores."""
         claims = claims_by_marker(text)
         citations = extract_citations(text, [scored.chunk for scored in sources], claims)
-        if not citations:
-            return
         verify = self._settings.inference.verify_citations
         for citation in citations:
-            yield EVENT_CITATION, _wire(CitationEvent.of(citation, pending=verify))
-        if not verify:
+            yield CitationEvent.of(citation, pending=verify)
+        yield TextDoneEvent()
+        if not citations or not verify:
             return
 
-        yield EVENT_STATUS, {"stage": StatusStage.VERIFYING.value}
+        yield StatusEvent(stage=StatusStage.VERIFYING)
         # Unlike `GenerationService`, nothing is prefetched while tokens stream: the
         # agent's sources are only final once the run is.
         session = self._verifier(notebook_id, usage).session(sources)
         try:
             async with aclosing(session.scores(citations, claims)) as scores:
                 async for verified in scores:
-                    yield EVENT_CITATION, _wire(CitationEvent.of(verified))
+                    yield CitationEvent.of(verified)
         finally:
             await session.aclose()
 
@@ -144,18 +151,17 @@ class AgentAnswerEngine(ModelAnswerEngine):
         # The agent writes standalone queries itself; condensing or rewriting them again
         # would only spend LLM calls.
         config = self._retrieval_config.model_copy(
-            update={
-                "rewrite_strategy": "none", 
-                "condense_history_max_tokens": 0,
-                }
+            update={"rewrite_strategy": "none", "condense_history_max_tokens": 0}
         )
 
         async def search(query: str, top_k: int) -> Sequence[ScoredChunk]:
-            run_config = config.model_copy(update={
-                "final_top_k": top_k,
-                "dense_top_k": max(top_k, config.dense_top_k),
-                "sparse_top_k": max(top_k, config.sparse_top_k),
-            })
+            run_config = config.model_copy(
+                update={
+                    "final_top_k": top_k,
+                    "dense_top_k": max(top_k, config.dense_top_k),
+                    "sparse_top_k": max(top_k, config.sparse_top_k),
+                }
+            )
             with operation_span(
                 "retrieve",
                 kind=OpenInferenceSpanKindValues.RETRIEVER,
@@ -177,7 +183,3 @@ class AgentAnswerEngine(ModelAnswerEngine):
             embedding_dimension=self._settings.embedding.dimensions,
             sparse_encoder=self._sparse_encoder,
         )
-
-
-def _wire(event: CitationEvent) -> dict:
-    return event.model_dump(mode="json", exclude={"type"})

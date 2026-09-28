@@ -25,6 +25,7 @@ from rag.schemas import (
     ScoredChunk,
     StatusEvent,
     StatusStage,
+    TextDoneEvent,
     TokenEvent,
 )
 
@@ -254,17 +255,17 @@ async def test_citations_go_out_pending_then_each_is_scored():
     tail = events[[isinstance(e, TokenEvent) for e in events].index(True) :]
     tail = [e for e in tail if not isinstance(e, TokenEvent)]
 
-    # Both citations first, pending and unscored; then the promise that the text is
-    # final; then the scores, in whatever order they land.
+    # Both citations first, pending and unscored; then `text_done` and `verifying`;
+    # then the scores, in whatever order they land.
     assert [type(e) for e in tail] == [
-        CitationEvent, CitationEvent, StatusEvent, CitationEvent, CitationEvent,
+        CitationEvent, CitationEvent, TextDoneEvent, StatusEvent, CitationEvent, CitationEvent,
     ]
     assert all(e.pending and not e.verified for e in tail[:2])
-    assert tail[2].stage is StatusStage.VERIFYING
-    assert sorted(e.index for e in tail[3:]) == [1, 2]
-    assert not any(e.pending for e in tail[3:])
-    assert all(e.verified for e in tail[3:])
-    assert all(e.confidence == pytest.approx(1.0) for e in tail[3:])
+    assert tail[3].stage is StatusStage.VERIFYING
+    assert sorted(e.index for e in tail[4:]) == [1, 2]
+    assert not any(e.pending for e in tail[4:])
+    assert all(e.verified for e in tail[4:])
+    assert all(e.confidence == pytest.approx(1.0) for e in tail[4:])
 
 
 async def test_embedding_starts_while_the_answer_is_still_streaming():
