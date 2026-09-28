@@ -43,8 +43,8 @@ def scored(chunk_index: int) -> ScoredChunk:
     )
 
 
-def search(query: str, call_id: str = "call-1") -> tuple[str, list[dict]]:
-    return "", [{"name": "search_notebook", "args": {"query": query}, "id": call_id}]
+def search(query: str, call_id: str = "call-1", **args: object) -> tuple[str, list[dict]]:
+    return "", [{"name": "search_notebook", "args": {"query": query, **args}, "id": call_id}]
 
 
 def say(text: str) -> tuple[str, list[dict]]:
@@ -183,7 +183,7 @@ async def test_a_search_then_an_answer_becomes_searching_generating_and_tokens()
     assert statuses[0] == ("status", {"stage": "searching", "query": "reciprocal rank fusion"})
     tools = [payload for name, payload in events if name == "tool"]
     assert [t["state"] for t in tools] == ["running", "running", "done"]
-    assert tools[1]["input"] == {"query": "reciprocal rank fusion"}
+    assert tools[1]["input"] == {"query": "reciprocal rank fusion", "top_k": 5}
     assert len({t["id"] for t in tools}) == 1
     assert tokens(events).strip() == ANSWER
 
@@ -314,3 +314,19 @@ async def test_small_talk_is_answered_without_a_search():
     assert tokens(events).strip() == "Hello! Ask me about your documents."
     assert pipeline.queries == []
     assert not [name for name, _ in events if name in ("tool", "citation")]
+
+
+async def test_the_agents_top_k_sets_how_many_passages_retrieval_returns():
+    model = ScriptedAgentModel(
+        turns=[search("a", "c1", top_k=3), search("b", "c2", top_k=15), say(ANSWER)]
+    )
+    pipeline = FakePipeline([scored(0)], [scored(1)])
+    await collect(engine(model, pipeline))
+
+    small, large = (call["config"] for call in pipeline.calls)
+    assert small.final_top_k == 3
+    # A small k still fuses over the configured candidates, then keeps the top 3.
+    assert (small.dense_top_k, small.sparse_top_k) == (10, 10)
+    assert large.final_top_k == 15
+    # A large one raises the fused list's length, or `final_top_k` would cut short.
+    assert (large.dense_top_k, large.sparse_top_k) == (15, 15)

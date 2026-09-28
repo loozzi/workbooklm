@@ -119,7 +119,7 @@ class StreamTranslator:
                         "id": call_id,
                         "name": SEARCH_TOOL_NAME,
                         "state": TOOL_RUNNING,
-                        "input": {"query": data.get("query")},
+                        "input": {"query": data.get("query"), "top_k": data.get("top_k")},
                     },
                 )
             )

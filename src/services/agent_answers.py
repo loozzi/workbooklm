@@ -144,17 +144,25 @@ class AgentAnswerEngine(ModelAnswerEngine):
         # The agent writes standalone queries itself; condensing or rewriting them again
         # would only spend LLM calls.
         config = self._retrieval_config.model_copy(
-            update={"rewrite_strategy": "none", "condense_history_max_tokens": 0}
+            update={
+                "rewrite_strategy": "none", 
+                "condense_history_max_tokens": 0,
+                }
         )
 
-        async def search(query: str) -> Sequence[ScoredChunk]:
+        async def search(query: str, top_k: int) -> Sequence[ScoredChunk]:
+            run_config = config.model_copy(update={
+                "final_top_k": top_k,
+                "dense_top_k": max(top_k, config.dense_top_k),
+                "sparse_top_k": max(top_k, config.sparse_top_k),
+            })
             with operation_span(
                 "retrieve",
                 kind=OpenInferenceSpanKindValues.RETRIEVER,
                 **{SpanAttributes.INPUT_VALUE: query},
             ) as span:
                 result = await pipeline.aretrieve(
-                    notebook_id, query, config=config, source_ids=source_ids
+                    notebook_id, query, config=run_config, source_ids=source_ids
                 )
                 span.set(**_retrieval_attributes(result))
             return result.chunks

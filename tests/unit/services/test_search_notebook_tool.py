@@ -9,8 +9,10 @@ inside a graph, so the `ToolMessage` checked here is the one the engine will see
 
 import uuid
 
+import pytest
 from langchain.tools import ToolRuntime
 from langchain_core.messages import ToolMessage
+from pydantic import ValidationError
 
 from agents.citations import CitationNumbering, NumberedSource
 from agents.state import AgentContext
@@ -40,17 +42,19 @@ class Run:
     def __init__(self, *results: list[ScoredChunk], max_searches: int = 3) -> None:
         self._results = list(results)
         self.queries: list[str] = []
+        self.top_ks: list[int] = []
         self.written: list[object] = []
         self.context = AgentContext(
             search=self._search,
             numbering=CitationNumbering(max_searches=max_searches, context_token_budget=10_000),
         )
 
-    async def _search(self, query: str) -> list[ScoredChunk]:
+    async def _search(self, query: str, top_k: int) -> list[ScoredChunk]:
         self.queries.append(query)
+        self.top_ks.append(top_k)
         return self._results.pop(0) if self._results else []
 
-    async def call(self, query: str, call_id: str = "call-1") -> ToolMessage:
+    async def call(self, query: str, call_id: str = "call-1", **args: object) -> ToolMessage:
         runtime = ToolRuntime(
             state={},
             context=self.context,
@@ -64,19 +68,21 @@ class Run:
                 "type": "tool_call",
                 "id": call_id,
                 "name": search_notebook.name,
-                "args": {"query": query, "runtime": runtime},
+                "args": {"query": query, "runtime": runtime, **args},
             }
         )
 
 
-def test_the_model_can_set_only_the_query():
+def test_the_model_can_set_only_the_query_and_how_many():
     """Constraint 9: a scope argument would let the model — or an instruction inside a
     source — choose which notebook to read. `tool_call_schema` is what the model is
     bound to; the injected `runtime` is in `args_schema` but never reaches it."""
     schema = search_notebook.tool_call_schema.model_json_schema()
 
-    assert list(schema["properties"]) == ["query"]
+    assert list(schema["properties"]) == ["query", "top_k"]
     assert schema["required"] == ["query"]
+    top_k = schema["properties"]["top_k"]
+    assert (top_k["minimum"], top_k["maximum"], top_k["default"]) == (1, 20, 5)
 
 
 async def test_the_result_carries_numbered_passages_for_the_model_and_sources_for_the_engine():
@@ -108,7 +114,7 @@ async def test_each_search_announces_itself_with_its_query():
     await run.call("what is RRF?")
 
     assert run.written == [
-        {"stage": "searching", "query": "what is RRF?", "tool_call_id": "call-1"}
+        {"stage": "searching", "query": "what is RRF?", "top_k": 5, "tool_call_id": "call-1"}
     ]
 
 
@@ -132,3 +138,13 @@ async def test_past_max_searches_the_tool_answers_without_searching():
     assert refused.artifact == []
     assert run.queries == ["first"]
     assert len(run.written) == 1
+
+
+async def test_top_k_reaches_the_search_and_is_bounded():
+    run = Run([scored(0)])
+
+    await run.call("q", top_k=12)
+    assert run.top_ks == [12]
+
+    with pytest.raises(ValidationError):
+        await run.call("q", top_k=100)

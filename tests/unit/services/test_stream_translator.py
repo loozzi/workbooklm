@@ -183,7 +183,7 @@ def test_other_stream_modes_are_ignored():
 
 def test_the_tools_custom_part_becomes_a_searching_status_and_a_running_tool():
     translator = StreamTranslator()
-    announced = {"stage": "searching", "query": "what is RRF?", "tool_call_id": "c1"}
+    announced = {"stage": "searching", "query": "what is RRF?", "top_k": 5, "tool_call_id": "c1"}
 
     assert translator.feed({"type": "custom", "ns": (), "data": announced}) == [
         ("status", {"stage": "searching", "query": "what is RRF?"}),
@@ -193,7 +193,7 @@ def test_the_tools_custom_part_becomes_a_searching_status_and_a_running_tool():
                 "id": "c1",
                 "name": "search_notebook",
                 "state": "running",
-                "input": {"query": "what is RRF?"},
+                "input": {"query": "what is RRF?", "top_k": 5},
             },
         ),
     ]

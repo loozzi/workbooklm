@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from agents.citations import CitationNumbering
 from rag.schemas import ScoredChunk
 
-NotebookSearch = Callable[[str], Awaitable[Sequence[ScoredChunk]]]
+NotebookSearch = Callable[[str, int], Awaitable[Sequence[ScoredChunk]]]
 
 
 @dataclass(frozen=True)
