@@ -1,7 +1,7 @@
 # /tests/unit/services/test_agent_answer_engine.py
 """`AgentAnswerEngine.answer` over a real Deep Agents graph and a scripted model.
 
-The graph is real — `create_deep_agent`, its middleware, LangGraph's streaming — so
+The graph is real — `create_agent` and LangGraph's streaming — so
 these tests check what unit tests of the translator cannot: that a `ToolMessage` in
 `stream_mode="messages"` still carries its artifact, that the tool's `searching`
 event lands in order with the graph's parts, and that every model turn reaches the

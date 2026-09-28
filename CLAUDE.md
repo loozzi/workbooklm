@@ -24,9 +24,9 @@ WorkbookLM — a NotebookLM-style RAG system. Of the 7-phase roadmap in [README.
   it to a Redis Stream per thread; `services/rag_answers.py` wires retrieval and generation behind
   it, and `api/app.py` falls back to `PlaceholderAnswerEngine` when no chat model can be built.
   A conversation is a tree (D40–D41): retry and edit create branches, `repo/chat.py` walks them.
-  `AgentAnswerEngine` (`services/agent_answers.py`, Deep Agents, retrieval as a tool that reads
-  its scope from the runtime context `AgentContext`, D47 / architecture.md §5.7) is built but
-  not yet selected by `api/app.py`; both engines share `ModelAnswerEngine`. `deepagents`/`langgraph` may be imported only there and under
+  `AgentAnswerEngine` (`services/agent_answers.py`, LangChain `create_agent`, retrieval as a tool that reads
+  its scope from the runtime context `AgentContext`, D47 / architecture.md §5.7) is
+  picked by `chat.engine = "agent"` in `api/app.py`; both engines share `ModelAnswerEngine`. `langgraph` and `langchain.agents` may be imported only there and under
   `agents/`.
 - **API** — auth, `/me`, notebooks, sources (upload + add-url), chunks, chat, usage, `/health`,
   and `/admin/*`. Deep search is not built.

@@ -1,6 +1,6 @@
 # /src/agents/agent.py
 
-from deepagents import create_deep_agent
+from langchain.agents import create_agent
 from langchain_core.language_models import BaseChatModel
 from langgraph.graph.state import CompiledStateGraph
 
@@ -13,7 +13,9 @@ AGENT_NAME = "workbooklm"
 
 def make_agent(chat_model: BaseChatModel) -> CompiledStateGraph:
     """The answer agent, compiled once; each run passes its own `AgentContext`."""
-    return create_deep_agent(
+    # Not `create_deep_agent`: its file-system, todo and `task` tools cost ~2.5k prompt
+    # tokens a turn and invite calls this agent never needs (D47, amended).
+    return create_agent(
         model=chat_model,
         tools=[search_notebook],
         system_prompt=AGENT_SYSTEM_PROMPT,
