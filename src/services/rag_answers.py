@@ -179,7 +179,6 @@ class RagAnswerEngine(ModelAnswerEngine):
         )
         timings.record_retrieval(result.timings, elapsed_ms(started))
         run.retrieved_chunks = snapshot(result.chunks)
-        run.passages = [scored.chunk.text for scored in result.chunks]
 
         generation = GenerationService(
             llm, self._verifier(notebook_id, usage), self._generation_config

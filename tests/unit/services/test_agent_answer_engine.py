@@ -287,7 +287,6 @@ async def test_each_marker_becomes_a_pending_citation_then_a_scored_one():
     assert citations[0]["source_chunk_ids"] == [str(scored(0).chunk.point_id)]
     names = [name for name, _ in events]
     assert names.index("citation") > max(i for i, n in enumerate(names) if n == "token")
-    assert run.passages == ["Passage number 0."]
     assert len(run.retrieved_chunks) == 1
 
 

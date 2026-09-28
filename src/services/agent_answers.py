@@ -91,7 +91,6 @@ class AgentAnswerEngine(ModelAnswerEngine):
 
         sources = translator.sources
         run.retrieved_chunks = snapshot(sources)
-        run.passages = [scored.chunk.text for scored in sources]
         async for event in self._citations("".join(pieces), sources, notebook_id, usage):
             yield event
 

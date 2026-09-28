@@ -7,6 +7,7 @@ import { AnswerActions, VariantSwitcher } from "@/components/answer-actions";
 import { apiFetch, describeError } from "@/lib/api";
 import { useApi } from "@/lib/use-api";
 import { useChatThread, type ToolCall } from "@/lib/use-chat-thread";
+import { useFollowups } from "@/lib/use-followups";
 import { forgetThread, rememberThread, useStoredThread } from "@/lib/thread-store";
 import { useDismiss } from "@/lib/use-dismiss";
 import { fromHistory, fromWire, type CitationView } from "@/lib/citations";
@@ -171,6 +172,7 @@ export function ChatPanel({
   const finishing = stream.phase === "finishing";
 
   const showLive = stream.phase !== "idle" && !persisted;
+  const last = messages?.at(-1);
 
   // Finished and in history: nothing left to reopen. Not at `answered` — the
   // citation scores still arrive on the thread, and `done` is what reloads them.
@@ -485,18 +487,6 @@ export function ChatPanel({
               ),
             )}
 
-            {/* Under the newest answer only, and only while nothing newer is on its
-                way: a chip under an answer that is being replaced would ask about
-                the wrong one. */}
-            {!showPending && !showLive && !asking && messages?.at(-1)?.role === "assistant" && (
-              <SuggestionChips
-                questions={messages.at(-1)?.suggested_questions ?? []}
-                disabled={noneSelected}
-                onAsk={ask}
-                align="start"
-              />
-            )}
-
             {showPending && pending && <UserBubble text={pending.text} />}
 
             {showLive && (
@@ -522,11 +512,7 @@ export function ChatPanel({
                     </span>
                   ) : finishing ? (
                     <span className="flex items-center gap-1">
-                      <LoaderCircle className="size-3 animate-spin" />{" "}
-                      {/* Only while a score is actually outstanding: after the last one
-                          the run is waiting on the follow-up chips, and calling that
-                          "checking citations" made verification look slow. */}
-                      {stream.citations.some((c) => c.pending) ? STAGE_LABEL.verifying : "Suggesting follow-ups…"}
+                      <LoaderCircle className="size-3 animate-spin" /> {STAGE_LABEL.verifying}
                     </span>
                   ) : null
                 }
@@ -569,6 +555,15 @@ export function ChatPanel({
                 )}
               </p>
             )}
+            {/* For the newest answer only, and only while nothing newer is on its way:
+                a follow-up to an answer that is being replaced would ask about the
+                wrong one. */}
+            <Followups
+              answer={!showPending && !showLive && !asking && last?.role === "assistant" ? last : null}
+              token={token}
+              disabled={noneSelected}
+              onAsk={ask}
+            />
             <Composer busy={asking} streaming={streaming} disabled={noneSelected} onAsk={ask} onStop={stop} readyCount={readyCount} />
           </div>
         </div>
@@ -984,7 +979,7 @@ function EmptyState({
       </div>
       {readyCount > 0 && (
         <>
-          <SuggestionChips questions={suggestions} onAsk={onAsk} align="center" />
+          <SuggestionChips questions={suggestions} onAsk={onAsk} />
           {pending && generated.length === 0 && polls < STARTER_POLL_TRIES && (
             <p className="flex items-center gap-1.5 text-xs text-muted">
               <LoaderCircle className="size-3 animate-spin" /> Suggesting questions from your sources…
@@ -996,38 +991,60 @@ function EmptyState({
   );
 }
 
-/** Questions the user can ask with one click — starters on an empty chat,
- *  follow-ups under the newest answer. Clicking asks at once. */
-function SuggestionChips({
-  questions,
-  onAsk,
-  align,
-  disabled = false,
-}: {
-  questions: string[];
-  onAsk: (q: string) => void;
-  align: "start" | "center";
-  disabled?: boolean;
-}) {
+/** Starter questions on an empty chat, asked with one click. */
+function SuggestionChips({ questions, onAsk }: { questions: string[]; onAsk: (q: string) => void }) {
   if (questions.length === 0) return null;
   return (
-    <div className={`flex flex-wrap gap-2 ${align === "center" ? "justify-center" : "justify-start"}`}>
-      {align === "start" && (
-        <span className="flex items-center gap-1 text-xs text-muted">
-          <Sparkles className="size-3.5" /> Ask next
-        </span>
-      )}
+    <div className="flex flex-wrap justify-center gap-2">
       {questions.map((q) => (
         <button
           key={q}
           type="button"
-          disabled={disabled}
           onClick={() => onAsk(q)}
-          className="rounded-full border border-line bg-surface px-3 py-1.5 text-left text-sm text-muted transition hover:border-accent hover:text-accent disabled:cursor-not-allowed disabled:opacity-50"
+          className="rounded-full border border-line bg-surface px-3 py-1.5 text-left text-sm text-muted transition hover:border-accent hover:text-accent"
         >
           {q}
         </button>
       ))}
+    </div>
+  );
+}
+
+/** Follow-up questions for the newest answer, as a list just above the composer. */
+function Followups({
+  answer,
+  token,
+  disabled,
+  onAsk,
+}: {
+  answer: ChatMessage | null;
+  token: string;
+  disabled: boolean;
+  onAsk: (q: string) => void;
+}) {
+  const { questions, loading } = useFollowups(answer?.id ?? null, answer?.suggested_questions, token);
+  if (!answer || (!loading && questions.length === 0)) return null;
+  return (
+    <div className="mb-1.5 px-1">
+      <p className="mb-1 flex items-center gap-1 text-xs text-muted">
+        {loading ? <LoaderCircle className="size-3.5 animate-spin" /> : <Sparkles className="size-3.5" />}
+        {loading ? "Suggesting follow-ups…" : "Ask next"}
+      </p>
+      <ul className="space-y-1">
+        {questions.map((q) => (
+          <li key={q}>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => onAsk(q)}
+              className="group flex w-full items-center gap-2 rounded-lg border border-line bg-surface px-3 py-1.5 text-left text-sm text-muted transition hover:border-accent hover:text-accent disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <span className="min-w-0 flex-1">{q}</span>
+              <ArrowUp className="size-3.5 shrink-0 opacity-0 transition group-hover:opacity-100" />
+            </button>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

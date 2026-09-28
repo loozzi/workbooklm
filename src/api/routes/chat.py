@@ -20,6 +20,7 @@ from api.dependencies import (
     SessionDep,
     SessionTitlerDep,
     SettingsDep,
+    VectorStoreDep,
 )
 from api.errors import (
     CHAT_ANSWER_NOT_FOUND,
@@ -36,6 +37,9 @@ from models.chat import ChatMessage, ChatSession
 from repo.chat import ChatDep, HistoryTurn
 from services.chat_answers import AnswerJob, SessionTitlerProtocol
 from services.chat_stream import ChatStream
+from services.ledger import record_usage
+from services.llm.usage import ListUsageSink
+from services.suggestions import suggest_followups_for
 
 router = APIRouter(tags=["chat"], responses=error_responses(401))
 
@@ -105,6 +109,11 @@ class ChatMessageResponse(BaseModel):
     tool_calls: list[dict] = []
 
 
+class SuggestionsResponse(BaseModel):
+    answer_id: uuid.UUID
+    questions: list[str]
+
+
 class _SourceScope(BaseModel):
     source_ids: list[uuid.UUID] | None = Field(
         default=None,
@@ -164,14 +173,12 @@ class RunStarter:
         engine: AnswerEngineDep,
         session_factory: ChatSessionFactoryDep,
         settings: SettingsDep,
-        suggester: QuestionSuggesterDep,
     ) -> None:
         self._stream = chat_stream
         self._runner = chat_runner
         self._engine = engine
         self._session_factory = session_factory
         self._settings = settings
-        self._suggester = suggester
 
     def refuse_if_busy(self, session_id: uuid.UUID) -> None:
         """Refuse a second run on a session that already has one."""
@@ -209,7 +216,6 @@ class RunStarter:
                 source_ids=source_ids,
                 model_name=self._settings.llm.model,
                 titler=titler,
-                suggester=self._suggester,
                 user_id=user_id,
             ),
             session_id=chat_session.id,
@@ -511,6 +517,63 @@ async def set_active_answer(
         raise not_found(CHAT_ANSWER_NOT_FOUND, "answer")
     await chat_repo.set_active_answer(chat_session, answer)
     return await _saved(session, chat_session)
+
+
+@router.post(
+    "/chat/answers/{answer_id}/suggestions",
+    response_model=SuggestionsResponse,
+    responses=error_responses(404),
+)
+async def answer_suggestions(
+    answer_id: uuid.UUID,
+    current_user: CurrentUser,
+    chat_repo: ChatDep,
+    session: SessionDep,
+    session_factory: ChatSessionFactoryDep,
+    vector_store: VectorStoreDep,
+    suggester: QuestionSuggesterDep,
+) -> SuggestionsResponse:
+    """Follow-up questions for an answer: generated on the first call, then read back (D45)."""
+    answer = await chat_repo.get_answer(answer_id)
+    question = await chat_repo.get_message(answer.message_id) if answer is not None else None
+    chat_session = (
+        await chat_repo.get_session(visible_chat_sessions(current_user), question.session_id)
+        if question is not None
+        else None
+    )
+    if chat_session is None:
+        raise not_found(CHAT_ANSWER_NOT_FOUND, "answer")
+
+    # Nothing to follow: a stopped or empty answer, or a stack without a model.
+    if (
+        answer.suggested_questions is not None
+        or suggester is None
+        or answer.stopped
+        or not answer.content.strip()
+    ):
+        return SuggestionsResponse(answer_id=answer.id, questions=answer.suggested_questions or [])
+
+    ids = {"user_id": current_user.id, "session_id": chat_session.id, "answer_id": answer.id}
+    usage = ListUsageSink()
+    questions = await suggest_followups_for(
+        suggester,
+        vector_store,
+        question=question.content,
+        answer=answer.content,
+        notebook_id=chat_session.notebook_id,
+        chunk_ids=[
+            uuid.UUID(row["chunk_id"])
+            for row in answer.retrieved_chunks_json or []
+            if row.get("chunk_id")
+        ],
+        usage=usage,
+    )
+    # Only a success is stored: a failed call leaves NULL, so the next request tries again.
+    if questions:
+        await chat_repo.record_suggestions(answer.id, questions)
+        await session.commit()
+    await record_usage(session_factory, usage.records, **ids)
+    return SuggestionsResponse(answer_id=ids["answer_id"], questions=questions)
 
 
 @router.get(
