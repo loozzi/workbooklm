@@ -52,8 +52,8 @@ Các file dưới đây đang là file 0 byte. Theo CLAUDE.md, đó là module �
   architecture.md §6.1 và contract §6.2, nhưng chưa có dòng code nào, cũng chưa chọn provider tìm kiếm web.
 - [ ] **Answer engine dạng agent** (D47, architecture.md §5.7, guide
   [agent-engine-with-deepagents.md](guides/agent-engine-with-deepagents.md)). Mới có thiết kế, chưa có code.
-  - Cần làm: `AgentAnswerEngine` dựng bằng `create_deep_agent`, tool `search_notebook(query)` khóa scope trong
-    closure, `CitationRegistry`, tách phần trích citation ra `rag/generation/citations.py`, `UsageCallbackHandler`
+  - Cần làm: `AgentAnswerEngine` dựng bằng `create_deep_agent`, tool `search_notebook(query)` đọc scope từ
+    runtime context (`AgentContext`, `context_schema`) và trả `(content, artifact)` (list source kèm output), `CitationNumbering`, tách phần trích citation ra `rag/generation/citations.py`, `UsageCallbackHandler`
     (`agent_step` / `agent_subagent`), status `searching`, settings `chat.engine` và nhóm `agent`.
   - Chỉ bật mặc định sau khi đã đo latency, chi phí và có judge metric (mục 4 bên dưới). Eval retrieval hiện
     tại không chấm được agent.

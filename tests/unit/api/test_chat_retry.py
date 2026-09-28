@@ -101,7 +101,7 @@ async def transcript(client: AsyncClient, session_id: str) -> list[dict]:
     response = await client.get(
         f"/chat/sessions/{session_id}/messages", headers=auth_header(OWNER)
     )
-    return response.json()["items"]
+    return response.json()
 
 
 def said(rows: list[dict]) -> list[tuple[str, str]]:

@@ -21,4 +21,4 @@ select = [
 ]
 
 [lint.isort]
-known-first-party = ["api", "common", "config", "eval", "models", "rag", "repo", "services"]
+known-first-party = ["agents", "api", "common", "config", "eval", "models", "rag", "repo", "services"]

@@ -1,15 +1,4 @@
 # /src/api/routes/usage.py
-"""What the LLM calls cost — per notebook, and per account (§6.2, §8.3).
-
-Both reports read the `llm_calls` ledger through `LlmUsageReader`; they differ only
-in the scope handed to it. A notebook's report is every call made in that notebook;
-an account's is every call the user made, deleted notebooks included — the ledger
-keeps spend after the notebook is gone (its keys are ON DELETE SET NULL), and a bill
-that shrank whenever someone tidied up would be a wrong bill.
-
-`cost_usd` is serialized as a string: it is NUMERIC in the table, and a JSON float
-cannot hold a decimal amount exactly.
-"""
 
 import uuid
 from datetime import UTC, datetime
@@ -22,17 +11,15 @@ from sqlalchemy import select
 
 from api.auth import CurrentUser, OwnedNotebook, visible_llm_calls
 from api.dependencies import SessionDep
-from api.errors import USAGE_INVALID_WINDOW, ApiError, ErrorResponse
+from api.errors import USAGE_INVALID_WINDOW, ApiError, error_responses
 from models.llm_call import LlmCall
 from repo.llm_calls import LlmUsageReader, UsageGroup, UsageTotals
 
-router = APIRouter(tags=["usage"])
+router = APIRouter(tags=["usage"], responses=error_responses(401))
 
 
 class UsageFigures(BaseModel):
-    """One share of the ledger. `cost_usd` covers priced calls only; a non-zero
-    `unpriced_calls` means the figure is a lower bound (a model missing from the
-    price table), and the report says so rather than under-reporting quietly."""
+    """One share of the ledger."""
 
     calls: int
     input_tokens: int
@@ -97,22 +84,16 @@ UntilQuery = Annotated[datetime | None, Query(description="ISO 8601, exclusive. 
 
 
 def aware(value: datetime | None) -> datetime | None:
-    """A timestamp without an offset is read as UTC rather than refused: the ledger is
-    stored in UTC, and a date typed into a query string rarely carries a zone."""
+    """A timestamp without an offset is read as UTC rather than refused: the ledger is stored in
+    UTC, and a date typed into a query string rarely carries a zone.
+    """
     if value is None or value.tzinfo is not None:
         return value
     return value.replace(tzinfo=UTC)
 
 
 def usage_window(since: datetime | None, until: datetime | None, start: datetime) -> UsageWindow:
-    """The window to label the figures with.
-
-    Only a bound the caller sent filters the rows (`LlmUsageReader`); an omitted one
-    is echoed here as the scope's start or now, but never applied. Applied, the
-    defaults would drop a row stamped a moment before the notebook's own
-    `created_at` or after this process's clock — the database's clock and ours are
-    not the same clock.
-    """
+    """The window to label the figures with."""
     window = UsageWindow(
         since=aware(since) or aware(start), until=aware(until) or datetime.now(UTC)
     )
@@ -132,11 +113,7 @@ def _operations(groups: list[UsageGroup]) -> list[OperationUsage]:
 @router.get(
     "/notebooks/{notebook_id}/usage",
     response_model=NotebookUsageReport,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
-        status.HTTP_422_UNPROCESSABLE_CONTENT: {"model": ErrorResponse},
-    },
+    responses=error_responses(404, 422),
 )
 async def notebook_usage(
     notebook: OwnedNotebook,
@@ -167,10 +144,7 @@ async def notebook_usage(
 @router.get(
     "/me/usage",
     response_model=AccountUsageReport,
-    responses={
-        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
-        status.HTTP_422_UNPROCESSABLE_CONTENT: {"model": ErrorResponse},
-    },
+    responses=error_responses(422),
 )
 async def account_usage(
     current_user: CurrentUser,

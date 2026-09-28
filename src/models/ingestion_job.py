@@ -11,12 +11,7 @@ from models.base import Base, enum_check_clause, enum_values
 
 
 class IngestionJobStatus(enum.StrEnum):
-    """One attempt's lifecycle: `queued` -> `running` -> `completed` | `failed` | `dead`.
-
-    `failed` is this attempt's outcome when retries remain — a new row is created for
-    the next attempt. `dead` is the outcome once retries are exhausted, the terminal
-    state mirroring `SourceStatus.FAILED` on the parent source (architecture.md §4.1).
-    """
+    """One attempt's lifecycle: `queued` -> `running` -> `completed` | `failed` | `dead`."""
 
     QUEUED = "queued"
     RUNNING = "running"
@@ -26,19 +21,7 @@ class IngestionJobStatus(enum.StrEnum):
 
 
 class IngestionJob(Base):
-    """One row per ingestion *attempt* (architecture.md §4.1), not one row per source.
-
-    Every ARQ job attempt gets its own new row rather than mutating a shared one:
-    retrying in place would overwrite the first attempt's `error_message` the moment
-    a second attempt ran, which is exactly the history this table exists to keep
-    (D26). `retry_count` on a row is that attempt's ordinal, not a running total.
-
-    No `TimestampMixin`, deliberately: `queued_at`/`started_at`/`completed_at` already
-    cover this row's lifecycle better than a generic `created_at`/`updated_at` pair
-    would — `created_at` would duplicate `queued_at`, and `updated_at` doesn't mean
-    much for a row that transitions a few times then sits terminal (the same kind of
-    conscious deviation D13 names elsewhere).
-    """
+    """One row per ingestion *attempt* (architecture.md §4.1), not one row per source."""
 
     __tablename__ = "ingestion_jobs"
 
@@ -60,8 +43,6 @@ class IngestionJob(Base):
     retry_count: Mapped[int] = mapped_column(nullable=False, default=0)
     max_retries: Mapped[int] = mapped_column(nullable=False, default=3)
     error_message: Mapped[str | None] = mapped_column(Text)
-    # Exception class name (e.g. "LoaderError"), same convention as llm_calls.error_type
-    # (§4.1) — comes free from type(exc).__name__, no hand-maintained enum to keep in sync.
     error_type: Mapped[str | None] = mapped_column(String(64))
     queued_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

@@ -97,20 +97,6 @@ class FakeRewriter:
         return self._rewrites
 
 
-class FakeReranker:
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, int, int]] = []
-
-    async def arerank(
-        self, query: str, results: list[ScoredChunk], top_k: int
-    ) -> list[ScoredChunk]:
-        self.calls.append((query, len(results), top_k))
-        return [
-            ScoredChunk(chunk=item.chunk, score=score, source="rerank")
-            for item, score in zip(results[:top_k], [0.9, 0.1], strict=False)
-        ]
-
-
 def build(**overrides) -> tuple[RetrievalPipeline, dict]:
     parts = {
         "embedding_service": FakeEmbeddingService(),
@@ -119,7 +105,6 @@ def build(**overrides) -> tuple[RetrievalPipeline, dict]:
         "sparse_encoder": FakeSparseEncoder(),
         "condenser": None,
         "rewriter": None,
-        "reranker": None,
     }
     parts.update(overrides)
     return RetrievalPipeline(**parts), parts
@@ -203,45 +188,6 @@ async def test_rewrites_search_concurrently_and_merge_to_one_chunk_per_point():
     assert result.candidate_count == 3
 
 
-async def test_rerank_receives_the_original_query_and_the_config_top_k():
-    """The rewrites are a retrieval device; what the user asked is what gets scored."""
-    reranker = FakeReranker()
-    pipeline, _ = build(rewriter=FakeRewriter(["rewritten"]), reranker=reranker)
-    config = SPARSE_ONLY.model_copy(
-        update={
-            "rewrite_strategy": "multi-query",
-            "rerank_strategy": "bge",
-            "rerank_top_k": 2,
-            "final_top_k": 1,
-        }
-    )
-
-    result = await pipeline.aretrieve(uuid.uuid4(), "original", config=config)
-
-    assert reranker.calls == [("original", 2, 2)]
-    # candidate_count is measured before reranking and truncation, so the gap between
-    # it and len(chunks) is what those two stages dropped.
-    assert result.candidate_count == 2
-    assert len(result.chunks) == 1
-
-
-async def test_rerank_threshold_filters_on_the_rerank_score_only():
-    pipeline, _ = build(reranker=FakeReranker())
-    config = SPARSE_ONLY.model_copy(
-        update={
-            "rerank_strategy": "bge",
-            "rerank_top_k": 2,
-            "rerank_threshold": 0.5,
-            "final_top_k": 2,
-        }
-    )
-
-    result = await pipeline.aretrieve(uuid.uuid4(), "cache miss", config=config)
-
-    # The fake scores the second candidate 0.1; only the 0.9 survives the threshold.
-    assert [item.score for item in result.chunks] == [0.9]
-
-
 async def test_timings_are_recorded_in_milliseconds():
     pipeline, _ = build()
 
@@ -249,7 +195,6 @@ async def test_timings_are_recorded_in_milliseconds():
 
     assert result.timings.search_ms > 0
     # Stages that did not run stay at zero rather than being absent.
-    assert result.timings.rerank_ms == 0.0
     assert result.timings.total_ms >= result.timings.search_ms
 
 
@@ -275,14 +220,11 @@ HISTORY = [
 ]
 
 
-async def test_a_follow_up_is_searched_and_reranked_as_its_standalone_question():
-    """A follow-up means nothing to BM25 or a cross-encoder; the condensed question does."""
+async def test_a_follow_up_is_searched_as_its_standalone_question():
+    """A follow-up means nothing to BM25; the condensed question does."""
     condenser = FakeCondenser("how does scalar quantization speed up Qdrant?")
-    reranker = FakeReranker()
-    pipeline, parts = build(condenser=condenser, reranker=reranker)
-    config = SPARSE_ONLY.model_copy(
-        update={"rerank_strategy": "bge", "rerank_top_k": 2, "final_top_k": 2}
-    )
+    pipeline, parts = build(condenser=condenser)
+    config = SPARSE_ONLY
 
     result = await pipeline.aretrieve(
         uuid.uuid4(), "how does the second one work?", config=config, history=HISTORY
@@ -290,7 +232,6 @@ async def test_a_follow_up_is_searched_and_reranked_as_its_standalone_question()
 
     assert condenser.calls == [("how does the second one work?", HISTORY, 2000)]
     assert parts["sparse_encoder"].queries == ["how does scalar quantization speed up Qdrant?"]
-    assert reranker.calls == [("how does scalar quantization speed up Qdrant?", 2, 2)]
     # The user's words are kept as asked; the condensed question sits beside them.
     assert result.original_query == "how does the second one work?"
     assert result.standalone_query == "how does scalar quantization speed up Qdrant?"

@@ -10,8 +10,6 @@ from api.dependencies import ManagedClient, managed_clients
 
 router = APIRouter(tags=["health"])
 
-# A stopped container refuses connections immediately, but an unreachable network
-# hangs instead. Bound every probe so /health answers in bounded time either way.
 PROBE_TIMEOUT_SECONDS = 5.0
 
 
@@ -25,12 +23,7 @@ class LivenessResponse(BaseModel):
 
 
 async def _probe(client: ManagedClient) -> bool:
-    """True if the dependency answers right now.
-
-    connect() first: it is a no-op on an already-connected client, and it is what
-    lets a dependency that was down at startup come back without restarting the API
-    — otherwise its client would still be None and it would read as down forever.
-    """
+    """True if the dependency answers right now."""
     try:
         async with asyncio.timeout(PROBE_TIMEOUT_SECONDS):
             await client.connect()
@@ -46,11 +39,7 @@ async def _probe(client: ManagedClient) -> bool:
     summary="Per-dependency health",
 )
 async def health(request: Request, response: Response) -> HealthResponse:
-    """Report each dependency separately, and 503 as soon as one of them is down.
-
-    Not a liveness probe: it answers "can this API do its job", which is why a
-    stopped Qdrant turns it red. Use /live for "is the process running".
-    """
+    """Report each dependency separately, and 503 as soon as one of them is down."""
     clients = managed_clients(request.app)
     results = await asyncio.gather(*(_probe(client) for client in clients.values()))
     dependencies: dict[str, Literal["up", "down"]] = {
@@ -67,6 +56,5 @@ async def health(request: Request, response: Response) -> HealthResponse:
 
 @router.get("/live", response_model=LivenessResponse, summary="Liveness")
 async def live() -> LivenessResponse:
-    """Touches nothing. A liveness probe that checked dependencies would have the
-    orchestrator restart a perfectly healthy API every time Qdrant hiccuped."""
+    """Touches nothing."""
     return LivenessResponse(status="alive")

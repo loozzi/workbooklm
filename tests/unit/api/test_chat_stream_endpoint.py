@@ -53,7 +53,7 @@ class ScriptedEngine(AnswerEngineProtocol):
             "index": 1,
             "claim": "A claim",
             "source_chunk_ids": [str(uuid.uuid4())],
-            "source_id": str(uuid.uuid4()),
+            "source_ids": [str(uuid.uuid4())],
             "confidence": 0.9,
             "verified": True,
         }
@@ -138,7 +138,7 @@ async def test_the_stream_replays_the_documented_events(
     assert events[1][1] == {"text": "Hello"}
     citation = dict(events[3][1])
     assert set(citation) == {
-        "index", "claim", "source_chunk_ids", "source_id", "confidence", "verified",
+        "index", "claim", "source_chunk_ids", "source_ids", "confidence", "verified",
     }
     # `answered` names the row before `done` does: the client may unlock on it.
     assert events[4][1]["answer_id"] == events[-1][1]["answer_id"]
@@ -288,7 +288,7 @@ async def test_the_question_is_persisted_before_the_answer_starts(
         f"/chat/sessions/{body['session_id']}/messages", headers=auth_header(OWNER)
     )
 
-    assert history.json()["items"][0]["content"] == "Why is the sky blue?"
+    assert history.json()[0]["content"] == "Why is the sky blue?"
 
 
 @pytest.mark.asyncio
@@ -307,7 +307,7 @@ async def test_the_answer_is_persisted_when_the_run_finishes(
         f"/chat/sessions/{body['session_id']}/messages", headers=auth_header(OWNER)
     )
 
-    messages = history.json()["items"]
+    messages = history.json()
     assert [m["role"] for m in messages] == ["user", "assistant"]
     assert messages[1]["content"] == "Hello world"
     assert messages[1]["citations"][0]["claim"] == "A claim"
@@ -358,7 +358,7 @@ async def test_stopping_ends_the_thread_and_keeps_what_was_said(
     history = await gateway.get(
         f"/chat/sessions/{body['session_id']}/messages", headers=auth_header(OWNER)
     )
-    answer = history.json()["items"][1]
+    answer = history.json()[1]
     assert answer["content"] == "one two"
     assert answer["stopped"] is True
 
@@ -376,7 +376,7 @@ async def test_a_finished_answer_is_not_marked_stopped(
         f"/chat/sessions/{body['session_id']}/messages", headers=auth_header(OWNER)
     )
 
-    assert history.json()["items"][1]["stopped"] is False
+    assert history.json()[1]["stopped"] is False
 
 
 @pytest.mark.asyncio
@@ -426,7 +426,7 @@ async def test_a_session_from_another_notebook_is_a_404(gateway: AsyncClient) ->
     history = await gateway.get(
         f"/chat/sessions/{session_b}/messages", headers=auth_header(OWNER)
     )
-    assert "Crossing over?" not in [m["content"] for m in history.json()["items"]]
+    assert "Crossing over?" not in [m["content"] for m in history.json()]
 
 
 @pytest.mark.asyncio

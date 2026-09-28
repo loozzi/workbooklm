@@ -1,17 +1,4 @@
 # /src/workers/suggestion_worker.py
-"""Regenerates a notebook's starter questions — the chips an empty chat offers.
-
-Enqueued after every successful ingest (deferred, see `SuggestionSettings`), after a
-source is deleted, and by the API when it serves questions that no longer match the
-notebook's sources. Every one of those can repeat or race, so the job is idempotent
-by construction: it compares the notebook's fingerprint (services/suggestions.py)
-when it runs and does nothing when the stored questions already describe it.
-
-Best effort from end to end. No chat model, an empty sample, a failed call — each is
-logged and the job ends without raising: arq retrying a decoration only spends more.
-Nothing is written on failure, so the stale fingerprint stays, and the next read of
-the notebook asks again.
-"""
 
 import time
 import uuid
@@ -22,7 +9,7 @@ from common.tracing import operation_span
 from config import Settings
 from models.notebook import Notebook
 from rag.generation.suggester import LLMQuestionSuggester
-from repo.llm_calls import LlmCallRepository
+from services.ledger import record_usage
 from services.llm.client import LLMClient
 from services.llm.usage import ListUsageSink
 from services.suggestions import processed_source_ids, starter_fingerprint
@@ -79,16 +66,11 @@ async def refresh_starter_questions(ctx, notebook_id: str) -> None:
             questions = await LLMQuestionSuggester(llm).astarters(
                 [chunk.text for chunk in chunks], count=settings.suggestions.starter_count
             )
-            await _record_usage(database, usage, owner_id)
+            await record_usage(database.session, usage.records, user_id=owner_id)
             if not questions:
-                # A failed call or an unreadable reply: keep the old questions and
-                # the old fingerprint, so the notebook still reads as stale.
                 log.warning("starters.empty", sampled_chunks=len(chunks))
                 return
 
-        # Written with the fingerprint they were generated from, not re-read now: a
-        # source that finished while the model was thinking makes these stale on
-        # arrival, which is exactly what the next read should find out.
         notebook.starter_questions = questions
         notebook.starter_fingerprint = fingerprint
         await session.commit()
@@ -99,14 +81,3 @@ async def refresh_starter_questions(ctx, notebook_id: str) -> None:
             duration_ms=round((time.perf_counter() - started) * 1000, 2),
         )
 
-
-async def _record_usage(database, usage: ListUsageSink, owner_id: uuid.UUID | None) -> None:
-    """The starter call on the owner's bill, like an ingest's embeddings. Never raises."""
-    if not usage.records:
-        return
-    try:
-        async with database.session() as session:
-            await LlmCallRepository(session).add_many(usage.records, user_id=owner_id)
-            await session.commit()
-    except Exception as exc:  # noqa: BLE001 - a lost ledger batch must not fail the job
-        log.warning("llm_calls.write_failed", error_type=type(exc).__name__)

@@ -21,6 +21,7 @@ from api.errors import (
     AUTH_TOKEN_EXPIRED,
     NOTEBOOK_NOT_FOUND,
     ApiError,
+    not_found,
 )
 from config import Settings
 from models.admin_action import AdminAction, AdminActionTarget, AdminActionType
@@ -31,13 +32,8 @@ from models.source import Source
 from models.user import User, UserRole
 from services.identity import ExpiredTokenError, IdentityError, VerifiedIdentity
 
-# auto_error=False so a missing or non-bearer header arrives here as None and gets
-# our own code, rather than FastAPI's bare {"detail": "Not authenticated"}.
 _bearer = HTTPBearer(auto_error=False, description="Firebase ID token")
 
-# Who every request is when auth.enabled is False. An admin, because a single-user
-# local stack with no administrator cannot reach /admin/* to look at itself, and
-# this configuration is refused outright in production.
 LOCAL_IDENTITY = VerifiedIdentity(
     provider_uid="local:dev",
     email="local@workbooklm.dev",
@@ -53,11 +49,7 @@ async def current_user(
     verifier: VerifierDep,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)] = None,
 ) -> User:
-    """Verify the token, load or provision the user, reject if disabled.
-
-    Cached on request.state so a route depending on both this and something built
-    from it resolves the user once.
-    """
+    """Verify the token, load or provision the user, reject if disabled."""
     cached = getattr(request.state, "user", None)
     if cached is not None:
         return cached
@@ -72,8 +64,6 @@ async def current_user(
         try:
             identity = await verifier.verify(credentials.credentials)
         except ExpiredTokenError as exc:
-            # Its own code, not AUTH_INVALID_TOKEN: the client should refresh through
-            # the SDK and retry once rather than signing the user out.
             raise ApiError(401, AUTH_TOKEN_EXPIRED, "The token has expired.") from exc
         except IdentityError as exc:
             raise ApiError(401, AUTH_INVALID_TOKEN, "The token could not be verified.") from exc
@@ -81,8 +71,6 @@ async def current_user(
     user = await _load_or_provision(session, identity, settings)
 
     if not user.is_active:
-        # 403, not 401: the token is fine and refreshing it will not help. This is
-        # the local kill switch, and it takes effect on the very next request.
         raise ApiError(403, AUTH_ACCOUNT_DISABLED, "This account has been disabled.")
 
     await _touch_last_seen(session, user, settings.auth.last_seen_throttle_seconds)
@@ -113,12 +101,7 @@ async def record_admin_action(
     target_owner_id: uuid.UUID | None = None,
     detail: dict | None = None,
 ) -> AdminAction | None:
-    """Write the audit row that pays for admin's reach — or decline to.
-
-    Returns None, and writes nothing, when the admin is acting on their own data: a
-    log that records ordinary work stops being read, and a log nobody reads is not a
-    control. Flushes but does not commit; the caller's transaction decides.
-    """
+    """Write the audit row that pays for admin's reach — or decline to."""
     if not settings.auth.admin_audit_enabled:
         return None
     if target_owner_id is not None and target_owner_id == admin.id:
@@ -143,11 +126,7 @@ async def owned_notebook(
     session: SessionDep,
     settings: SettingsDep,
 ) -> Notebook:
-    """Load a notebook and verify the user owns it.
-
-    Raises 404 if the notebook does not exist, 403 if it exists but is not owned by
-    the user.
-    """
+    """Load a notebook and verify the user owns it."""
     notebook = await session.get(Notebook, notebook_id)
 
     if notebook is not None and (notebook.user_id == user.id):
@@ -167,7 +146,7 @@ async def owned_notebook(
         await session.commit()
         return notebook
 
-    raise ApiError(404, NOTEBOOK_NOT_FOUND, "The requested notebook could not be found.")
+    raise not_found(NOTEBOOK_NOT_FOUND, "notebook")
 
 
 OwnedNotebook = Annotated[Notebook, Depends(owned_notebook)]
@@ -176,14 +155,7 @@ OwnedNotebook = Annotated[Notebook, Depends(owned_notebook)]
 async def record_notebook_deletion(
     session: AsyncSession, settings: Settings, *, admin: User, notebook: Notebook
 ) -> AdminAction | None:
-    """Audit one notebook deletion — or decline to, when it is the owner's own.
-
-    A named wrapper rather than eight keyword arguments at the call site: the caller
-    is a delete handler, and the question it should be answering is "what does
-    deleting mean in three stores?", not "which AdminActionTarget goes with which
-    AdminActionType?". Wrong pairing there is silent — the row is written, just
-    describing the wrong thing.
-    """
+    """Audit one notebook deletion — or decline to, when it is the owner's own."""
     return await record_admin_action(
         session,
         settings,
@@ -197,61 +169,31 @@ async def record_notebook_deletion(
 
 
 def visible_notebooks(user: User) -> Select[tuple[Notebook]]:
-    """The notebooks `user` may see, as a statement for the caller to execute.
-
-    The list-side twin of `owned_notebook`. Ownership has two halves — "may I open
-    this one" and "which ones are mine" — and they have to agree: when sharing lands,
-    this becomes a join against the membership table on the same day `owned_notebook`
-    starts consulting it. Written at the call site instead, the second half is found
-    by memory rather than by grep, and the feature ships listing only owned rows.
-
-    Returns a Select rather than rows so paging and execution stay in the repository
-    while the decision stays here.
-    """
+    """The notebooks `user` may see, as a statement for the caller to execute."""
     return select(Notebook).where(Notebook.user_id == user.id)
 
 
 def visible_sources(user: User) -> Select[tuple[Source]]:
-    """The sources `user` may see, as a statement for the caller to execute.
-
-    `Source` carries no owner column of its own (D18) — it is scoped by
-    `notebook_id` — so ownership is a join against `Notebook`, kept here rather
-    than in `repo.sources` per the no-user_id-comparison-outside-auth rule.
-    """
+    """The sources `user` may see, as a statement for the caller to execute."""
     return select(Source).join(Notebook, Notebook.id == Source.notebook_id).where(
         Notebook.user_id == user.id
     )
 
 
 def visible_chat_sessions(user: User) -> Select[tuple[ChatSession]]:
-    """The chat sessions `user` may see, as a statement for the caller to execute.
-
-    A session inherits ownership from its notebook exactly as a source does (D18),
-    so this is the same join, kept here for the same reason: `user_id` is compared
-    in one file, and sharing will change this line and `owned_notebook` together.
-    """
+    """The chat sessions `user` may see, as a statement for the caller to execute."""
     return select(ChatSession).join(Notebook, Notebook.id == ChatSession.notebook_id).where(
         Notebook.user_id == user.id
     )
 
 
 def visible_llm_calls(user: User) -> Select[tuple[LlmCall]]:
-    """The ledger rows `user` may read as their own spend: the calls they made.
-
-    By the row's `user_id`, not through its notebook: spend outlives the notebook
-    (every ledger key is ON DELETE SET NULL), and an account's bill must still
-    count what was spent in a notebook it has since deleted.
-    """
+    """The ledger rows `user` may read as their own spend: the calls they made."""
     return select(LlmCall).where(LlmCall.user_id == user.id)
 
 
 def all_llm_calls() -> Select[tuple[LlmCall]]:
-    """The whole ledger — what `GET /admin/usage` aggregates.
-
-    Trivial, and here anyway: "whose spend is this" is answered in this file for
-    every report, so the unscoped one is a named decision next to the scoped one
-    rather than a bare `select(LlmCall)` in a route that reads like a forgotten filter.
-    """
+    """The whole ledger — what `GET /admin/usage` aggregates."""
     return select(LlmCall)
 
 
@@ -264,18 +206,7 @@ async def change_user(
     role: UserRole | None = None,
     is_active: bool | None = None,
 ) -> None:
-    """Apply an admin's change to another account's role or status, and audit it.
-
-    The only write to a permission (§6.2). Both refusals guard one failure — an
-    administrator locking the system out of itself. The last-admin check cannot fire
-    over HTTP today (the caller is itself another active admin), and stays because
-    the next caller of this function — a CLI, a bulk import — may not be one.
-    It is not race-proof: two admins demoting each other at once both see the
-    other still active. Two admins is a small enough team to settle that by talking.
-
-    One audit row per field that actually changes; resending the current value is
-    not an action. Flushes but does not commit — the handler's transaction decides.
-    """
+    """Apply an admin's change to another account's role or status, and audit it."""
     if target.id == admin.id:
         raise ApiError(
             409, ADMIN_SELF_MODIFICATION, "An administrator cannot change their own role or status."
@@ -325,9 +256,6 @@ async def change_user(
     await session.flush()
 
 
-# ── internals ─────────────────────────────────────────────────────────────────
-
-
 async def _select_by_uid(session: AsyncSession, provider_uid: str) -> User | None:
     return await session.scalar(select(User).where(User.firebase_uid == provider_uid))
 
@@ -347,11 +275,7 @@ async def _load_or_provision(
 async def _provision(
     session: AsyncSession, identity: VerifiedIdentity, settings: Settings
 ) -> User:
-    """Insert, and treat a unique violation as "someone else got there first".
-
-    Two concurrent first requests from the same new user must produce one row, not
-    an integrity error the second caller sees as a 500.
-    """
+    """Insert, and treat a unique violation as "someone else got there first"."""
     session.add(
         User(
             firebase_uid=identity.provider_uid,
@@ -359,10 +283,6 @@ async def _provision(
             display_name=identity.display_name,
             photo_url=identity.photo_url,
             auth_providers=identity.providers,
-            # How the first administrator exists without a seed script. Also admin
-            # when auth is switched off entirely: the synthetic LOCAL_IDENTITY is
-            # never in bootstrap_admin_emails, and a single-user local stack with no
-            # administrator could never reach /admin/* to look at itself.
             role=(
                 UserRole.ADMIN
                 if (
@@ -387,8 +307,7 @@ async def _provision(
 
 
 def _refresh_profile(user: User, identity: VerifiedIdentity) -> bool:
-    """Mirror the provider's profile fields. True if anything actually changed —
-    an unconditional write would make every request a write."""
+    """Mirror the provider's profile fields."""
     changed = False
     for field, value in (
         ("display_name", identity.display_name),
@@ -407,7 +326,6 @@ async def _touch_last_seen(session: AsyncSession, user: User, throttle_seconds: 
     if user.last_seen_at is not None:
         last_seen = user.last_seen_at
         if last_seen.tzinfo is None:
-            # SQLite hands back naive datetimes; Postgres does not.
             last_seen = last_seen.replace(tzinfo=UTC)
         if now - last_seen < timedelta(seconds=throttle_seconds):
             return

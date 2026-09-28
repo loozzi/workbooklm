@@ -1,18 +1,6 @@
 # /src/services/suggestions.py
-"""A notebook's starter questions: when they are stale, and how a refresh is asked for.
 
-Shared by the worker, which regenerates them after an ingest, and the API, which
-serves them and asks for a refresh when it finds them stale. Both must agree on one
-thing — what "the notebook's current sources" means — so it is written once, here.
-
-Staleness is a fingerprint, not a timestamp: the SHA-256 of the notebook's processed
-source ids. Adding, deleting or finishing a source changes it; re-ingesting one does
-not, and nothing about the questions needs to change then either. The job compares
-the fingerprint when it *runs*, which makes every enqueue safe to repeat — a burst of
-ten ingests enqueues ten jobs, the first to run regenerates, and the rest find
-nothing to do.
-"""
-
+import asyncio
 import hashlib
 import uuid
 from collections.abc import Sequence
@@ -22,10 +10,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.source import Source, SourceStatus
+from rag.retrieval.vector_store import VectorStore
+from services.chat_answers import FollowupSuggesterProtocol
+from services.llm.usage import UsageSink
 
 log = structlog.get_logger(__name__)
 
 STARTER_JOB = "refresh_starter_questions"
+FOLLOWUPS_WAIT_SECONDS = 15.0
 
 
 def starter_fingerprint(source_ids: Sequence[uuid.UUID]) -> str:
@@ -35,8 +27,7 @@ def starter_fingerprint(source_ids: Sequence[uuid.UUID]) -> str:
 
 
 def starter_job_id(notebook_id: uuid.UUID, fingerprint: str) -> str:
-    """One queued job per notebook *state*: repeated reads of a stale notebook — a
-    client polling — enqueue it once, while a new state still gets its own job."""
+    """One queued job per notebook *state*, so repeated reads enqueue it once."""
     return f"starters:{notebook_id}:{fingerprint}"
 
 
@@ -53,12 +44,7 @@ async def processed_source_ids(session: AsyncSession, notebook_id: uuid.UUID) ->
 async def request_starter_refresh(
     enqueue, notebook_id: uuid.UUID, fingerprint: str, *, defer_seconds: float = 0
 ) -> None:
-    """Enqueue a regeneration. Never raises: a lost enqueue costs stale chips, and
-    the next read of the notebook asks again.
-
-    `enqueue` is whatever enqueues an arq job — `QueueClient.enqueue_job` in the API,
-    the worker's own `ctx["redis"].enqueue_job` — so both sides share one call shape.
-    """
+    """Enqueue a regeneration. Never raises: a lost enqueue only costs stale chips."""
     try:
         await enqueue(
             STARTER_JOB,
@@ -72,3 +58,36 @@ async def request_starter_refresh(
             notebook_id=str(notebook_id),
             error_type=type(exc).__name__,
         )
+
+
+async def suggest_followups_for(
+    suggester: FollowupSuggesterProtocol,
+    vector_store: VectorStore,
+    *,
+    question: str,
+    answer: str,
+    notebook_id: uuid.UUID,
+    chunk_ids: Sequence[uuid.UUID],
+    usage: UsageSink,
+) -> list[str]:
+    """Follow-ups for a saved answer, from the passages behind it. Never raises."""
+    try:
+        chunks = await vector_store.get_chunks(notebook_id, chunk_ids)
+    except Exception as exc:  # noqa: BLE001 - chips from the answer alone beat none
+        log.warning("chat.suggestions.passages_unavailable", error_type=type(exc).__name__)
+        chunks = []
+    try:
+        questions = await asyncio.wait_for(
+            suggester.suggest_followups(
+                question,
+                answer,
+                [chunk.text for chunk in chunks],
+                notebook_id=notebook_id,
+                usage=usage,
+            ),
+            timeout=FOLLOWUPS_WAIT_SECONDS,
+        )
+    except Exception as exc:  # noqa: BLE001 - TimeoutError included; a lost chip, not an error
+        log.warning("chat.suggestions.unavailable", error_type=type(exc).__name__)
+        return []
+    return [q.strip() for q in questions if isinstance(q, str) and q.strip()]

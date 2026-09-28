@@ -11,12 +11,9 @@ from botocore.exceptions import ClientError
 
 from config import StorageSettings
 
-# S3 answers head_* with a bare 404 and get/delete_* with a named code. Collected
-# in one place because to this class both only ever mean "no such object/bucket".
 _NOT_FOUND_CODES = frozenset({"404", "NotFound", "NoSuchKey", "NoSuchBucket"})
 _ALREADY_OWNED_CODES = frozenset({"BucketAlreadyOwnedByYou", "BucketAlreadyExists"})
 
-# delete_objects takes at most 1000 keys per call — a limit of the S3 API itself.
 _DELETE_BATCH = 1000
 
 
@@ -25,22 +22,11 @@ def _error_code(exc: ClientError) -> str:
 
 
 class ObjectStorage:
-    """S3/MinIO client with an explicit lifecycle, shaped like Database and VectorStore.
-
-    boto3 is synchronous, so every network call goes through asyncio.to_thread: the
-    API and the worker can await it without blocking the event loop. boto3.client()
-    itself runs in a thread too, since it blocks for a while loading the JSON files
-    describing the service.
-
-    Whoever opens it closes it: the API from its lifespan, the worker from
-    on_startup/on_shutdown, the CLI via `async with`. No global state.
-    """
+    """S3/MinIO client with an explicit lifecycle, shaped like Database and VectorStore."""
 
     def __init__(self, settings: StorageSettings) -> None:
         self._settings = settings
         self._client: BaseClient | None = None
-
-    # ── lifecycle ─────────────────────────────────────────────────────────────
 
     async def connect(self) -> None:
         """Build the client, then make sure the bucket exists. Calling it again is a no-op."""
@@ -57,8 +43,6 @@ class ObjectStorage:
         settings = self._settings
         config = Config(
             region_name=settings.region,
-            # MinIO serves path-style only; AWS accepts both, so setting it is harmless.
-            # With no custom endpoint, let boto3 choose (virtual-host style on AWS).
             s3={"addressing_style": "path"} if settings.endpoint else {},
             retries={"max_attempts": 3, "mode": "standard"},
         )
@@ -71,12 +55,7 @@ class ObjectStorage:
         )
 
     async def _ensure_bucket(self) -> None:
-        """Create the bucket if it is missing.
-
-        Head first, create second: in production, where the bucket already exists,
-        CreateBucket is never called, so an IAM role limited to reading and writing
-        objects still works.
-        """
+        """Create the bucket if it is missing."""
         client = self.client
         bucket = self._settings.bucket
         try:
@@ -88,12 +67,10 @@ class ObjectStorage:
 
         params: dict[str, Any] = {"Bucket": bucket}
         if self._settings.region != "us-east-1":
-            # us-east-1 is the one region that must NOT carry a LocationConstraint.
             params["CreateBucketConfiguration"] = {"LocationConstraint": self._settings.region}
         try:
             await asyncio.to_thread(client.create_bucket, **params)
         except ClientError as exc:
-            # Two workers starting together means one loses the race — that is fine.
             if _error_code(exc) not in _ALREADY_OWNED_CODES:
                 raise
 
@@ -122,15 +99,9 @@ class ObjectStorage:
             return False
         return True
 
-    # ── key layout (§4.3) ─────────────────────────────────────────────────────
-
     @staticmethod
     def key_for(notebook_id: object, source_id: object, filename: str) -> str:
-        """The key of an original file: `{notebook_id}/{source_id}/{filename}`.
-
-        The filename is kept intact for debuggability; the source_id directory
-        prevents name collisions.
-        """
+        """The key of an original file: `{notebook_id}/{source_id}/{filename}`."""
         return f"{notebook_id}/{source_id}/{filename}"
 
     @staticmethod
@@ -139,8 +110,6 @@ class ObjectStorage:
         if source_id is None:
             return f"{notebook_id}/"
         return f"{notebook_id}/{source_id}/"
-
-    # ── object operations ─────────────────────────────────────────────────────
 
     async def put(
         self,
@@ -195,12 +164,7 @@ class ObjectStorage:
         )
 
     async def delete_prefix(self, prefix: str) -> int:
-        """Delete every object under `prefix` and return how many were deleted.
-
-        Used when a notebook or a source is removed: the §4.3 layout exists precisely
-        so this stays a single call. The whole loop runs in one thread because the
-        paginator blocks.
-        """
+        """Delete every object under `prefix` and return how many were deleted."""
         client = self.client
         bucket = self._settings.bucket
 
@@ -240,17 +204,7 @@ class ObjectStorage:
         method: Literal["get_object", "put_object"] = "get_object",
         inline_as: str | None = None,
     ) -> str:
-        """A presigned URL letting a browser download (get) or upload (put) directly.
-
-        No network call — boto3 signs locally — but it stays async for consistency
-        with the rest of this class, and because signing reads credentials.
-
-        `inline_as` signs response overrides (`response-content-type`,
-        `response-content-disposition: inline`) into a GET, so the browser displays
-        the object as that type instead of saving it. Overrides rather than the
-        stored `ContentType`: an upload's is whatever the client claimed, and a
-        `.md` saved as `application/octet-stream` would download rather than show.
-        """
+        """A presigned URL letting a browser download (get) or upload (put) directly."""
         params: dict[str, Any] = {"Bucket": self._settings.bucket, "Key": key}
         if inline_as is not None:
             params["ResponseContentType"] = inline_as
@@ -261,8 +215,6 @@ class ObjectStorage:
             Params=params,
             ExpiresIn=expires_in if expires_in is not None else self._settings.presign_expires,
         )
-
-    # ── context manager ───────────────────────────────────────────────────────
 
     async def __aenter__(self) -> "ObjectStorage":
         await self.connect()

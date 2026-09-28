@@ -68,8 +68,8 @@ graph TB
 | `src/models/` | sqlalchemy | `src/rag/`, `src/api/` |
 | `src/repo/` | sqlalchemy, `src/models/`, `api.dependencies.SessionDep` (for its `Annotated` DI alias) | `src/rag/`, `src/api/routes` |
 | `src/services/` | sqlalchemy, redis/arq, boto3, firebase-admin, `src/repo/`, `src/rag/` (the answer engine); `sources.py` also `api.dependencies`/`api.errors`, because intake raises the API's error codes | `src/api/routes` |
-| `src/services/llm/` | langchain, tiktoken, `config.Settings` as an argument | everything else in the project — it is a leaf, because `rag/` imports it. Not `deepagents`/`langgraph` either |
-| `src/services/agent_answers.py`, `src/services/agent/` *(planned, D47)* | deepagents, langgraph, `src/rag/`, `src/services/llm/`, `src/common/tracing` | the only modules allowed `deepagents`/`langgraph`; `src/rag/` never imports them |
+| `src/services/llm/` | langchain, tiktoken, `config.Settings` as an argument | everything else in the project — it is a leaf, because `rag/` imports it. Not `langgraph`/`langchain.agents` either |
+| `src/services/agent_answers.py`, `src/agents/` *(D47, partly built)* | langgraph, `langchain.agents`, `src/rag/`, `src/services/llm/`, `src/common/tracing` | the only modules allowed `langgraph`/`langchain.agents`; `src/rag/` never imports them |
 | `src/common/` | structlog, opentelemetry/phoenix, `config` | `src/rag/` must not import it |
 | `src/api/` | `src/rag/`, `src/models/`, `src/repo/`, `src/services/`, `src/common/`, fastapi | `src/workers/` |
 | `src/workers/` | `src/rag/`, `src/models/`, `src/repo/`, `src/services/`, `src/common/`, arq | `src/api/` |
@@ -105,7 +105,8 @@ src/
 │                        sources.py (intake) · chat_stream/chat_runner/chat_answers (the gateway)
 │                        rag_answers.py (the engine behind the gateway)
 │                        agent_answers.py + agent/  ◇ planned (D47): the agent engine —
-│                          tools (search_notebook) · citations (registry) · middleware · prompts
+│                          tools (search_notebook → content + artifact of sources) ·
+│                          citations (NumberedSource, CitationNumbering) · middleware · prompts
 │   └── llm/             the only door to a model, shared with rag/ (D27):
 │                          client · embeddings (metered) · factory · pricing · schemas · usage
 │                          (+ callbacks: UsageCallbackHandler, planned D47)
@@ -203,14 +204,14 @@ POST /chat             insert question → ChatRunner.start(producer) → 202 {t
 producer task          RetrievalPipeline.aretrieve()  → condense → rewrite → search → fuse → rerank
 (services/)            GenerationService              → stream tokens → [n] → citations
                        persist answer + citations     → "answered"
-                       CitationVerifier               → "citation_verified" per claim
+                       CitationVerifier               → scored "citation" per claim
                        ledger rows                    → "done"
    │                   every event → XADD to the thread's Redis Stream
    ▼
 GET /chat/threads/{id}/events   reads the stream as SSE; Last-Event-ID resumes
 ```
 
-With `chat.engine = "agent"` (planned, D47) the first two lines of the producer become one Deep Agents run: the model calls `search_notebook(query)` as many times as it needs (each call is a scoped `RetrievalPipeline.aretrieve`), and only its final turn is streamed as tokens. Citations are then extracted by the same shared code against the run's `CitationRegistry`, and everything from "persist" down is unchanged. Detail: `architecture.md` §5.7.
+With `chat.engine = "agent"` (planned, D47) the first two lines of the producer become one agent run (`create_agent`): the model calls `search_notebook(query)` as many times as it needs (each call is a scoped `RetrievalPipeline.aretrieve`), and only its final turn is streamed as tokens. Each call returns its sources with its output (`ToolMessage.artifact`), and the engine collects them from the stream. Citations are then extracted by the same shared code against that collected list, and everything from "persist" down is unchanged. Detail: `architecture.md` §5.7.
 
 Verification runs after generation and before the response is finalized. It is a distinct component rather than a prompt instruction, because the whole point is to check the model's work independently of the model.
 
@@ -297,7 +298,7 @@ How to add the things most likely to be added.
 | **A new candidate source** (the Phase 8 graph) | Return `list[ScoredChunk]` and let RRF fusion merge it in | Inject facts into the prompt directly — that bypasses citation verification |
 | **An identity provider** (Auth0, Cognito) | Implement `IdentityVerifier`, add an `auth.provider` value, construct it in `build_identity_verifier` | Let the provider's vocabulary — claims, custom fields, SDK types — leak past that file |
 | **A role** (e.g. `reviewer`) | Extend the `UserRole` enum + migration, add a dependency next to `require_admin` | Compare `user.role` inside a route handler. The check belongs in `api/auth.py` or it will be missing from the next route |
-| **An agent tool** *(once D47 is built)* | A factory in `services/agent/tools.py` that closes over the run's scope and exposes only the arguments the model should choose; read-only unless a decision record says otherwise | Give a tool a `notebook_id`, `source_ids` or `user_id` argument. The model — and any instruction inside a source — would then pick the scope |
+| **An agent tool** | A module-level tool in `agents/tools/` (as `search_notebook.py` does) that takes what it needs from `runtime: ToolRuntime[AgentContext]`, such as the search the engine has already scoped, and exposes only the arguments the model should choose. A new per-run value is a field on `AgentContext` (`agents/state.py`), bound to its scope by the engine, never a closure in the tool; read-only unless a decision record says otherwise | Give a tool a `notebook_id`, `source_ids` or `user_id` argument. The model — and any instruction inside a source — would then pick the scope |
 | **Sharing a notebook** | A `notebook_members` join table, consulted inside `owned_notebook` | Add a second ownership check anywhere else — the boundary is the point |
 
 Two general rules are doing the work in that table. **Anything that contributes evidence must contribute chunks** — the constraint that keeps grounding intact as the system grows, and the reason the graph layer required no changes to generation or verification. And **anything that decides permission lives in `api/auth.py`** — the constraint that keeps authorization from becoming twenty near-identical checks, one of which is wrong.

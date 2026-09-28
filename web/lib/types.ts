@@ -94,6 +94,8 @@ export interface ChatMessage {
   variants?: AnswerVariant[];
   // Assistant turns only: the follow-up questions generated after this answer.
   suggested_questions?: string[];
+  // Assistant turns only: the agent's tool calls, as their `tool` events left them.
+  tool_calls?: ToolCall[];
 }
 
 /** GET /notebooks/{id}/starter-questions. `pending`: the worker is regenerating
@@ -221,4 +223,19 @@ export interface AdminAction {
 export interface AuditLog {
   total: number;
   actions: AdminAction[];
+}
+
+// One agent tool call, merged from its `tool` events by `id`: `running` first
+// (possibly twice — the second adds `input`), then `done` or `error` with `output`.
+export interface ToolCall {
+  id: string;
+  name: string;
+  // `stopped` only in history: the answer ended while the call was running.
+  state: "running" | "done" | "error" | "stopped";
+  input?: Record<string, unknown>;
+  output?: {
+    hits?: number;
+    sources?: { index: number; source_id: string; chunk_id: string; text: string }[];
+    text?: string;
+  };
 }
