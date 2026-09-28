@@ -24,6 +24,11 @@ TOOL_DONE = "done"
 TOOL_ERROR = "error"
 TOOL_PREVIEW_CHARS = 300
 
+# A reply to "hi" needs no search, but a long sourceless reply is the model answering
+# from its own knowledge, which the abstention replaces.
+SMALL_TALK_MAX_CHARS = 300
+_MARKER = re.compile(r"\[\s*\d")
+
 FLUSH_MIN_SENTENCE_CHARS = 80
 FLUSH_CHARS = 200
 _SENTENCE_END = re.compile(r"[.!?。](\s|$)|\n")
@@ -39,6 +44,7 @@ class StreamTranslator:
     def __init__(self) -> None:
         self._artifacts: list[list[NumberedSource]] = []
         self._has_source = False
+        self._searched = False
         self._turn_id: str | None = None
         self._turn_state = _BUFFERING
         self._buffer: list[str] = []
@@ -88,7 +94,8 @@ class StreamTranslator:
 
     def finish(self) -> list[tuple[str, dict]]:
         """The stream ended: the last turn was the answer, whatever its length."""
-        events = self._end_turn()
+        events = self._flush() if self._is_small_talk() else []
+        events += self._end_turn()
         if not self._generating_sent:
             log.info("agent.no_sources", artifacts=len(self._artifacts))
             events += [
@@ -118,8 +125,18 @@ class StreamTranslator:
             )
         return events
 
+    def _is_small_talk(self) -> bool:
+        """A short, uncited final reply from a run that never searched."""
+        if self._searched or self._has_source or self._turn_state != _BUFFERING:
+            return False
+        text = "".join(self._buffer).strip()
+        return 0 < len(text) <= SMALL_TALK_MAX_CHARS and not _MARKER.search(text)
+
     def _collect(self, message: ToolMessage) -> None:
-        if message.name != SEARCH_TOOL_NAME or not message.artifact:
+        if message.name != SEARCH_TOOL_NAME:
+            return
+        self._searched = True
+        if not message.artifact:
             return
         self._artifacts.append(list(message.artifact))
         self._has_source = True

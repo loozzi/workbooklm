@@ -305,3 +305,13 @@ async def test_a_marker_with_no_source_behind_it_is_not_cited():
     events = await collect(engine(model, FakePipeline([scored(0)]), verify=False))
 
     assert [p["index"] for n, p in events if n == "citation"] == [1]
+
+
+async def test_small_talk_is_answered_without_a_search():
+    model = ScriptedAgentModel(turns=[say("Hello! Ask me about your documents.")])
+    pipeline = FakePipeline()
+    events = await collect(engine(model, pipeline), question="hi")
+
+    assert tokens(events).strip() == "Hello! Ask me about your documents."
+    assert pipeline.queries == []
+    assert not [name for name, _ in events if name in ("tool", "citation")]

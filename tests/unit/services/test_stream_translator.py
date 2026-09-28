@@ -124,6 +124,19 @@ def test_no_token_before_a_source_and_no_answer_without_one():
     assert translator.sources == []
 
 
+def test_a_short_reply_without_a_search_is_small_talk_and_reaches_the_wire():
+    _, events = run(text("t1", "Hi! Ask me anything "), text("t1", "about your sources."))
+
+    assert tokens(events) == "Hi! Ask me anything about your sources."
+    assert ("status", {"stage": "generating"}) in events
+
+
+def test_a_short_sourceless_reply_with_a_marker_is_still_replaced():
+    _, events = run(text("t1", "RRF uses k = 60 [1]."))
+
+    assert tokens(events) == NO_CONTEXT_ANSWER
+
+
 def test_searches_that_found_nothing_end_in_the_abstention():
     empty = part(ToolMessage(content="No passages", tool_call_id="c", name="search_notebook",
                              artifact=[]))
