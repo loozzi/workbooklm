@@ -131,22 +131,31 @@ class FakePipeline:
         )
 
 
-def settings(**agent) -> Settings:
+def settings(verify: bool = True, **agent) -> Settings:
     return Settings(
         _env_file=None,
         environment="test",
         auth=AuthSettings(enabled=True, provider="dev"),
         llm=LLMSettings(provider="openai", model="gpt-4o-mini", api_key="unused"),
-        inference=InferenceSettings(sparse_enabled=False, fusion_strategy="none"),
+        inference=InferenceSettings(
+            sparse_enabled=False, fusion_strategy="none", verify_citations=verify
+        ),
         agent=AgentSettings(**agent),
     )
 
 
-def engine(model, pipeline, **agent) -> AgentAnswerEngine:
+class SameVectorEmbedder:
+    """Embeds every text to one vector, so every citation scores 1.0."""
+
+    async def abatch_embed(self, texts, dimension=None):
+        return [[1.0] * dimension for _ in texts]
+
+
+def engine(model, pipeline, embedder=None, verify=True, **agent) -> AgentAnswerEngine:
     built = AgentAnswerEngine(
-        settings=settings(**agent),
+        settings=settings(verify, **agent),
         chat_model=model,
-        embedding_service=object(),
+        embedding_service=embedder or object(),
         vector_store=object(),
     )
     built._pipeline = lambda notebook_id, usage: pipeline
@@ -169,7 +178,7 @@ async def test_a_search_then_an_answer_becomes_searching_generating_and_tokens()
     events = await collect(engine(model, FakePipeline([scored(0)])))
 
     stages = [payload["stage"] for name, payload in events if name == "status"]
-    assert stages == ["searching", "generating"]
+    assert stages == ["searching", "generating", "verifying"]
     statuses = [event for event in events if event[0] == "status"]
     assert statuses[0] == ("status", {"stage": "searching", "query": "reciprocal rank fusion"})
     tools = [payload for name, payload in events if name == "tool"]
@@ -260,3 +269,39 @@ async def test_the_step_limit_is_a_safety_net_that_raises():
     model = ScriptedAgentModel(turns=[search("again")])
     with pytest.raises(GraphRecursionError):
         await collect(engine(model, FakePipeline(), recursion_limit=5))
+
+
+async def test_each_marker_becomes_a_pending_citation_then_a_scored_one():
+    model = ScriptedAgentModel(turns=[search("rrf"), say(ANSWER)])
+    run = AnswerRun()
+    events = await collect(
+        engine(model, FakePipeline([scored(0)]), embedder=SameVectorEmbedder()), run=run
+    )
+
+    citations = [payload for name, payload in events if name == "citation"]
+    assert [(c["index"], c["pending"], c["verified"]) for c in citations] == [
+        (1, True, False),
+        (1, False, True),
+    ]
+    assert citations[0]["source_ids"] == [str(SOURCE)]
+    assert citations[0]["source_chunk_ids"] == [str(scored(0).chunk.point_id)]
+    names = [name for name, _ in events]
+    assert names.index("citation") > max(i for i, n in enumerate(names) if n == "token")
+    assert run.passages == ["Passage number 0."]
+    assert len(run.retrieved_chunks) == 1
+
+
+async def test_without_verification_citations_are_sent_once_and_final():
+    model = ScriptedAgentModel(turns=[search("rrf"), say(ANSWER)])
+    events = await collect(engine(model, FakePipeline([scored(0)]), verify=False))
+
+    citations = [payload for name, payload in events if name == "citation"]
+    assert [(c["index"], c["pending"]) for c in citations] == [(1, False)]
+    assert "verifying" not in [p.get("stage") for n, p in events if n == "status"]
+
+
+async def test_a_marker_with_no_source_behind_it_is_not_cited():
+    model = ScriptedAgentModel(turns=[search("rrf"), say("Made up [7]. " + ANSWER)])
+    events = await collect(engine(model, FakePipeline([scored(0)]), verify=False))
+
+    assert [p["index"] for n, p in events if n == "citation"] == [1]

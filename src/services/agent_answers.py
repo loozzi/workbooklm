@@ -2,6 +2,7 @@
 
 import uuid
 from collections.abc import AsyncIterator, Sequence
+from contextlib import aclosing
 from functools import cached_property
 
 import structlog
@@ -14,12 +15,14 @@ from agents.citations import CitationNumbering
 from agents.state import AgentContext, NotebookSearch
 from agents.stream import StreamTranslator
 from common.tracing import operation_span
+from rag.generation.citations import claims_by_marker, extract_citations
 from rag.retrieval.pipeline import RetrievalPipeline
-from rag.schemas import ChatTurn, ScoredChunk
+from rag.schemas import ChatTurn, CitationEvent, ScoredChunk, StatusStage
 from services.chat_answers import AnswerRun
+from services.chat_stream import EVENT_CITATION, EVENT_STATUS, EVENT_TOKEN
 from services.llm.callbacks import UsageCallbackHandler
 from services.llm.usage import UsageSink
-from services.rag_answers import ModelAnswerEngine, _retrieval_attributes
+from services.rag_answers import ModelAnswerEngine, _retrieval_attributes, snapshot
 
 log = structlog.get_logger(__name__)
 
@@ -41,11 +44,12 @@ class AgentAnswerEngine(ModelAnswerEngine):
         run: AnswerRun | None = None,
         **_: object,
     ) -> AsyncIterator[tuple[str, dict]]:
-        """One answer as wire events: `status`es, then `token`s."""
+        """One answer as wire events: `status`es, `token`s, then a `citation` per marker."""
         if notebook_id is None:
             raise ValueError("AgentAnswerEngine.answer requires a notebook_id")
 
-        usage = (run or AnswerRun()).usage
+        run = run or AnswerRun()
+        usage = run.usage
         agent_settings = self._settings.agent
         context = AgentContext(
             search=self._search(notebook_id, source_ids, usage),
@@ -69,6 +73,7 @@ class AgentAnswerEngine(ModelAnswerEngine):
         }
 
         translator = StreamTranslator()
+        pieces: list[str] = []
         async for part in self._agent.astream(
             {"messages": self._messages(question, history)},
             config=config,
@@ -78,9 +83,46 @@ class AgentAnswerEngine(ModelAnswerEngine):
             version="v2",
         ):
             for event in translator.feed(part):
+                if event[0] == EVENT_TOKEN:
+                    pieces.append(event[1]["text"])
                 yield event
         for event in translator.finish():
             yield event
+
+        sources = translator.sources
+        run.retrieved_chunks = snapshot(sources)
+        run.passages = [scored.chunk.text for scored in sources]
+        async for event in self._citations("".join(pieces), sources, notebook_id, usage):
+            yield event
+
+    async def _citations(
+        self,
+        text: str,
+        sources: Sequence[ScoredChunk],
+        notebook_id: uuid.UUID,
+        usage: UsageSink,
+    ) -> AsyncIterator[tuple[str, dict]]:
+        """A pending `citation` per marker the answer used, then each one scored."""
+        claims = claims_by_marker(text)
+        citations = extract_citations(text, [scored.chunk for scored in sources], claims)
+        if not citations:
+            return
+        verify = self._settings.inference.verify_citations
+        for citation in citations:
+            yield EVENT_CITATION, _wire(CitationEvent.of(citation, pending=verify))
+        if not verify:
+            return
+
+        yield EVENT_STATUS, {"stage": StatusStage.VERIFYING.value}
+        # Unlike `GenerationService`, nothing is prefetched while tokens stream: the
+        # agent's sources are only final once the run is.
+        session = self._verifier(notebook_id, usage).session(sources)
+        try:
+            async with aclosing(session.scores(citations, claims)) as scores:
+                async for verified in scores:
+                    yield EVENT_CITATION, _wire(CitationEvent.of(verified))
+        finally:
+            await session.aclose()
 
     def _messages(self, question: str, history: Sequence[ChatTurn]) -> list[BaseMessage]:
         """The last `history_turns` of the conversation, then the question."""
@@ -128,3 +170,7 @@ class AgentAnswerEngine(ModelAnswerEngine):
             embedding_dimension=self._settings.embedding.dimensions,
             sparse_encoder=self._sparse_encoder,
         )
+
+
+def _wire(event: CitationEvent) -> dict:
+    return event.model_dump(mode="json", exclude={"type"})

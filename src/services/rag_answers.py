@@ -31,6 +31,7 @@ from rag.schemas import (
     GenerationConfig,
     RetrievalConfig,
     RetrievalResult,
+    ScoredChunk,
     StatusEvent,
     StatusStage,
     TokenEvent,
@@ -126,6 +127,14 @@ class ModelAnswerEngine:
             notebook_id=notebook_id,
         )
 
+    def _verifier(self, notebook_id: uuid.UUID | None, usage: UsageSink) -> CitationVerifier:
+        """Scores each citation against its passage, billed as `embed_verify`."""
+        return CitationVerifier(
+            self._embedder("embed_verify", notebook_id, usage),
+            embedding_dimension=self._settings.embedding.dimensions,
+            similarity_threshold=self._settings.inference.verification_threshold,
+        )
+
 
 class RagAnswerEngine(ModelAnswerEngine):
     """Retrieval + generation behind the `AnswerEngineProtocol` the gateway reads."""
@@ -169,15 +178,12 @@ class RagAnswerEngine(ModelAnswerEngine):
             source_ids,
         )
         timings.record_retrieval(result.timings, elapsed_ms(started))
-        run.retrieved_chunks = _snapshot(result)
+        run.retrieved_chunks = snapshot(result.chunks)
         run.passages = [scored.chunk.text for scored in result.chunks]
 
-        verifier = CitationVerifier(
-            self._embedder("embed_verify", notebook_id, usage),
-            embedding_dimension=self._settings.embedding.dimensions,
-            similarity_threshold=self._settings.inference.verification_threshold,
+        generation = GenerationService(
+            llm, self._verifier(notebook_id, usage), self._generation_config
         )
-        generation = GenerationService(llm, verifier, self._generation_config)
         async for event in _timed_generation(
             generation.astream_answer(question, result.chunks, turns), timings
         ):
@@ -243,7 +249,7 @@ def _to_wire(event: AnswerStreamEvent) -> tuple[str, dict]:
     return event.type, event.model_dump(mode="json", exclude={"type"})
 
 
-def _snapshot(result: RetrievalResult) -> list[dict]:
+def snapshot(chunks: Sequence[ScoredChunk]) -> list[dict]:
     """What retrieval returned, as the JSON a human reads when an answer looks wrong."""
     return [
         {
@@ -253,7 +259,7 @@ def _snapshot(result: RetrievalResult) -> list[dict]:
             "score": scored.score,
             "retriever": scored.source,
         }
-        for scored in result.chunks
+        for scored in chunks
     ]
 
 
