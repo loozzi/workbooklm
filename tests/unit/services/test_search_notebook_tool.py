@@ -107,7 +107,9 @@ async def test_each_search_announces_itself_with_its_query():
 
     await run.call("what is RRF?")
 
-    assert run.written == [{"stage": "searching", "query": "what is RRF?"}]
+    assert run.written == [
+        {"stage": "searching", "query": "what is RRF?", "tool_call_id": "call-1"}
+    ]
 
 
 async def test_no_hits_is_a_message_for_the_model_not_an_error():

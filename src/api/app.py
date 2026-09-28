@@ -17,6 +17,7 @@ from common.logging import configure_logging
 from common.tracing import TracedEmbeddingService, TracedVectorStore, configure_tracing
 from config import Settings, get_settings
 from rag.retrieval.vector_store import VectorStore
+from services.agent_answers import AgentAnswerEngine
 from services.chat_answers import AnswerEngineProtocol, PlaceholderAnswerEngine
 from services.chat_runner import ChatRunner
 from services.chat_stream import ChatStream
@@ -73,15 +74,26 @@ def _build_answer_engine(
         )
         return PlaceholderAnswerEngine()
 
-    return RagAnswerEngine(
-        settings=settings,
-        chat_model=chat_model,
-        embedding_service=TracedEmbeddingService(
-            build_embedding_service(settings), model_name=settings.embedding.model
-        ),
-        vector_store=TracedVectorStore(vector_store),
-        sparse_encoder=build_sparse_encoder(settings),
-    )
+    if settings.chat.engine == "rag":
+        return RagAnswerEngine(
+            settings=settings,
+            chat_model=chat_model,
+            embedding_service=TracedEmbeddingService(
+                build_embedding_service(settings), model_name=settings.embedding.model
+            ),
+            vector_store=TracedVectorStore(vector_store),
+            sparse_encoder=build_sparse_encoder(settings),
+        )
+    elif settings.chat.engine == "agent":
+        return AgentAnswerEngine(
+            settings=settings,
+            chat_model=chat_model,
+            embedding_service=TracedEmbeddingService(
+                build_embedding_service(settings), model_name=settings.embedding.model
+            ),
+            vector_store=TracedVectorStore(vector_store),
+            sparse_encoder=build_sparse_encoder(settings),
+        )
 
 
 class RequestContextMiddleware:

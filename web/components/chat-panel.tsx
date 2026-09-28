@@ -6,7 +6,7 @@ import { useToken } from "@/lib/token-store";
 import { AnswerActions, VariantSwitcher } from "@/components/answer-actions";
 import { apiFetch, describeError } from "@/lib/api";
 import { useApi } from "@/lib/use-api";
-import { useChatThread } from "@/lib/use-chat-thread";
+import { useChatThread, type ToolCall } from "@/lib/use-chat-thread";
 import { forgetThread, rememberThread, useStoredThread } from "@/lib/thread-store";
 import { useDismiss } from "@/lib/use-dismiss";
 import { fromHistory, fromWire, type CitationView } from "@/lib/citations";
@@ -23,6 +23,8 @@ import { ConfirmPopover } from "@/components/ui/confirm-popover";
 
 const STAGE_LABEL: Record<string, string> = {
   retrieving: "Searching your sources…",
+  searching: "Searching your sources…",
+  delegating: "Handing off to a helper…",
   generating: "Writing the answer…",
   verifying: "Checking citations…",
 };
@@ -490,6 +492,7 @@ export function ChatPanel({
               <AssistantTurn
                 notebookId={notebookId}
                 text={stream.text}
+                tools={stream.tools}
                 citations={liveCitations}
                 sources={sourceMap}
                 streaming={streaming}
@@ -771,9 +774,59 @@ function QuestionEditor({
   );
 }
 
+const TOOL_LABEL: Record<string, string> = {
+  search_notebook: "Search",
+  task: "Helper",
+};
+
+/** The agent's tool calls, one expandable row each: what it ran, how it went, what came back. */
+function ToolLog({ tools, sources }: { tools: ToolCall[]; sources: Map<string, Source> }) {
+  return (
+    <div className="mb-2 space-y-1">
+      {tools.map((t) => {
+        const query = typeof t.input?.query === "string" ? t.input.query : null;
+        return (
+          <details key={t.id} className="group rounded-md border border-line bg-surface text-xs">
+            <summary className="flex cursor-pointer list-none items-center gap-2 px-2 py-1 text-muted">
+              {t.state === "running" ? (
+                <LoaderCircle className="size-3.5 shrink-0 animate-spin" />
+              ) : t.state === "error" ? (
+                <CircleAlert className="size-3.5 shrink-0 text-bad" />
+              ) : (
+                <Check className="size-3.5 shrink-0 text-ok" />
+              )}
+              <span className="font-medium text-text">{TOOL_LABEL[t.name] ?? t.name}</span>
+              {query && <span className="min-w-0 truncate">“{query}”</span>}
+              {t.output?.hits !== undefined && <span className="shrink-0">· {t.output.hits} passages</span>}
+              <ChevronDown className="ml-auto size-3.5 shrink-0 transition group-open:rotate-180" />
+            </summary>
+            <div className="space-y-1.5 border-t border-line px-2 py-1.5 text-muted">
+              {t.state === "running" && <p>Running…</p>}
+              {t.output?.sources?.map((s) => (
+                <p key={s.chunk_id}>
+                  <span className="font-medium text-text">
+                    [{s.index}]{" "}
+                    {(() => {
+                      const src = sources.get(s.source_id);
+                      return src ? displayName(src) : "";
+                    })()}
+                  </span>{" "}
+                  {s.text}
+                </p>
+              ))}
+              {t.output?.text && <p className="whitespace-pre-wrap">{t.output.text}</p>}
+            </div>
+          </details>
+        );
+      })}
+    </div>
+  );
+}
+
 function AssistantTurn({
   notebookId,
   text,
+  tools = [],
   citations,
   sources,
   streaming = false,
@@ -783,6 +836,7 @@ function AssistantTurn({
 }: {
   notebookId: string;
   text: string;
+  tools?: ToolCall[];
   citations: CitationView[];
   sources: Map<string, Source>;
   streaming?: boolean;
@@ -810,6 +864,7 @@ function AssistantTurn({
         <Sparkles className="size-3" />
       </span>
       <div className="min-w-0 flex-1">
+        {tools.length > 0 && <ToolLog tools={tools} sources={sources} />}
         {status ? (
           <p className="flex items-center gap-2 pt-1 text-sm text-muted">
             <LoaderCircle className="size-4 animate-spin" /> {status}

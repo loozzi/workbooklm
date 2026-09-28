@@ -9,6 +9,7 @@ from redis.asyncio import Redis
 EVENT_TOKEN = "token"
 EVENT_CITATION = "citation"
 EVENT_STATUS = "status"
+EVENT_TOOL = "tool"
 EVENT_DONE = "done"
 EVENT_ERROR = "error"
 EVENT_TITLE = "title"

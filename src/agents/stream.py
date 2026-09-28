@@ -10,7 +10,7 @@ from agents.citations import NumberedSource, collect_sources
 from agents.tools.search_notebook import STAGE_SEARCHING
 from rag.generation.prompts import NO_CONTEXT_ANSWER
 from rag.schemas import ScoredChunk
-from services.chat_stream import EVENT_STATUS, EVENT_TOKEN
+from services.chat_stream import EVENT_STATUS, EVENT_TOKEN, EVENT_TOOL
 
 log = structlog.get_logger(__name__)
 
@@ -18,6 +18,11 @@ SEARCH_TOOL_NAME = "search_notebook"
 TASK_TOOL_NAME = "task"
 STAGE_GENERATING = "generating"
 STAGE_DELEGATING = "delegating"
+
+TOOL_RUNNING = "running"
+TOOL_DONE = "done"
+TOOL_ERROR = "error"
+TOOL_PREVIEW_CHARS = 300
 
 FLUSH_MIN_SENTENCE_CHARS = 80
 FLUSH_CHARS = 200
@@ -55,7 +60,8 @@ class StreamTranslator:
 
         if isinstance(message, ToolMessage):
             self._collect(message)
-            return self._end_turn() if not namespace else []
+            events = [_tool_finished(message)]
+            return events + (self._end_turn() if not namespace else [])
 
         if any(segment.startswith("tools:") for segment in namespace):
             return []
@@ -94,9 +100,23 @@ class StreamTranslator:
 
     def _custom(self, data: Any) -> list[tuple[str, dict]]:
         """A `search_notebook` announcing itself through `runtime.stream_writer`."""
-        if isinstance(data, dict) and data.get("stage") == STAGE_SEARCHING:
-            return [(EVENT_STATUS, data)]
-        return []
+        if not isinstance(data, dict) or data.get("stage") != STAGE_SEARCHING:
+            return []
+        status = {"stage": STAGE_SEARCHING, "query": data.get("query")}
+        events: list[tuple[str, dict]] = [(EVENT_STATUS, status)]
+        if call_id := data.get("tool_call_id"):
+            events.append(
+                (
+                    EVENT_TOOL,
+                    {
+                        "id": call_id,
+                        "name": SEARCH_TOOL_NAME,
+                        "state": TOOL_RUNNING,
+                        "input": {"query": data.get("query")},
+                    },
+                )
+            )
+        return events
 
     def _collect(self, message: ToolMessage) -> None:
         if message.name != SEARCH_TOOL_NAME or not message.artifact:
@@ -109,11 +129,17 @@ class StreamTranslator:
             log.warning("agent.narration_leaked", turn=self._turn_id)
         self._turn_state = _TOOL
         self._buffer.clear()
-        return [
-            (EVENT_STATUS, {"stage": STAGE_DELEGATING})
-            for chunk in message.tool_call_chunks
-            if chunk.get("name") == TASK_TOOL_NAME
-        ]
+        events: list[tuple[str, dict]] = []
+        # Only a call's first chunk carries its name; the rest stream its arguments.
+        for chunk in message.tool_call_chunks:
+            if not chunk.get("name") or not chunk.get("id"):
+                continue
+            if chunk["name"] == TASK_TOOL_NAME:
+                events.append((EVENT_STATUS, {"stage": STAGE_DELEGATING}))
+            events.append(
+                (EVENT_TOOL, {"id": chunk["id"], "name": chunk["name"], "state": TOOL_RUNNING})
+            )
+        return events
 
     def _end_turn(self) -> list[tuple[str, dict]]:
         """Close the current turn."""
@@ -135,6 +161,30 @@ class StreamTranslator:
             self._generating_sent = True
         events.append((EVENT_TOKEN, {"text": text}))
         return events
+
+
+def _tool_finished(message: ToolMessage) -> tuple[str, dict]:
+    """A tool's result as a `tool` event: its state and what it returned, trimmed."""
+    output: dict[str, Any] = {}
+    if message.name == SEARCH_TOOL_NAME and message.artifact:
+        output["hits"] = len(message.artifact)
+        output["sources"] = [
+            {
+                "index": s.index,
+                "source_id": str(s.chunk.chunk.source_id),
+                "chunk_id": str(s.chunk.chunk.point_id),
+                "text": s.chunk.chunk.text[:TOOL_PREVIEW_CHARS],
+            }
+            for s in message.artifact
+        ]
+    else:
+        output["text"] = message.text[:TOOL_PREVIEW_CHARS]
+    return EVENT_TOOL, {
+        "id": message.tool_call_id,
+        "name": message.name,
+        "state": TOOL_ERROR if message.status == "error" else TOOL_DONE,
+        "output": output,
+    }
 
 
 def _looks_like_an_answer(text: str) -> bool:

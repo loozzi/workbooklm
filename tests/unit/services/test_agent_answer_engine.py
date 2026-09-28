@@ -170,7 +170,12 @@ async def test_a_search_then_an_answer_becomes_searching_generating_and_tokens()
 
     stages = [payload["stage"] for name, payload in events if name == "status"]
     assert stages == ["searching", "generating"]
-    assert events[0] == ("status", {"stage": "searching", "query": "reciprocal rank fusion"})
+    statuses = [event for event in events if event[0] == "status"]
+    assert statuses[0] == ("status", {"stage": "searching", "query": "reciprocal rank fusion"})
+    tools = [payload for name, payload in events if name == "tool"]
+    assert [t["state"] for t in tools] == ["running", "running", "done"]
+    assert tools[1]["input"] == {"query": "reciprocal rank fusion"}
+    assert len({t["id"] for t in tools}) == 1
     assert tokens(events).strip() == ANSWER
 
 

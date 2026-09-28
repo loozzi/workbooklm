@@ -1746,13 +1746,14 @@ event: done
 data: {"session_id": "uuid", "answer_id": "uuid", "generation_time_ms": 3200, "model_name": "gpt-4o-mini", "chunks_used_count": 5, "stopped": false}
 ```
 
-**The eight events.** A client that handles these handles every answer. A client
+**The nine events.** A client that handles these handles every answer. A client
 that ignores `answered` and the scored copies of `citation` still works: it reads every
 citation as unverified until `done`, then reloads the message with its scores.
 
 | Event | Payload | Meaning |
 |---|---|---|
 | `status` | `{"stage": "retrieving" \| "generating" \| "verifying"}`; with the agent engine (D47, planned) also `{"stage": "searching", "query": "..."}` once per search and `{"stage": "delegating"}` when a subagent starts | Progress, for a UI that wants to say what is happening. Optional and repeatable; never required to appear. The agent engine sends `searching` in place of `retrieving`, possibly several times. A client that doesn't know a stage should ignore it |
+| `tool` | `{"id", "name", "state": "running" \| "done" \| "error", "input"?, "output"?}` | Agent engine only: one tool call's progress, for a UI that shows a tool log. `id` is the model's tool-call id; merge events by it. `running` is sent when the call starts and again from `search_notebook` with `input: {"query"}`; the last event is `done` or `error` with `output` — `{"hits", "sources": [{"index", "source_id", "chunk_id", "text"}]}` for a search, `{"text"}` otherwise, texts cut to 300 characters. Includes a subagent's searches. Not persisted; a client that ignores it loses nothing |
 | `token` | `{"text": "..."}` | One piece of the answer. Concatenate in order; the text includes its own spacing |
 | `citation` | `{"index", "claim", "source_chunk_ids", "source_ids", "confidence", "verified", "pending"}` | One claim and what supports it. `index` is the `[n]` marker in the answer text, and there is exactly one citation per marker — a marker two sentences use is one citation naming both. `source_ids` is parallel to `source_chunk_ids` (chunk *i* came from source *i*), because a claim can rest on chunks from two documents. Stored relationally (D34). With verification on, each citation is sent twice: first `pending: true` (`verified: false` then means "not scored yet"), then, after `status: verifying`, the scored copy with `pending: false`, which replaces the one with the same `index`. The embeddings behind the score were started while the answer streamed, so most land right after `answered`; the score is written to `chat_citations` before `done` |
 | `answered` | `{"session_id", "answer_id"}` | The text and the citations are final and persisted — sent after the last `citation`, before verification finishes. Not terminal, but a client may treat the answer as finished here: re-enable the composer, stop the typing indicator. A follow-up asked now sees this answer in its history. Exactly once per successful answer, before any scored `citation` |

@@ -23,7 +23,9 @@ async def search_notebook(
     if not numbering.start_search():
         return BUDGET_SPENT, []
 
-    runtime.stream_writer({"stage": STAGE_SEARCHING, "query": query})
+    runtime.stream_writer(
+        {"stage": STAGE_SEARCHING, "query": query, "tool_call_id": runtime.tool_call_id}
+    )
 
     chunks = await runtime.context.search(query)
     if not chunks:

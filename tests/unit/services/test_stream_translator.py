@@ -90,7 +90,7 @@ def test_chatter_before_a_tool_call_never_reaches_the_wire():
 def test_generating_is_sent_once_just_before_the_first_token():
     _, events = run(tool_call("t1"), search_result(1), text("t2", ANSWER), text("t2", "More."))
 
-    names = [(name, payload.get("stage")) for name, payload in events]
+    names = [(name, payload.get("stage")) for name, payload in events if name != "tool"]
     assert names[0] == ("status", "generating")
     assert names.count(("status", "generating")) == 1
     assert all(name == "token" for name, _ in names[1:])
@@ -158,6 +158,7 @@ def test_a_subagents_text_stays_internal_and_task_announces_delegation():
     )
 
     assert events[0] == ("status", {"stage": "delegating"})
+    assert events[1] == ("tool", {"id": "call-t1", "name": "task", "state": "running"})
     assert tokens(events) == "Final [1]."
 
 
@@ -167,11 +168,47 @@ def test_other_stream_modes_are_ignored():
     assert translator.feed({"type": "updates", "ns": (), "data": {}}) == []
 
 
-def test_the_tools_custom_part_becomes_a_searching_status():
+def test_the_tools_custom_part_becomes_a_searching_status_and_a_running_tool():
     translator = StreamTranslator()
-    announced = {"stage": "searching", "query": "what is RRF?"}
+    announced = {"stage": "searching", "query": "what is RRF?", "tool_call_id": "c1"}
 
     assert translator.feed({"type": "custom", "ns": (), "data": announced}) == [
-        ("status", announced)
+        ("status", {"stage": "searching", "query": "what is RRF?"}),
+        (
+            "tool",
+            {
+                "id": "c1",
+                "name": "search_notebook",
+                "state": "running",
+                "input": {"query": "what is RRF?"},
+            },
+        ),
     ]
     assert translator.feed({"type": "custom", "ns": (), "data": {"other": 1}}) == []
+
+
+def test_a_tool_call_runs_then_finishes_with_its_sources():
+    _, events = run(tool_call("t1"), search_result(1, 2))
+
+    tool_events = [payload for name, payload in events if name == "tool"]
+    assert tool_events[0] == {"id": "call-t1", "name": "search_notebook", "state": "running"}
+    finished = tool_events[1]
+    assert (finished["id"], finished["state"]) == ("c", "done")
+    assert finished["output"]["hits"] == 2
+    assert [s["index"] for s in finished["output"]["sources"]] == [1, 2]
+
+
+def test_a_tool_error_and_a_subagents_tools_are_reported():
+    _, events = run(
+        part(ToolMessage(content="boom", tool_call_id="e", name="task", status="error")),
+        search_result(3, ns=SUBAGENT_NS),
+    )
+
+    tool_events = [payload for name, payload in events if name == "tool"]
+    assert tool_events[0] == {
+        "id": "e",
+        "name": "task",
+        "state": "error",
+        "output": {"text": "boom"},
+    }
+    assert tool_events[1]["output"]["hits"] == 1
