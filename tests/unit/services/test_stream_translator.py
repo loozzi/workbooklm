@@ -165,3 +165,13 @@ def test_other_stream_modes_are_ignored():
     translator = StreamTranslator()
 
     assert translator.feed({"type": "updates", "ns": (), "data": {}}) == []
+
+
+def test_the_tools_custom_part_becomes_a_searching_status():
+    translator = StreamTranslator()
+    announced = {"stage": "searching", "query": "what is RRF?"}
+
+    assert translator.feed({"type": "custom", "ns": (), "data": announced}) == [
+        ("status", announced)
+    ]
+    assert translator.feed({"type": "custom", "ns": (), "data": {"other": 1}}) == []

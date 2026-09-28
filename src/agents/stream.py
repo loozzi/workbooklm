@@ -7,6 +7,7 @@ import structlog
 from langchain_core.messages import AIMessageChunk, ToolMessage
 
 from agents.citations import NumberedSource, collect_sources
+from agents.tools.search_notebook import STAGE_SEARCHING
 from rag.generation.prompts import NO_CONTEXT_ANSWER
 from rag.schemas import ScoredChunk
 from services.chat_stream import EVENT_STATUS, EVENT_TOKEN
@@ -45,6 +46,8 @@ class StreamTranslator:
 
     def feed(self, part: dict[str, Any]) -> list[tuple[str, dict]]:
         """Translate one `version="v2"` stream part: `{"type", "ns", "data"}`."""
+        if part.get("type") == "custom":
+            return self._custom(part["data"])
         if part.get("type") != "messages":
             return []
         message, _metadata = part["data"]
@@ -88,6 +91,12 @@ class StreamTranslator:
             ]
             self._generating_sent = True
         return events
+
+    def _custom(self, data: Any) -> list[tuple[str, dict]]:
+        """A `search_notebook` announcing itself through `runtime.stream_writer`."""
+        if isinstance(data, dict) and data.get("stage") == STAGE_SEARCHING:
+            return [(EVENT_STATUS, data)]
+        return []
 
     def _collect(self, message: ToolMessage) -> None:
         if message.name != SEARCH_TOOL_NAME or not message.artifact:

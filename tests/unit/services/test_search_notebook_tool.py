@@ -1,27 +1,22 @@
 # /tests/unit/services/test_search_notebook_tool.py
-"""`search_notebook`: scope from the closure, sources on the artifact, budgets enforced.
+"""`search_notebook`: reads its run from the runtime context, sources on the artifact.
 
-The pipeline is faked at `aretrieve`: what is under test is what the tool does around
-a search — which scope and config it passes, what the model reads, what the engine
-collects — and the pipeline has its own tests. The tool is invoked with a tool call,
-the way LangGraph's `ToolNode` invokes it, so the `ToolMessage` checked here is the
-one the engine will see in the stream.
+The context's `search` is a plain async function here: scoping and pipeline config
+belong to the engine that binds it (test_agent_answer_engine.py). The tool is invoked
+with a tool call carrying a hand-built `ToolRuntime`, which is what `ToolNode` injects
+inside a graph, so the `ToolMessage` checked here is the one the engine will see.
 """
 
-import asyncio
 import uuid
 
+from langchain.tools import ToolRuntime
 from langchain_core.messages import ToolMessage
 
 from agents.citations import CitationNumbering, NumberedSource
-from agents.tools.search_notebook import (
-    BUDGET_SPENT,
-    NO_PASSAGES,
-    make_search_tool,
-)
-from rag.schemas import Chunk, RetrievalConfig, RetrievalResult, ScoredChunk, StageTimings
+from agents.state import AgentContext
+from agents.tools.search_notebook import BUDGET_SPENT, NO_PASSAGES, search_notebook
+from rag.schemas import Chunk, ScoredChunk
 
-NOTEBOOK = uuid.UUID("11111111-1111-1111-1111-111111111111")
 SOURCE = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
 
 
@@ -39,89 +34,57 @@ def scored(chunk_index: int) -> ScoredChunk:
     )
 
 
-class FakePipeline:
-    """A `RetrievalPipeline` shape: records each call, returns scripted chunks in turn."""
+class Run:
+    """One answer's context and what the tool wrote: scripted hits, queries, stream parts."""
 
-    def __init__(self, *results: list[ScoredChunk]) -> None:
+    def __init__(self, *results: list[ScoredChunk], max_searches: int = 3) -> None:
         self._results = list(results)
-        self.calls: list[dict] = []
+        self.queries: list[str] = []
+        self.written: list[object] = []
+        self.context = AgentContext(
+            search=self._search,
+            numbering=CitationNumbering(max_searches=max_searches, context_token_budget=10_000),
+        )
 
-    async def aretrieve(self, notebook_id, query, config=None, history=None, source_ids=None):
-        self.calls.append(
+    async def _search(self, query: str) -> list[ScoredChunk]:
+        self.queries.append(query)
+        return self._results.pop(0) if self._results else []
+
+    async def call(self, query: str, call_id: str = "call-1") -> ToolMessage:
+        runtime = ToolRuntime(
+            state={},
+            context=self.context,
+            config={},
+            stream_writer=self.written.append,
+            tool_call_id=call_id,
+            store=None,
+        )
+        return await search_notebook.ainvoke(
             {
-                "notebook_id": notebook_id,
-                "query": query,
-                "config": config,
-                "history": history,
-                "source_ids": source_ids,
+                "type": "tool_call",
+                "id": call_id,
+                "name": search_notebook.name,
+                "args": {"query": query, "runtime": runtime},
             }
         )
-        chunks = self._results.pop(0) if self._results else []
-        return RetrievalResult(
-            chunks=chunks,
-            original_query=query,
-            standalone_query=query,
-            rewritten_query=[query],
-            config=config,
-            timings=StageTimings(),
-            candidate_count=len(chunks),
-            source_ids=source_ids,
-        )
-
-
-def build(pipeline, *, max_searches: int = 3, source_ids=None):
-    events: asyncio.Queue = asyncio.Queue()
-    tool = make_search_tool(
-        notebook_id=NOTEBOOK,
-        source_ids=source_ids,
-        pipeline=pipeline,
-        config=RetrievalConfig(),
-        numbering=CitationNumbering(max_searches=max_searches, context_token_budget=10_000),
-        events=events,
-    )
-    return tool, events
-
-
-async def call(tool, query: str, call_id: str = "call-1") -> ToolMessage:
-    return await tool.ainvoke(
-        {"type": "tool_call", "id": call_id, "name": tool.name, "args": {"query": query}}
-    )
 
 
 def test_the_model_can_set_only_the_query():
     """Constraint 9: a scope argument would let the model — or an instruction inside a
-    source — choose which notebook to read. Adding one to the signature fails here."""
-    tool, _ = build(FakePipeline())
-
-    schema = tool.args_schema.model_json_schema()
+    source — choose which notebook to read. `tool_call_schema` is what the model is
+    bound to; the injected `runtime` is in `args_schema` but never reaches it."""
+    schema = search_notebook.tool_call_schema.model_json_schema()
 
     assert list(schema["properties"]) == ["query"]
     assert schema["required"] == ["query"]
 
 
-async def test_a_search_uses_the_closed_over_scope_and_no_rewriting():
-    selected = [SOURCE]
-    pipeline = FakePipeline([scored(0)])
-    tool, _ = build(pipeline, source_ids=selected)
-
-    await call(tool, "what is RRF?")
-
-    [searched] = pipeline.calls
-    assert searched["notebook_id"] == NOTEBOOK
-    assert searched["source_ids"] == selected
-    assert searched["query"] == "what is RRF?"
-    assert searched["history"] is None
-    # The agent wrote the query; rewriting it again would be a wasted LLM call.
-    assert searched["config"].rewrite_strategy == "none"
-    assert searched["config"].condense_history_max_tokens == 0
-
-
 async def test_the_result_carries_numbered_passages_for_the_model_and_sources_for_the_engine():
-    pipeline = FakePipeline([scored(0), scored(1)])
-    tool, _ = build(pipeline)
+    run = Run([scored(0), scored(1)])
 
-    message = await call(tool, "q")
+    message = await run.call("q")
 
+    assert run.queries == ["q"]
     assert message.content.startswith("[1] (Intro)\nPassage number 0.")
     assert "[2] (Intro)\nPassage number 1." in message.content
     assert all(isinstance(source, NumberedSource) for source in message.artifact)
@@ -130,29 +93,27 @@ async def test_the_result_carries_numbered_passages_for_the_model_and_sources_fo
 
 
 async def test_a_second_search_continues_the_numbering():
-    pipeline = FakePipeline([scored(0)], [scored(1), scored(0)])
-    tool, _ = build(pipeline)
+    run = Run([scored(0)], [scored(1), scored(0)])
 
-    await call(tool, "first", "call-1")
-    second = await call(tool, "second", "call-2")
+    await run.call("first", "call-1")
+    second = await run.call("second", "call-2")
 
     assert [source.index for source in second.artifact] == [2, 1]
     assert second.content.startswith("[2] ")
 
 
 async def test_each_search_announces_itself_with_its_query():
-    tool, events = build(FakePipeline([scored(0)]))
+    run = Run([scored(0)])
 
-    await call(tool, "what is RRF?")
+    await run.call("what is RRF?")
 
-    assert events.get_nowait() == ("status", {"stage": "searching", "query": "what is RRF?"})
-    assert events.empty()
+    assert run.written == [{"stage": "searching", "query": "what is RRF?"}]
 
 
 async def test_no_hits_is_a_message_for_the_model_not_an_error():
-    tool, _ = build(FakePipeline([]))
+    run = Run([])
 
-    message = await call(tool, "q")
+    message = await run.call("q")
 
     assert message.content == NO_PASSAGES
     assert message.artifact == []
@@ -160,14 +121,12 @@ async def test_no_hits_is_a_message_for_the_model_not_an_error():
 
 
 async def test_past_max_searches_the_tool_answers_without_searching():
-    pipeline = FakePipeline([scored(0)], [scored(1)])
-    tool, events = build(pipeline, max_searches=1)
+    run = Run([scored(0)], [scored(1)], max_searches=1)
 
-    await call(tool, "first", "call-1")
-    events.get_nowait()
-    refused = await call(tool, "second", "call-2")
+    await run.call("first", "call-1")
+    refused = await run.call("second", "call-2")
 
     assert refused.content == BUDGET_SPENT
     assert refused.artifact == []
-    assert len(pipeline.calls) == 1
-    assert events.empty()
+    assert run.queries == ["first"]
+    assert len(run.written) == 1

@@ -1,33 +1,35 @@
 # /src/services/agent_answers.py
 
-import asyncio
 import uuid
 from collections.abc import AsyncIterator, Sequence
-from dataclasses import dataclass
-from typing import Any
+from functools import cached_property
 
 import structlog
-from deepagents import create_deep_agent
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langgraph.graph.state import CompiledStateGraph
+from openinference.semconv.trace import OpenInferenceSpanKindValues, SpanAttributes
 
+from agents.agent import AGENT_NAME, make_agent
 from agents.citations import CitationNumbering
-from agents.prompts import AGENT_SYSTEM_PROMPT
+from agents.state import AgentContext, NotebookSearch
 from agents.stream import StreamTranslator
-from agents.tools.search_notebook import make_search_tool
+from common.tracing import operation_span
 from rag.retrieval.pipeline import RetrievalPipeline
-from rag.schemas import ChatTurn
+from rag.schemas import ChatTurn, ScoredChunk
 from services.chat_answers import AnswerRun
 from services.llm.callbacks import UsageCallbackHandler
 from services.llm.usage import UsageSink
-from services.rag_answers import ModelAnswerEngine
+from services.rag_answers import ModelAnswerEngine, _retrieval_attributes
 
 log = structlog.get_logger(__name__)
-
-AGENT_NAME = "workbooklm"
 
 
 class AgentAnswerEngine(ModelAnswerEngine):
     """Answers with a tool-calling agent, behind the same protocol as `RagAnswerEngine`."""
+
+    @cached_property
+    def _agent(self) -> CompiledStateGraph:
+        return make_agent(self._chat_model)
 
     async def answer(
         self,
@@ -45,25 +47,13 @@ class AgentAnswerEngine(ModelAnswerEngine):
 
         usage = (run or AnswerRun()).usage
         agent_settings = self._settings.agent
-        queue: asyncio.Queue[Any] = asyncio.Queue()
-
-        tool = make_search_tool(
-            notebook_id=notebook_id,
-            source_ids=source_ids,
-            pipeline=self._pipeline(notebook_id, usage),
-            config=self._retrieval_config,
+        context = AgentContext(
+            search=self._search(notebook_id, source_ids, usage),
             numbering=CitationNumbering(
                 max_searches=agent_settings.max_searches,
                 context_token_budget=agent_settings.context_token_budget,
                 tokenizer=self._settings.inference.tokenizer,
             ),
-            events=queue,
-        )
-        agent = create_deep_agent(
-            model=self._chat_model,
-            tools=[tool],
-            system_prompt=AGENT_SYSTEM_PROMPT,
-            name=AGENT_NAME,
         )
         config = {
             "callbacks": [
@@ -77,21 +67,18 @@ class AgentAnswerEngine(ModelAnswerEngine):
             ],
             "recursion_limit": agent_settings.recursion_limit,
         }
-        stream = agent.astream(
-            {"messages": self._messages(question, history)},
-            config=config,
-            stream_mode="messages",
-            subgraphs=True,
-            version="v2",
-        )
 
         translator = StreamTranslator()
-        async for item in _merged(stream, queue):
-            if isinstance(item, _GraphPart):
-                for event in translator.feed(item.part):
-                    yield event
-            else:
-                yield item
+        async for part in self._agent.astream(
+            {"messages": self._messages(question, history)},
+            config=config,
+            context=context,
+            stream_mode=["messages", "custom"],
+            subgraphs=True,
+            version="v2",
+        ):
+            for event in translator.feed(part):
+                yield event
         for event in translator.finish():
             yield event
 
@@ -105,6 +92,34 @@ class AgentAnswerEngine(ModelAnswerEngine):
         messages.append(HumanMessage(question))
         return messages
 
+    def _search(
+        self,
+        notebook_id: uuid.UUID,
+        source_ids: Sequence[uuid.UUID] | None,
+        usage: UsageSink,
+    ) -> NotebookSearch:
+        """This answer's search, bound to its scope: no rewriting, one `retrieve` span each."""
+        pipeline = self._pipeline(notebook_id, usage)
+        # The agent writes standalone queries itself; condensing or rewriting them again
+        # would only spend LLM calls.
+        config = self._retrieval_config.model_copy(
+            update={"rewrite_strategy": "none", "condense_history_max_tokens": 0}
+        )
+
+        async def search(query: str) -> Sequence[ScoredChunk]:
+            with operation_span(
+                "retrieve",
+                kind=OpenInferenceSpanKindValues.RETRIEVER,
+                **{SpanAttributes.INPUT_VALUE: query},
+            ) as span:
+                result = await pipeline.aretrieve(
+                    notebook_id, query, config=config, source_ids=source_ids
+                )
+                span.set(**_retrieval_attributes(result))
+            return result.chunks
+
+        return search
+
     def _pipeline(self, notebook_id: uuid.UUID, usage: UsageSink) -> RetrievalPipeline:
         """This answer's pipeline: no condenser and no rewriter."""
         return RetrievalPipeline(
@@ -113,46 +128,3 @@ class AgentAnswerEngine(ModelAnswerEngine):
             embedding_dimension=self._settings.embedding.dimensions,
             sparse_encoder=self._sparse_encoder,
         )
-
-
-@dataclass(frozen=True)
-class _GraphPart:
-    """A graph stream part on the shared queue, told apart from the tool's events."""
-
-    part: dict[str, Any]
-
-
-_END = object()
-
-
-@dataclass(frozen=True)
-class _Failed:
-    error: Exception
-
-
-async def _merged(
-    stream: AsyncIterator[dict[str, Any]], queue: asyncio.Queue[Any]
-) -> AsyncIterator[Any]:
-    """The graph stream and the tool's events, in the order they happened."""
-
-    async def pump() -> None:
-        try:
-            async for part in stream:
-                queue.put_nowait(_GraphPart(part))
-        except Exception as exc:
-            queue.put_nowait(_Failed(exc))
-        else:
-            queue.put_nowait(_END)
-
-    task = asyncio.create_task(pump())
-    try:
-        while True:
-            item = await queue.get()
-            if item is _END:
-                return
-            if isinstance(item, _Failed):
-                raise item.error
-            yield item
-    finally:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)

@@ -107,10 +107,18 @@ class FakePipeline:
     def __init__(self, *results: list[ScoredChunk]) -> None:
         self._results = list(results)
         self.queries: list[str] = []
+        self.calls: list[dict] = []
 
     async def aretrieve(self, notebook_id, query, config=None, history=None, source_ids=None):
-        assert notebook_id == NOTEBOOK
         self.queries.append(query)
+        self.calls.append(
+            {
+                "notebook_id": notebook_id,
+                "config": config,
+                "history": history,
+                "source_ids": source_ids,
+            }
+        )
         chunks = self._results.pop(0) if self._results else []
         return RetrievalResult(
             chunks=chunks,
@@ -164,6 +172,20 @@ async def test_a_search_then_an_answer_becomes_searching_generating_and_tokens()
     assert stages == ["searching", "generating"]
     assert events[0] == ("status", {"stage": "searching", "query": "reciprocal rank fusion"})
     assert tokens(events).strip() == ANSWER
+
+
+async def test_the_search_is_bound_to_the_answers_scope_with_no_rewriting():
+    model = ScriptedAgentModel(turns=[search("rrf"), say(ANSWER)])
+    pipeline = FakePipeline([scored(0)])
+    await collect(engine(model, pipeline), source_ids=[SOURCE])
+
+    [searched] = pipeline.calls
+    assert searched["notebook_id"] == NOTEBOOK
+    assert searched["source_ids"] == [SOURCE]
+    assert searched["history"] is None
+    # The agent wrote the query; rewriting it again would be a wasted LLM call.
+    assert searched["config"].rewrite_strategy == "none"
+    assert searched["config"].condense_history_max_tokens == 0
 
 
 async def test_chatter_before_the_tool_call_is_dropped():

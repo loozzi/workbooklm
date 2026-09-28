@@ -1,11 +1,13 @@
 # WorkbookLM — Architecture Detail Document
 
-> **Version:** 1.22
+> **Version:** 1.23
 > **Author:** Nguyen Quang Thao
 > **Date:** September 2026
 > **Parent Document:** WorkbookLM Project Proposal v1.1
 > **Status:** Living Document
 
+> **Changelog v1.23** — `search_notebook` reads the run's scope from LangGraph's runtime context instead of a closure (§5.7, D47). A frozen `AgentContext` dataclass (`agents/state.py`), passed as `create_deep_agent(context_schema=AgentContext)`, carries two things: `search`, an async function the engine builds per answer with the scope, the pipeline, the retrieval config and the `retrieve` span already bound in, and the run's `CitationNumbering`. The tool becomes a module-level `@tool` that takes `runtime: ToolRuntime[AgentContext]`, an injected argument LangChain leaves out of the model's schema, so the model still sets only `query`; it no longer imports the pipeline, the tracing helpers or anything from `services/`. The `searching` status goes out through `runtime.stream_writer` and the graph's `custom` stream mode, so the event queue and the engine's `_merged` are dropped. With nothing per answer left inside the tool, the agent is compiled once per engine (`agents/agent.py` `make_agent`), and each answer passes `context=AgentContext(...)` to `agent.astream`. A subagent reads the same context, because LangGraph merges the parent run's runtime into a nested graph. No `state_schema` is added: nothing per run needs to live in graph state yet.
+>
 > **Changelog v1.22** — D47 is partly built, and its code lives in `src/agents/` rather than the planned `services/agent/`: `agents/citations.py` (`NumberedSource`, `CitationNumbering`, `collect_sources`), `agents/tools/search_notebook.py`, `agents/stream.py` (`StreamTranslator`) and `agents/prompts.py`, beside `services/agent_answers.py`. Built: the tool, the numbering, the stream translator with its half of the grounding invariant, `UsageCallbackHandler`, and `AgentAnswerEngine` itself. Not built: the harness constraints, the forcing middleware (`agents/middlewares/` is empty), citations and verification on agent answers, and the `chat.engine` switch in `api/app.py`. The `agent` defaults are now 3 searches and 6000 context tokens (§7.2), and `subagents_enabled` is dropped until subagents are built. The producer is `AnswerJob` (was `build_producer`). `GET /chat/sessions/{id}/messages` returns the active branch as a plain list rather than a `Page` (§6.2).
 >
 > **Changelog v1.21** — Designed, not built: an agent answer engine (D47, new §5.7). `AgentAnswerEngine` is built on Deep Agents' `create_deep_agent`, lives in `services/`, and is a second implementation of `AnswerEngineProtocol`. `chat.engine` chooses it (`rag` stays the default), so the gateway, persistence and routes are unchanged. Retrieval becomes one tool, `search_notebook(query)`, with the notebook scope bound in a closure and never passed as a tool argument. The tool returns its sources with its output (`response_format="content_and_artifact"`): the model reads numbered passages, and the engine collects the numbered `ScoredChunk`s from each `ToolMessage.artifact`. A per-run `CitationNumbering` keeps `[n]` unique across searches. Citation extraction moves to `rag/generation/citations.py`, which both engines share. Agent model calls reach `llm_calls` through a `UsageCallbackHandler` in `services/llm/`, as the new operations `agent_step` / `agent_subagent` (§4.1, §8.3). `status` gains a `searching` stage with its query and a reserved `delegating` stage (§6.2). The new `agent` settings group holds the agent's budgets (§7.2). Prompt injection through source text gets its own §8.5 row. `langgraph`/`deepagents` may be imported only under `services/agent*` (§3.1).
@@ -195,7 +197,9 @@ workbooklm/
 │   │       └── prompts/            # extraction · community
 │   │
 │   ├── agents/                     # D47, partly built — with services/agent_answers.py, the only importers of deepagents/langgraph
-│   │   ├── tools/search_notebook.py  # make_search_tool: search_notebook(query), scope bound in a closure
+│   │   ├── agent.py                # make_agent: the deep agent, compiled once per engine
+│   │   ├── state.py                # AgentContext: the run's scoped search + numbering (context_schema)
+│   │   ├── tools/search_notebook.py  # search_notebook(query) over runtime.context
 │   │   ├── citations.py            # NumberedSource (the tool's artifact), CitationNumbering ([n] per run), collect_sources
 │   │   ├── stream.py               # StreamTranslator: graph stream parts → wire events, artifacts collected
 │   │   ├── middlewares/            # ◇ planned — forced search until a tool result carries a source
@@ -1347,8 +1351,8 @@ Proving that the caller owns a notebook therefore secures the entire subtree ben
 `AgentAnswerEngine` answers a question with a tool-calling agent instead of the fixed
 "retrieve once, generate once" of `RagAnswerEngine`. The agent can search again with a
 query it wrote after reading the first results, split a comparison into two searches, or
-stop after one. It is built per answer with Deep Agents' `create_deep_agent`, and it is a
-second implementation of `AnswerEngineProtocol`. `chat.engine` picks between the two
+stop after one. It is compiled once per engine with Deep Agents' `create_deep_agent`, each
+answer runs it with its own runtime context, and it is a second implementation of `AnswerEngineProtocol`. `chat.engine` picks between the two
 engines in `api/app.py`. Everything the gateway does around an engine is unchanged:
 `AnswerJob`, `ChatRunner`, the Redis Stream, persistence, the conversation tree,
 titles and follow-ups. `RagAnswerEngine` stays the default until the agent passes the
@@ -1357,14 +1361,16 @@ judge metrics (`evaluation.md` §6).
 ```
 AgentAnswerEngine.answer(question, notebook_id, history, source_ids, run)
   │
-  ├─ per answer: CitationNumbering · metered embedders · RetrievalPipeline · search_notebook tool
-  ├─ create_deep_agent(model=<the app's BaseChatModel>, tools=[search_notebook], ...)
-  ├─ agent.astream(messages=history + question, stream_mode="messages", subgraphs=True,
+  ├─ once per engine: make_agent → create_deep_agent(model=<the app's BaseChatModel>,
+  │                   tools=[search_notebook], context_schema=AgentContext, ...)
+  ├─ per answer: AgentContext(search=<scoped, traced aretrieve>, numbering=CitationNumbering)
+  ├─ agent.astream(messages=history + question, context=AgentContext(...),
+  │                stream_mode=["messages", "custom"], subgraphs=True,
   │                config={callbacks: [UsageCallbackHandler(run.usage)], recursion_limit})
-  │     ├─ search_notebook(query) → RetrievalPipeline.aretrieve (scope from the closure)
+  │     ├─ search_notebook(query) → stream_writer: status {"stage": "searching", "query"}
+  │     │     → runtime.context.search(query) → RetrievalPipeline.aretrieve (scope bound by the engine)
   │     │     → ToolMessage(content="[n] title — text …",          ← what the model reads
   │     │                   artifact=[NumberedSource(n, chunk)…])  ← what the engine collects
-  │     │     → status {"stage": "searching", "query"}
   │     └─ final main-agent turn → token events
   └─ sources = union of every search_notebook artifact seen in the stream
         → rag/generation/citations.py over sources → citation (pending) → verifying
@@ -1373,16 +1379,38 @@ AgentAnswerEngine.answer(question, notebook_id, history, source_ids, run)
 
 #### Retrieval is one tool, and the scope is not its argument
 
-`search_notebook(query: str) -> str` is the agent's only project tool. `make_search_tool`
-builds it per answer and closes over `notebook_id`, `source_ids`, the pipeline, the
-run's `CitationNumbering` and the run's event queue. The model can set only `query`. If the scope were an
-argument, the model would choose which notebook to search, and so would any instruction
-hidden in a document it has read. Constraint 8 (every search scoped inside Qdrant) holds
-because the tool calls the same `RetrievalPipeline.aretrieve` with the same
-`_scope_filter`. A unit test asserts that the tool's argument schema has exactly one
+`search_notebook(query: str) -> str` is the agent's only project tool. It is a module-level
+`@tool` with a second parameter, `runtime: ToolRuntime[AgentContext]`. `AgentContext`
+(`agents/state.py`) is a frozen dataclass declared as the agent's `context_schema`, with
+two fields:
+
+- **`search`**: `async (query) -> Sequence[ScoredChunk]`. The engine builds it per answer
+  (`AgentAnswerEngine._search`) around `RetrievalPipeline.aretrieve`, with the
+  `notebook_id` the gateway has already authorized, the `source_ids`, the retrieval config
+  and the `retrieve` span bound in. The tool never sees the scope; it only calls a search
+  that is already scoped.
+- **`numbering`**: the run's `CitationNumbering`.
+
+The tool's own work is what is left: count the search, announce it, call
+`runtime.context.search(query)`, number the hits and render them. It announces the search
+with `runtime.stream_writer({"stage": "searching", "query": query})`, which the graph
+emits as a `custom` stream part. So the tool depends on `AgentContext`, `NumberedSource`
+and `format_source`, and on nothing in `services/` or `common/`. A unit test gives it a
+context whose `search` is a plain async function.
+
+LangChain injects `runtime` and leaves it out of the tool's argument schema, so the model
+can set only `query`. If the scope were an argument, the model would choose which notebook
+to search, and so would any instruction hidden in a document it has read. Runtime context
+is the channel for this because it sits outside both the messages and the graph state:
+the model cannot write it, and no tool can overwrite it. It also keeps the tool and the
+compiled agent free of per-answer values, so the agent is built once per engine (`make_agent`
+in `agents/agent.py`) rather than once per answer. The forcing middleware can read the same
+context (`request.runtime.context.numbering`) when it needs the budgets. Constraint 8
+(every search scoped inside Qdrant) holds because `search` calls the same
+`RetrievalPipeline.aretrieve` with the same `_scope_filter`. A unit test asserts that the tool's argument schema has exactly one
 property.
 
-The tool runs the pipeline with **condensing and query expansion off**
+`search` runs the pipeline with **condensing and query expansion off**
 (`followup_rewrite_enabled=False`, `query_expansion="none"`), because the agent writes
 standalone queries itself. Each search is wrapped in the same `retrieve` span that
 `RagAnswerEngine._retrieve` opens, so Phoenix shows what each search found. An empty
@@ -1417,8 +1445,9 @@ sources by reading the messages it is handed, without sharing an object with the
 
 `[n]` has to mean the same chunk in every search result and in the final text. Numbering
 is the one thing a tool call cannot do alone, because two searches would both start at
-`[1]`. `CitationNumbering` (`agents/citations.py`) is the only per-run state the
-tool closes over. It maps a chunk id to its number, giving a new chunk the next number and
+`[1]`. `CitationNumbering` (`agents/citations.py`) is the only mutable per-run state the
+tool reads from its context. The context object itself stays frozen; the numbering behind
+it changes. It maps a chunk id to its number, giving a new chunk the next number and
 a chunk it has seen before its old one. It also counts searches against
 `agent.max_searches` and tokens against `agent.context_token_budget`. Once either budget is
 spent, the tool tells the model to answer with what it has. The numbering is not a source
@@ -1456,12 +1485,13 @@ main agent's final turn is the answer.
 |---|---|
 | Main agent (`ns` empty), text chunk, no `tool_call_chunks` | `token` (buffered — below) |
 | Anything under a `tools:` namespace (a subagent) | none; its result reaches the main agent as a tool message |
-| `search_notebook` running | `status {"stage": "searching", "query"}` (pushed by the tool) |
+| `custom` part from `search_notebook` | `status {"stage": "searching", "query"}` (written by the tool) |
 | `task` tool call (subagents only) | `status {"stage": "delegating"}` |
 | `ToolMessage` | none |
 
-The tool pushes its `status` events onto an `asyncio.Queue`, and the engine merges that
-queue with the graph stream. Each main-agent turn is buffered until it shows what it is.
+The engine streams with `stream_mode=["messages", "custom"]`. The tool's `stream_writer`
+part arrives in the graph stream itself, in order, just before its `ToolMessage`, so there
+is no side queue to merge. Each main-agent turn is buffered until it shows what it is.
 If it contains a tool call, the buffered text ("Let me look that up…") is dropped. If it
 reaches the end of a sentence with no tool call, the buffer is flushed and the rest of
 the turn streams live. `generating` is sent before the first flushed token. `retrieving`
@@ -1491,9 +1521,10 @@ Deep Agents' defaults are built for a coding or research assistant. Here:
 - **Planning:** no `TodoListMiddleware`. A notebook Q&A doesn't need a todo list, and each
   todo turn costs a model call.
 - **Subagents:** off, with no `task` tool. The `agent.subagents_enabled` switch is added
-  together with the code that honors it. If enabled, a subagent gets the
-  **same** `search_notebook` instance, so it shares the numbering, and a prompt that keeps
-  `[n]` markers in its report.
+  together with the code that honors it. If enabled, a subagent gets the same
+  `search_notebook` tool and a prompt that keeps `[n]` markers in its report. LangGraph
+  merges the parent run's runtime into a nested graph, so the subagent's searches read the
+  same `AgentContext` and share its numbering.
 - **No checkpointer.** The conversation is a tree in Postgres (D40–D41), and retry and edit
   make branches that a `thread_id`-keyed checkpointer would not know about. History is sent
   in full each run, as `RagAnswerEngine` does.
@@ -2540,10 +2571,10 @@ User types a question in the web chat panel
 ```
   ├─ AnswerJob around AgentAnswerEngine (services/agent_answers.py):
   │   ├─ ChatRepository.conversation → list[ChatTurn] (no LangGraph checkpointer — the tree stays in Postgres)
-  │   ├─ One ListUsageSink, MeteredEmbeddingService, CitationNumbering, search_notebook tool
-  │   ├─ create_deep_agent(...).astream(history + question), UsageCallbackHandler in config
+  │   ├─ One ListUsageSink, MeteredEmbeddingService, a scoped search, CitationNumbering → one AgentContext
+  │   ├─ agent.astream(history + question, context=AgentContext), UsageCallbackHandler in config
   │   │   ├─ model turn (tool_choice forced until a source has arrived) → search_notebook(query)
-  │   │   │     → RetrievalPipeline.aretrieve (no condense, no rewrite; notebook filter from the closure)
+  │   │   │     → runtime.context.search → RetrievalPipeline.aretrieve (no condense, no rewrite; notebook filter bound by the engine)
   │   │   │     → ToolMessage(content for the model, artifact = numbered sources) → "searching" {query}
   │   │   ├─ … more searches, up to agent.max_searches …
   │   │   └─ final main-agent turn → "token" events (none before a source has arrived)
@@ -2683,7 +2714,7 @@ Key architectural decisions and their rationale, for interview reference.
 | D44 | **The User ⇄ Admin switch is a web-side swap between two `dev:` bearer tokens** (`dev:user@local.dev`, `dev:admin@local.dev`); the backend decides the role, and the Admin link appears only when `/me` says `admin`. `PATCH /admin/users/{id}` goes through `api.auth.change_user`, which refuses self-modification and the removal of the last active admin and writes one `admin_actions` row per changed field | An `X-Dev-Role` header honoured by `api/auth.py`; a role toggle stored client-side | A header that changes the caller's role is a backdoor in the one file that holds the whole permission surface (enforced constraint 6), and "dev only" is a promise a config mistake can break. Two real dev tokens exercise the real path — verify, JIT-provision, read `users.role` — so what the switch shows is what the backend enforces; `DevIdentityVerifier` is already refused when `environment=prod`. It only works with `AUTH__ENABLED=true`, `PROVIDER=dev` and the admin email in `BOOTSTRAP_ADMIN_EMAILS`; with auth off every request is the local admin whatever the switch says. The self-modification and last-admin rules live in `change_user` rather than the route so every future caller inherits them. Cost: real sign-in (Firebase JS SDK) is still to build. |
 | D45 | **Suggested questions are decoration, generated where their input already is.** Follow-ups: one `suggest_followups` call per answer, started once the text is final so it runs beside citation verification, sent as a `suggestions` event and stored as JSON on `chat_answers`. Starters: one `suggest_starters` call per change to a notebook's set of processed sources, made by the worker (`refresh_starter_questions`, enqueued after each ingest with a debounce and after a source delete), stored on `notebooks` with the SHA-256 of the source ids they came from; `GET /notebooks/{id}/starter-questions` serves them and re-enqueues when the fingerprint is stale | Generate starters on every new session; generate them per source at ingest and mix; generate lazily in the GET; follow-ups from an on-demand endpoint; follow-ups not persisted | Per session costs a model call and a wait on every new chat for questions that only change when the sources do. Per source cannot ask across documents and needs its own table. Generating in the GET puts a model call on a page load, which is what the worker exists to avoid — the GET only *enqueues*, so it is still the safety net for notebooks from before the feature, a lost enqueue or a failed call. The fingerprint makes every enqueue idempotent: a burst of ten ingests enqueues ten deferred jobs and the first one to run does the work; the job id carries the fingerprint, so a client polling a stale notebook queues it once. Follow-ups ride the answer's own stream because they need its text and its passages, both of which are in memory only there (the snapshot stores ids, D34); an endpoint would have to re-read the chunks from Qdrant. Stored per answer so each variant keeps its own and a reload shows them. Both calls degrade to an empty list and never raise, as the titler does (D37). |
 | D46 | **The citation verifier reads the cited chunks' vectors back from Qdrant instead of embedding them again.** Every search asks for the dense vector (`with_vectors=["dense"]`) and carries it on `ScoredChunk.dense_vector`; `CitationVerifier` seeds its cache with those vectors keyed by chunk text, so only claims reach the embedder. A vector of the wrong width is ignored and the chunk is embedded as before | Keep re-embedding the chunk; cache chunk embeddings in Redis; fetch vectors with a second `retrieve` call after generation; opt-in flag on `search` | The stored vector *is* the embedding of `chunk.text` by the collection's model — every write path embeds that exact string, and D38 ties a collection to one model — so re-embedding it measured nothing new. Chunks are hundreds of tokens and claims one sentence, so the chunk side was most of every verification request's tokens and payload; Phoenix showed ten such calls in flight slowing each other to ~1 s apiece. A cache would duplicate what Qdrant already holds, and a second read would add a round trip to the path this removes one from. Returning the vector on every search rather than behind a flag keeps one code path for the API, eval and the CLIs; the cost is ~10 KB per returned point, and the field is excluded from dumps so eval result files do not grow. Qdrant normalises vectors under cosine distance, which cosine similarity does not see. |
-| D47 | **An agent answer engine, built with Deep Agents, beside the RAG engine rather than replacing it (partly built, see §5.7).** `AgentAnswerEngine` (`services/agent_answers.py`, §5.7) is a second `AnswerEngineProtocol` chosen by `chat.engine`, with `rag` the default. Retrieval is one tool, `search_notebook(query)`, whose notebook scope is bound in a closure. The tool returns `(content, artifact)`: numbered passages for the model, and `list[NumberedSource]` for the engine, which builds the answer's source list from the artifacts it sees in the stream. A per-run `CitationNumbering` keeps `[n]` unique across searches. Extraction and verification are shared with `GenerationService` through `rag/generation/citations.py`. Model calls reach the ledger through a run-config `UsageCallbackHandler` (`agent_step` / `agent_subagent`). No token is published before a tool result has carried a source, and `tool_choice` forces a search until one has. StateBackend only, read-only filesystem tools, no todo list, subagents off, no checkpointer | LangChain's `create_agent` (a bare tool loop); LangGraph by hand; replace `RagAnswerEngine` outright; put the agent in `rag/`; give the tool `notebook_id`/`source_ids` arguments; a shared per-run registry as the source list, filled by the tool and read by the engine; per-search local numbering (`[2.3]`) or chunk-id markers, which models copy badly; meter with an agent middleware; a LangGraph checkpointer for history; let the model answer with no search when it judges the question general | The gateway already hides the engine behind a protocol (D35), so an agent is additive: ingestion, retrieval, persistence and routes do not move. Deep Agents over a bare `create_agent` because the same harness later carries deep search (planning, subagents, eviction of long tool results into per-run state), and everything that is wrong for chat can be turned off. The price is a `langgraph` dependency, which D5 avoided for retrieval; it is confined to `services/agent_answers.py` and `agents/` and never reaches `rag/` or the `services/llm/` leaf. The agent is not in `rag/` because it needs the ledger sink, tracing and the notebook scope, which are all caller concerns. A scope argument would let the model, and any instruction inside a source, choose which notebook to read (constraint 8). Sources ride on the tool result because that is where they are produced: the engine reads them off the stream it already translates, the forcing middleware reads them off the messages it is handed, eviction moves only the model-facing `content`, and a subagent's searches arrive the same way. None of these depends on a shared object or a second lookup. Only the numbering is per-run state, because two independent searches would otherwise both start at `[1]`. A callback instead of a middleware because run-config callbacks reach subagent graphs by propagation, and coverage should not depend on how deepagents assembles each subagent's stack. The empty-registry rule keeps D6's promise that an answer rests on the notebook: `RagAnswerEngine` never calls the model without chunks, and the agent must not be the engine that answers from its own knowledge. Postgres already holds a branching tree (D40–D41) that a thread-keyed checkpointer would contradict. Kept opt-in because an agent costs at least one extra model turn before the first token, and the retrieval eval cannot score answers: the switch waits for the judge metrics. |
+| D47 | **An agent answer engine, built with Deep Agents, beside the RAG engine rather than replacing it (partly built, see §5.7).** `AgentAnswerEngine` (`services/agent_answers.py`, §5.7) is a second `AnswerEngineProtocol` chosen by `chat.engine`, with `rag` the default. Retrieval is one tool, `search_notebook(query)`, which calls a search the engine has already scoped and passed in the run's runtime context (`ToolRuntime[AgentContext]`, declared as `context_schema`), so the agent is compiled once per engine. The tool returns `(content, artifact)`: numbered passages for the model, and `list[NumberedSource]` for the engine, which builds the answer's source list from the artifacts it sees in the stream. A per-run `CitationNumbering` keeps `[n]` unique across searches. Extraction and verification are shared with `GenerationService` through `rag/generation/citations.py`. Model calls reach the ledger through a run-config `UsageCallbackHandler` (`agent_step` / `agent_subagent`). No token is published before a tool result has carried a source, and `tool_choice` forces a search until one has. StateBackend only, read-only filesystem tools, no todo list, subagents off, no checkpointer | LangChain's `create_agent` (a bare tool loop); LangGraph by hand; replace `RagAnswerEngine` outright; put the agent in `rag/`; give the tool `notebook_id`/`source_ids` arguments; a per-answer tool factory that closes over the scope (the v1.21 design, which also rebuilt the agent per answer); the scope in graph state (`state_schema`), which tools can write; `notebook_id`, `source_ids`, the pipeline and the config as separate context fields, which put the pipeline's and tracing's imports in the tool; an `asyncio.Queue` for the tool's status events, merged with the graph stream; a shared per-run registry as the source list, filled by the tool and read by the engine; per-search local numbering (`[2.3]`) or chunk-id markers, which models copy badly; meter with an agent middleware; a LangGraph checkpointer for history; let the model answer with no search when it judges the question general | The gateway already hides the engine behind a protocol (D35), so an agent is additive: ingestion, retrieval, persistence and routes do not move. Deep Agents over a bare `create_agent` because the same harness later carries deep search (planning, subagents, eviction of long tool results into per-run state), and everything that is wrong for chat can be turned off. The price is a `langgraph` dependency, which D5 avoided for retrieval; it is confined to `services/agent_answers.py` and `agents/` and never reaches `rag/` or the `services/llm/` leaf. The agent is not in `rag/` because it needs the ledger sink, tracing and the notebook scope, which are all caller concerns. A scope argument would let the model, and any instruction inside a source, choose which notebook to read (constraint 8). Runtime context over a closure because it is the harness's own channel for run-scoped values that the model cannot write: the tool, the compiled agent and the middleware stay free of per-answer values, and nested subagent graphs inherit the context without being handed the tool instance. The context holds a bound search rather than its parts so that the tool only depends on what it does itself, and the status goes out through `stream_writer` because the graph already orders a custom part with the rest of its stream. Sources ride on the tool result because that is where they are produced: the engine reads them off the stream it already translates, the forcing middleware reads them off the messages it is handed, eviction moves only the model-facing `content`, and a subagent's searches arrive the same way. None of these depends on a shared object or a second lookup. Only the numbering is per-run state, because two independent searches would otherwise both start at `[1]`. A callback instead of a middleware because run-config callbacks reach subagent graphs by propagation, and coverage should not depend on how deepagents assembles each subagent's stack. The empty-registry rule keeps D6's promise that an answer rests on the notebook: `RagAnswerEngine` never calls the model without chunks, and the agent must not be the engine that answers from its own knowledge. Postgres already holds a branching tree (D40–D41) that a thread-keyed checkpointer would contradict. Kept opt-in because an agent costs at least one extra model turn before the first token, and the retrieval eval cannot score answers: the switch waits for the judge metrics. |
 
 ---
 
