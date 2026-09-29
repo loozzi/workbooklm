@@ -90,13 +90,6 @@ MULTI_QUERY_SYSTEM_PROMPT = (
     "meaning. Output exactly one query per line, with no numbering and no commentary."
 )
 
-TITLE_SYSTEM_PROMPT = (
-    "You name chat conversations. Given the first question of a conversation, write a "
-    "short title of at most six words that says what it is about. Use the language of "
-    "the question. Do not answer the question. No quotes, no trailing punctuation, no "
-    "prefix such as 'Title:'. Output the title only."
-)
-
 FOLLOWUP_SYSTEM_PROMPT = (
     "You suggest follow-up questions for a user reading an answer about their documents. "
     "Given the user's question, the answer they received and the passages the answer was "

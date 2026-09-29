@@ -18,7 +18,6 @@ from api.dependencies import (
     PageParamsDep,
     QuestionSuggesterDep,
     SessionDep,
-    SessionTitlerDep,
     SettingsDep,
     VectorStoreDep,
 )
@@ -35,7 +34,7 @@ from api.errors import (
 from common.pagination import Page
 from models.chat import ChatMessage, ChatSession
 from repo.chat import ChatDep, HistoryTurn
-from services.chat_answers import AnswerJob, SessionTitlerProtocol
+from services.chat_answers import AnswerJob
 from services.chat_stream import ChatStream
 from services.ledger import record_usage
 from services.llm.usage import ListUsageSink
@@ -196,8 +195,6 @@ class RunStarter:
         question: str,
         source_ids: list[uuid.UUID] | None,
         user_id: uuid.UUID,
-        *,
-        titler: SessionTitlerProtocol | None = None,
     ) -> AskResponse:
         thread_id = uuid.uuid4()
         await self._stream.set_meta(
@@ -215,7 +212,6 @@ class RunStarter:
                 notebook_id=chat_session.notebook_id,
                 source_ids=source_ids,
                 model_name=self._settings.llm.model,
-                titler=titler,
                 user_id=user_id,
             ),
             session_id=chat_session.id,
@@ -409,23 +405,16 @@ async def ask(
     chat_repo: ChatDep,
     session: SessionDep,
     runs: RunStarterDep,
-    titler: SessionTitlerDep,
 ) -> AskResponse:
     """Start an answer and hand back the thread it will be written to."""
     chat_session = await _resolve_session(chat_repo, current_user, notebook, body.session_id)
     runs.refuse_if_busy(chat_session.id)
-    needs_title = chat_session.title is None and not await chat_repo.has_answer(chat_session.id)
     message = await chat_repo.append_question(
         chat_session, body.message, parent_answer_id=chat_session.active_answer_id
     )
     await session.commit()
     return await runs.start(
-        chat_session,
-        message.id,
-        body.message,
-        body.source_ids,
-        current_user.id,
-        titler=titler if needs_title else None,
+        chat_session, message.id, body.message, body.source_ids, current_user.id
     )
 
 

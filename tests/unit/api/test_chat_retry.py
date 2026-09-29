@@ -45,9 +45,6 @@ class CountingEngine:
         yield TokenEvent(text=f"answer {self.calls}")
         self.done.set()
 
-    async def title(self, question: str, **_: object) -> str:
-        return "Titled"
-
 
 @pytest.fixture
 def answer_engine() -> CountingEngine:
@@ -183,14 +180,8 @@ async def test_a_retry_is_not_given_the_answer_it_is_retrying(gateway, answer_en
 
 
 async def test_a_retry_does_not_rename_the_session(gateway):
-    """D37: a session is titled once, by its first answer. A retry is not that."""
     notebook_id = await a_notebook(gateway)
     asked = await ask(gateway, notebook_id, "Q1")
-    sessions = await gateway.get(
-        f"/notebooks/{notebook_id}/chat/sessions", headers=auth_header(OWNER)
-    )
-    before = sessions.json()["items"][0]["title"]
-
     await gateway.patch(
         f"/chat/sessions/{asked['session_id']}",
         json={"title": "Chosen by hand"},
@@ -203,7 +194,6 @@ async def test_a_retry_does_not_rename_the_session(gateway):
     sessions = await gateway.get(
         f"/notebooks/{notebook_id}/chat/sessions", headers=auth_header(OWNER)
     )
-    assert before is not None
     assert sessions.json()["items"][0]["title"] == "Chosen by hand"
 
 

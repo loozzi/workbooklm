@@ -16,7 +16,6 @@ from common.tracing import operation_span
 from config import Settings
 from rag.generation.service import GenerationService
 from rag.generation.suggester import LLMQuestionSuggester
-from rag.generation.titler import LLMSessionTitler
 from rag.generation.verifier import CitationVerifier
 from rag.retrieval.embeddings import EmbeddingService
 from rag.retrieval.pipeline import RetrievalPipeline
@@ -61,7 +60,7 @@ def _inference(settings: Settings, model: type) -> dict:
 
 
 class ModelAnswerEngine:
-    """What every model-backed engine shares: collaborators, titles, follow-ups, metering."""
+    """What every model-backed engine shares: collaborators, follow-ups, metering."""
 
     def __init__(
         self,
@@ -78,16 +77,6 @@ class ModelAnswerEngine:
         self._vector_store = vector_store
         self._sparse_encoder = sparse_encoder
         self._retrieval_config = retrieval_config(settings)
-
-    async def title(
-        self,
-        question: str,
-        *,
-        notebook_id: uuid.UUID | None = None,
-        usage: UsageSink | None = None,
-    ) -> str:
-        """A session title from its first question — `SessionTitlerProtocol`."""
-        return await LLMSessionTitler(self._client(notebook_id, usage)).atitle(question)
 
     async def suggest_followups(
         self,

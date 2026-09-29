@@ -1,18 +1,16 @@
 # /src/services/chat_answers.py
 
-import asyncio
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Protocol
 
 import structlog
 from openinference.semconv.trace import SpanAttributes
 
 from common.tracing import SpanHandle, current_span
 from models.chat import ChatMessage, ChatSession
-from rag.generation.titler import fallback_title
 from rag.schemas import CitationEvent, StatusEvent, StatusStage, TextDoneEvent, TokenEvent
 from repo.chat import ChatRepository, CitationDraft
 from services.answer_timings import AnswerTimings, elapsed_ms
@@ -21,7 +19,6 @@ from services.chat_events import (
     ChatEvent,
     DoneEvent,
     EngineEvent,
-    TitleEvent,
     ToolEvent,
     to_wire,
 )
@@ -30,8 +27,6 @@ from services.ledger import SessionFactory, best_effort, record_usage
 from services.llm.usage import ListUsageSink, UsageSink
 
 log = structlog.get_logger(__name__)
-
-TITLE_WAIT_SECONDS = 10.0
 
 
 @dataclass
@@ -51,14 +46,6 @@ class AnswerEngineProtocol(Protocol):
     def answer(self, question: str, **kwargs: object) -> AsyncIterator[EngineEvent]: ...
 
 
-class SessionTitlerProtocol(Protocol):
-    """Names a session from its first question. Must not raise for a model failure."""
-
-    async def title(
-        self, question: str, *, notebook_id: uuid.UUID | None = None, usage: UsageSink | None = None
-    ) -> str: ...
-
-
 class FollowupSuggesterProtocol(Protocol):
     """Offers questions to ask after an answer. Must not raise for a model failure."""
 
@@ -73,14 +60,7 @@ class FollowupSuggesterProtocol(Protocol):
     ) -> list[str]: ...
 
 
-class TruncatingTitler:
-    """The question itself, cut to fit: the titler for a stack without a model."""
-
-    async def title(self, question: str, **_: object) -> str:
-        return fallback_title(question)
-
-
-class PlaceholderAnswerEngine(TruncatingTitler):
+class PlaceholderAnswerEngine:
     """A stand-in that echoes the question back, one word at a time."""
 
     async def answer(self, question: str, **_: object) -> AsyncIterator[EngineEvent]:
@@ -133,7 +113,7 @@ class AnswerDraft:
 
 @dataclass(kw_only=True)
 class AnswerJob:
-    """One question's run: the engine's events, with `answered` and `title`, then `done`."""
+    """One question's run: the engine's events, with `answered`, then `done`."""
 
     # A failure before `answered` propagates (the runner turns it into `error`); after it,
     # the answer is saved, so the run still ends in `done`.
@@ -146,14 +126,12 @@ class AnswerJob:
     notebook_id: uuid.UUID | None = None
     source_ids: Sequence[uuid.UUID] | None = None
     model_name: str | None = None
-    titler: SessionTitlerProtocol | None = None
     user_id: uuid.UUID | None = None
 
     run: AnswerRun = field(default_factory=AnswerRun, init=False)
     draft: AnswerDraft = field(default_factory=AnswerDraft, init=False)
     answer_id: uuid.UUID | None = field(default=None, init=False)
     stopped: bool = field(default=False, init=False)
-    _title_task: asyncio.Task[str] | None = field(default=None, init=False)
 
     async def __call__(self, stop: StopSignal) -> AsyncIterator[ChatEvent]:
         started = time.perf_counter()
@@ -165,17 +143,11 @@ class AnswerJob:
                 "workbooklm.notebook_id": str(self.notebook_id),
             }
         )
-        if self.titler is not None:
-            self._title_task = asyncio.create_task(
-                self.titler.title(self.question, notebook_id=self.notebook_id, usage=self.run.usage)
-            )
-
         try:
             async for event in self._stream(stop, started, span):
                 yield event
         except Exception:
             if self.answer_id is None:
-                await _cancel(self._title_task)
                 await record_usage(
                     self.session_factory,
                     self.run.usage.records,
@@ -185,9 +157,6 @@ class AnswerJob:
                 self._report(started, span, "failed")
                 raise
             log.warning("chat.after_answered_failed", exc_info=True)
-        finally:
-            if self._title_task is not None and not self._title_task.done():
-                self._title_task.cancel()
 
         async for event in self._finish(started, span):
             yield event
@@ -225,16 +194,12 @@ class AnswerJob:
                 yield event
 
     async def _persist(self, stop: StopSignal, span: SpanHandle) -> list[ChatEvent]:
-        """Save the answer as it stands; return `answered` (and `title`) to announce it."""
+        """Save the answer as it stands; return `answered` to announce it."""
         if self.answer_id is not None:
             return []
         started = time.perf_counter()
         text = self.draft.text
         span.set(**{SpanAttributes.OUTPUT_VALUE: text})
-        title = None
-        if self._title_task is not None:
-            generated = await _settle(self._title_task, TITLE_WAIT_SECONDS, "session_title")
-            title = (generated or "").strip() or fallback_title(self.question)
         self.stopped = stop.requested
 
         async with self.session_factory() as session:
@@ -249,20 +214,11 @@ class AnswerJob:
                 tool_calls=self.draft.tool_calls(),
                 stopped=self.stopped,
             )
-            if chat_session.title is not None:
-                title = None
-            elif title is not None:
-                chat_session.title = title
             await session.commit()
             self.answer_id = answer.id
         self.run.timings.persist_ms = elapsed_ms(started)
 
-        events: list[ChatEvent] = [
-            AnsweredEvent(session_id=self.session_id, answer_id=self.answer_id)
-        ]
-        if title is not None:
-            events.append(TitleEvent(session_id=self.session_id, title=title))
-        return events
+        return [AnsweredEvent(session_id=self.session_id, answer_id=self.answer_id)]
 
     async def _finish(self, started: float, span: SpanHandle) -> AsyncIterator[ChatEvent]:
         """Late citation scores and the usage ledger, then `done`."""
@@ -306,21 +262,3 @@ class AnswerJob:
         )
         span.set(**{f"workbooklm.latency.{name}": value for name, value in fields.items()})
 
-
-async def _settle(task: Awaitable[Any], timeout: float, what: str) -> Any | None:
-    """The task's result, or None when it failed, was cancelled or ran out of time."""
-    try:
-        return await asyncio.wait_for(task, timeout=timeout)
-    except asyncio.CancelledError:
-        if asyncio.current_task().cancelling():  # we are being cancelled, not just the task
-            raise
-        return None
-    except Exception as exc:  # noqa: BLE001 - TimeoutError included
-        log.warning(f"{what}.unavailable", error_type=type(exc).__name__)
-        return None
-
-
-async def _cancel(task: asyncio.Task | None) -> None:
-    if task is not None and not task.done():
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)

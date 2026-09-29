@@ -19,7 +19,6 @@ if TYPE_CHECKING:
         AnswerEngineProtocol,
         FollowupSuggesterProtocol,
         SessionFactory,
-        SessionTitlerProtocol,
     )
 from services.storage import ObjectStorage
 
@@ -82,16 +81,6 @@ get_queue = _from_state("queue")
 get_identity_verifier = _from_state("identity_verifier")
 
 
-def get_session_titler(request: Request) -> "SessionTitlerProtocol":
-    """Names a session from its first question."""
-    titler = getattr(request.app.state, "session_titler", None)
-    if titler is None or not hasattr(titler, "title"):
-        from services.chat_answers import TruncatingTitler
-
-        return TruncatingTitler()
-    return titler
-
-
 async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
     """One session per request, closed when the request ends."""
     async with request.app.state.database.session() as session:
@@ -107,7 +96,6 @@ ChatStreamDep = Annotated[ChatStream, Depends(get_chat_stream)]
 ChatRunnerDep = Annotated[ChatRunner, Depends(get_chat_runner)]
 AnswerEngineDep = Annotated["AnswerEngineProtocol", Depends(get_answer_engine)]
 ChatSessionFactoryDep = Annotated["SessionFactory", Depends(get_chat_session_factory)]
-SessionTitlerDep = Annotated["SessionTitlerProtocol", Depends(get_session_titler)]
 QuestionSuggesterDep = Annotated[
     "FollowupSuggesterProtocol | None", Depends(get_question_suggester)
 ]

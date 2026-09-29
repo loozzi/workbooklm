@@ -64,7 +64,7 @@ def _passages(texts: Sequence[str]) -> str:
 
 
 class LLMQuestionSuggester:
-    """Takes an `LLMClient` rather than building one (D27), like the titler."""
+    """Takes an `LLMClient` rather than building one (D27), like the condenser."""
 
     def __init__(self, llm: LLMClient) -> None:
         self._llm = llm

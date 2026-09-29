@@ -49,7 +49,6 @@ def _build_clients(app: FastAPI, settings: Settings) -> None:
     app.state.chat_session_factory = app.state.database.session
     app.state.chat_runner = ChatRunner(app.state.chat_stream)
     app.state.answer_engine = _build_answer_engine(settings, app.state.vector_store)
-    app.state.session_titler = app.state.answer_engine
     app.state.question_suggester = (
         app.state.answer_engine
         if hasattr(app.state.answer_engine, "suggest_followups")

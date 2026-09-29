@@ -379,12 +379,6 @@ class BillingEngine(RecordingEngine):
         yield TokenEvent(text="answer.")
 
 
-class BillingTitler:
-    async def title(self, question: str, *, notebook_id=None, usage=None) -> str:
-        usage.record(a_usage("title", notebook_id))
-        return "A title"
-
-
 async def ledger(session: AsyncSession) -> list[LlmCall]:
     session.expire_all()
     return list((await session.execute(select(LlmCall).order_by(LlmCall.operation))).scalars())
@@ -405,14 +399,13 @@ async def test_every_call_of_an_answer_is_written_to_the_ledger_with_its_message
             message_id=message.id,
             question="and the second one?",
             notebook_id=notebook.id,
-            titler=BillingTitler(),
             user_id=owner,
         )
     )
 
     answer_id = uuid.UUID(events[-1][1]["answer_id"])
     rows = await ledger(session)
-    assert [row.operation for row in rows] == ["condense_query", "generate", "title"]
+    assert [row.operation for row in rows] == ["condense_query", "generate"]
     assert {row.answer_id for row in rows} == {answer_id}
     assert {row.session_id for row in rows} == {chat_session_id}
     assert {row.user_id for row in rows} == {owner}

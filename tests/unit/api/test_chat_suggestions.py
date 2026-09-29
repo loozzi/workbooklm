@@ -34,9 +34,6 @@ class SnapshotEngine:
         options["run"].retrieved_chunks = [{"chunk_id": str(CHUNK.point_id)}]
         yield TokenEvent(text="An answer.")
 
-    async def title(self, question: str, **_: object) -> str:
-        return "Titled"
-
 
 class FakeSuggester:
     def __init__(self, *outcomes: list[str] | Exception) -> None:

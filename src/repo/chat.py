@@ -272,16 +272,6 @@ class ChatRepository(Repository):
         )
         return (highest or 0) + 1
 
-    async def has_answer(self, session_id: uuid.UUID) -> bool:
-        """Whether any run in this session has written an answer, stopped ones included."""
-        found = await self.db_session.scalar(
-            select(ChatAnswer.id)
-            .join(ChatMessage, ChatMessage.id == ChatAnswer.message_id)
-            .where(ChatMessage.session_id == session_id)
-            .limit(1)
-        )
-        return found is not None
-
     async def load_history(self, session_id: uuid.UUID) -> list[HistoryTurn]:
         """The active branch, oldest turn first, citations and chunks already loaded."""
         active_answer_id = await self.db_session.scalar(
